@@ -148,8 +148,11 @@ func main() {
         fail("could not read target application windows (AX error \(windowError ?? -1))")
     }
     let windowRecords = windows.prefix(maximumWindows).enumerated().map { index, window in
-        ["index": index, "title": attributeText(window, kAXTitleAttribute as String) ?? "",
-         "identity": String(CFHash(window))] as [String: Any]
+        let title = attributeText(window, kAXTitleAttribute as String)
+        var record: [String: Any] = ["index": index, "title": title ?? "",
+                                     "identity": String(CFHash(window))]
+        if let title, title.isEmpty { record["title_readable"] = true }
+        return record
     }
     var selected = Array(windows.enumerated())
     if let exactTitle = options.windowTitle {

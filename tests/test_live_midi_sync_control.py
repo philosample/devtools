@@ -576,6 +576,22 @@ do {
             loop.index("let currentProcess = try targetCheck"),
         )
 
+    def test_baseline_accepts_an_explicitly_untitled_window(self):
+        observed = snapshot()
+        observed["bounds"]["window_count"] += 1
+        observed["bounds"]["windows_observed"] += 1
+        observed["windows"].append(
+            {"index": 1, "title": "", "identity": "6000", "title_readable": True}
+        )
+        baseline = baseline_from_snapshot(
+            observed,
+            expected_pid=58198,
+            expected_bundle_id="com.ableton.live",
+            expected_count=3,
+        )
+        self.assertEqual(baseline["settings_window"]["identity"], "7000")
+        self.assertEqual([row["name"] for row in baseline["outputs"]], list(NAMES))
+
     def test_baseline_rejects_wrong_identity_incomplete_or_ambiguous_inventory(self):
         with self.assertRaisesRegex(ValueError, "exact PID"):
             baseline_from_snapshot(
