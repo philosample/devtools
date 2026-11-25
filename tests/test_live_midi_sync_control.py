@@ -133,6 +133,79 @@ class LiveMidiSyncControlTests(unittest.TestCase):
         self.assertEqual(result["format"], "codex-devtools-live-midi-sync-baseline-v2")
         self.assertEqual(len(result["checkboxes"]), len(VALUES) + 1)
 
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_guarded_play_accepts_current_sync_baseline_without_loosening_checks(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools"
+            / "live_transport.swift"
+        ).read_text(encoding="utf-8")
+        production, _, _ = source.rpartition("\ndo {\n    options = try parseOptions()")
+        self.assertTrue(production)
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            swift = root / "main.swift"
+            swift.write_text(
+                production
+                + """
+options.pid = 58198
+options.bundleID = "com.ableton.live"
+options.expectedCount = 3
+options.baselinePath = CommandLine.arguments[1]
+options.baselineHash = CommandLine.arguments[2]
+do {
+    _ = try checkedBaseline()
+} catch {
+    FileHandle.standardError.write(Data(String(describing: error).utf8))
+    exit(1)
+}
+""",
+                encoding="utf-8",
+            )
+            binary = root / "check-play-baseline"
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(swift), "-o", str(binary)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+            current = baseline(dict.fromkeys(NAMES, 0))
+            legacy = dict(current, format="codex-devtools-live-midi-sync-baseline-v1")
+            legacy.pop("checkboxes")
+            cases = (
+                ("v2", current, False, ""),
+                ("v1", legacy, False, ""),
+                (
+                    "unknown schema",
+                    dict(current, format="unknown"),
+                    False,
+                    "is invalid",
+                ),
+                ("changed bytes", current, True, "is invalid"),
+                ("enabled Sync", baseline(VALUES), False, "not all off"),
+            )
+            for label, value, bad_hash, error in cases:
+                with self.subTest(label=label):
+                    data = json.dumps(value).encode()
+                    path = root / "baseline.json"
+                    path.write_bytes(data)
+                    digest = "0" * 64 if bad_hash else hashlib.sha256(data).hexdigest()
+                    checked = subprocess.run(
+                        [str(binary), str(path), digest],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    self.assertEqual(
+                        checked.returncode, int(bool(error)), checked.stderr
+                    )
+                    if error:
+                        self.assertIn(error, checked.stderr)
+
     def test_focus_diagnostics_keep_the_three_refusal_facts_separate(self):
         diagnostics = {
             "format": "codex-devtools-live-midi-sync-focus-diagnostics-v1",
