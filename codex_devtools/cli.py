@@ -475,6 +475,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Ableton Live.app or Max.app bundle to check after PATH",
     )
+    window = commands.add_parser(
+        "window", help="capture one exact visible macOS window without UI actions"
+    )
+    window_sub = window.add_subparsers(dest="action", required=True)
+    window_capture = window_sub.add_parser(
+        "capture", help="save a PNG of one exact PID-owned window title"
+    )
+    window_capture.add_argument("--pid", type=int, required=True)
+    window_capture.add_argument("--window-title", required=True)
+    window_capture.add_argument("--out", required=True, type=Path)
     ableton = commands.add_parser(
         "ableton", help="inspect one explicitly selected Ableton Live Set"
     )
@@ -728,6 +738,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(result["error"], file=sys.stderr)
             return 0 if result["available"] else 2
+        if args.group == "window" and args.action == "capture":
+            from .window_capture import capture_window
+
+            _json_out(capture_window(args.pid, args.window_title, args.out))
+            return 0
         if args.group == "ableton" and args.action == "inspect-set-device-refs":
             from .ableton_set import inspect_set_device_refs
 
