@@ -28,6 +28,16 @@ Max. Native Accessibility and CoreMIDI commands require macOS and the prerequisi
 in their runbooks. Commands that write artifacts, control apps, send MIDI, or merge
 pull requests have dedicated arguments and validation described below.
 
+Capture one exact visible window to a new file without activating or changing the
+application. The command requires the owning PID and exact OS window title, checks
+Screen Recording permission without prompting, and returns a JSON receipt with
+the OS owner, window identity, PNG hash, and dimensions:
+
+```sh
+python3 -m codex_devtools window capture --pid 1234 \
+  --window-title "Expression Editor" --out /private/tmp/expression-editor.png
+```
+
 ## Command reference
 
 | Area | Entry points and documentation |
@@ -35,6 +45,7 @@ pull requests have dedicated arguments and validation described below.
 | Max files | `max inspect`, `max extract`, `max validate`, `max preview`, `max package-m4l-candidate`. See [archive and graph behavior](#archive-and-graph-behavior), [inline inputs](docs/MAX-INLINE-INPUTS.md), [static preview](docs/MAX-PREVIEW.md), and [offline candidate packaging](docs/M4L-PACKAGING.md). |
 | Ableton Sets | `ableton inspect-set-device-refs` and `ableton copy-with-device-ref` inspect or explicitly retarget selected references in an owned sibling copy. See [Set references and copy modes](docs/ABLETON-SET-DEVICE-REFS.md). |
 | Live on macOS | `ax` covers [snapshots](docs/AX-SNAPSHOT.md), [settings navigation](docs/LIVE-SETTINGS-TAB.md), [MIDI inputs](docs/LIVE-MIDI-INPUTS-CONTROL.md), [MIDI Output Sync](docs/LIVE-MIDI-SYNC-CONTROL.md), [capture switch verification](docs/STUDIO-CAPTURE-AX.md), [transport and focus](docs/LIVE-TRANSPORT-CONTROL.md), [Set open](docs/LIVE-SET-OPEN.md), [Save As](docs/LIVE-SET-SAVE-AS.md), and [Set lifecycle](docs/LIVE-SET-LIFECYCLE.md). Native CUA sessions can also use the [standalone Save As helper](docs/CUA-LIVE-SAVE-AS.md). |
+| Window evidence | `window capture` saves a PNG for one exact PID-owned, visible window title. See [exact-window PNG capture](docs/WINDOW-CAPTURE.md). |
 | MIDI and harnesses | `midi` covers [capture, loopback, export, and assertions](docs/MIDI-CAPTURE.md). `harness` controls [opt-in test-harness mailboxes](docs/HARNESS-CONTROL.md) that expose an existing test driver. |
 | Source and deployment | `hash manifest` records sorted relative paths, byte counts, and SHA-256 hashes. It excludes Git metadata, symlinks, virtual environments named `.venv` or `venv`, common caches, `.DS_Store`, `outputs`, `work`, and its own destination. `deploy` provides [per-file plan, apply, verify, and rollback](docs/DEPLOYMENT.md). |
 | Runtime and contribution | `runtime node` [finds an existing Node.js runtime](docs/RUNTIMES.md). See [Python quality and test setup](docs/QUALITY.md), [worktree ownership](#worktree-ownership), and [PR readiness and guarded merge](docs/PR-READINESS.md). |
