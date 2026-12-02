@@ -5,6 +5,8 @@ Settings tree. It matches only enabled `AXCheckBox` controls whose descriptions
 end in `: MIDI Output: Sync`. The caller supplies the expected app bundle ID and
 the independently observed number of output rows; missing, extra, duplicate,
 renamed, disabled, unreadable, or truncated rows stop the operation.
+An auxiliary window with a readable empty title can coexist with Settings.
+An unreadable window title still stops the inspection.
 
 Inspect is the default and never changes Live:
 

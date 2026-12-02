@@ -356,6 +356,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="exclusive private path consumed before the single AXCancel; an existing marker refuses retry",
     )
     set_open.add_argument("--execute", action="store_true")
+    save_readiness = ax_sub.add_parser(
+        "live-save-readiness",
+        help="inspect whether Save Live Set is enabled for one exact Live Set, then close File menu",
+    )
+    save_readiness.add_argument("--pid", required=True, type=int)
+    save_readiness.add_argument("--expected-bundle-id", required=True)
+    save_readiness.add_argument("--set", required=True, type=Path)
+    save_readiness.add_argument("--sha256", required=True)
+    save_readiness.add_argument("--app", required=True, type=Path)
     save_as = ax_sub.add_parser(
         "live-set-save-as",
         help="preserve an owned Set through one same-process Save As without quit/reopen",
@@ -912,6 +921,18 @@ def main(argv: list[str] | None = None) -> int:
                 preflight_receipt_sha256=args.preflight_receipt_sha256,
                 attempt_marker=args.attempt_marker,
                 execute=args.execute,
+            )
+            _json_out(result)
+            return 1 if result["status"] == "stopped" else 0
+        if args.group == "ax" and args.action == "live-save-readiness":
+            from .live_save_readiness import inspect_live_save_readiness
+
+            result = inspect_live_save_readiness(
+                args.pid,
+                expected_bundle_id=args.expected_bundle_id,
+                set_path=args.set,
+                set_sha256=args.sha256,
+                app_bundle=args.app,
             )
             _json_out(result)
             return 1 if result["status"] == "stopped" else 0

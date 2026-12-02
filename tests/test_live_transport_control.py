@@ -2737,6 +2737,30 @@ precondition(!late && lateClock.reads == 1)
         self.assertLess(deadline_wait, timed_stop)
         self.assertLess(timed_stop, stop_ack)
 
+    def test_timed_stop_refocuses_only_the_original_set_in_foreground_live(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools"
+            / "live_transport.swift"
+        ).read_text(encoding="utf-8")
+        stop = source.split('phase = "timed-stop"', maxsplit=1)[1]
+        original_run = stop.index("try processGeneration(stopProcess)")
+        original_set = stop.index("CFEqual(stopWindow, setWindow)")
+        refocus = stop.index("allowActivation: false")
+        fresh_controls = stop.index("let beforeStop = try exactControls")
+        press = stop.index('try press(beforeStop["Stop"]!.element')
+        self.assertLess(original_run, original_set)
+        self.assertLess(original_set, refocus)
+        self.assertLess(refocus, fresh_controls)
+        self.assertLess(fresh_controls, press)
+        focus_helper = source.split("func raiseAndFocus(", maxsplit=1)[1].split(
+            "func windowNumber(", maxsplit=1
+        )[0]
+        self.assertLess(
+            focus_helper.index("try require(allowActivation"),
+            focus_helper.index("process.activate()"),
+        )
+
     @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
     def test_only_exact_observed_window_sharing_overlay_signature_is_allowed(self):
         source = (

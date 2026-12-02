@@ -728,9 +728,10 @@ func onscreenWindow(pid: pid_t, title: String, number: Int? = nil) throws -> Boo
     return matches.count == 1
 }
 
-func raiseAndFocus(_ app: AXUIElement, pid: pid_t, process: NSRunningApplication, window: AXUIElement, title: String, number: Int? = nil) throws {
+func raiseAndFocus(_ app: AXUIElement, pid: pid_t, process: NSRunningApplication, window: AXUIElement, title: String, number: Int? = nil, allowActivation: Bool = true, focusTimeout: Double = 5) throws {
     try require(onscreenWindow(pid: pid, title: title, number: number), "exact target window is not proven on the current desktop")
     if !frontmost(pid) {
+        try require(allowActivation, "Live lost foreground before raising the exact target window")
         try require(process.activate(), "exact Live process activation failed")
     }
     try require(waitUntil({ frontmost(pid) }, seconds: 5), "exact Live PID did not become frontmost")
@@ -738,12 +739,13 @@ func raiseAndFocus(_ app: AXUIElement, pid: pid_t, process: NSRunningApplication
     if !focusedWindowIs(app, window) {
         let supported = try actionNames(window)
         try require(supported.contains(kAXRaiseAction as String), "exact target window does not support AXRaise")
+        try require(allowActivation || frontmost(pid), "Live lost foreground immediately before AXRaise")
         let error = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         try require(error == .success, "raising the exact target window failed (\(error.rawValue))")
     }
     try require(waitUntil({
         frontmost(pid) && focusedWindowIs(app, window) && ((try? onscreenWindow(pid: pid, title: title, number: number)) == true)
-    }, seconds: 5), "exact target window did not become focused on the current desktop")
+    }, seconds: focusTimeout), "exact target window did not become focused on the current desktop")
 }
 
 func windowNumber(_ window: AXUIElement) -> Int? {
@@ -1366,7 +1368,8 @@ func checkedBaseline() throws -> [String: Any] {
           let data = try? Data(contentsOf: url),
           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == options.baselineHash,
           let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          root["format"] as? String == "codex-devtools-live-midi-sync-baseline-v1",
+          let format = root["format"] as? String,
+          ["codex-devtools-live-midi-sync-baseline-v1", "codex-devtools-live-midi-sync-baseline-v2"].contains(format),
           root["read_only"] as? Bool == true,
           root["status"] as? String == "observed",
           let target = root["target"] as? [String: Any],
@@ -1618,6 +1621,7 @@ func run() throws -> [String: Any] {
                 "Link or recording state changed immediately before Play")
     try require(frontmost(options.pid) && focusedWindowIs(app, setWindow), "exact Set window lost focus immediately before Play")
 
+    let playGeneration = try processGeneration(process)
     let start = DispatchTime.now().uptimeNanoseconds
     let deadline = start + UInt64(options.playForSeconds) * 1_000_000_000
     phase = "play"
@@ -1670,14 +1674,23 @@ func run() throws -> [String: Any] {
 
     phase = "timed-stop"
     do {
-        _ = try appWindows(app)
         try require(frontmost(options.pid), "Live lost foreground before timed Stop")
-        try require(currentProcessMatches(options.pid, bundleID: options.bundleID), "Live process identity changed before timed Stop")
-        let stopWindow = setWindow
-        try require(CFEqual(stopWindow, setWindow) && focusedWindowIs(app, stopWindow), "exact Set focus changed before timed Stop")
+        guard let stopProcess = NSRunningApplication(processIdentifier: options.pid),
+              stopProcess.bundleIdentifier == options.bundleID, !stopProcess.isTerminated,
+              try processGeneration(stopProcess) == playGeneration else {
+            throw TransportFailure(phase: phase, message: "Live process identity changed before timed Stop")
+        }
+        let stopWindow = try exactSetWindow(app, url: pathURL)
+        try require(CFEqual(stopWindow, setWindow), "original Set window changed before timed Stop")
         try validateWindowDocument(stopWindow, url: pathURL)
         try require(onscreenWindow(pid: options.pid, title: setTitle), "exact Set window is not on the current desktop at Stop deadline")
-        let beforeStop = controls
+        if !focusedWindowIs(app, stopWindow) {
+            try raiseAndFocus(app, pid: options.pid, process: stopProcess, window: stopWindow, title: setTitle,
+                              allowActivation: false, focusTimeout: 1)
+            receipt["timed_stop_refocused"] = true
+        }
+        try require(try CFEqual(exactSetWindow(app, url: pathURL), stopWindow), "original Set window changed while preparing timed Stop")
+        let beforeStop = try exactControls(stopWindow)
         try validateControlIdentity(beforeStop["Stop"]!.element, name: "Stop")
         let linkAtStop = try checkboxValue(beforeStop["Link"]!.element)
         let arrangementAtStop = try checkboxValue(beforeStop["Arrangement Record"]!.element)
@@ -1688,7 +1701,7 @@ func run() throws -> [String: Any] {
             "arrangement_record": arrangementAtStop,
             "session_record": sessionAtStop,
         ]
-        try require(frontmost(options.pid) && focusedWindowIs(app, stopWindow), "exact Set window lost focus before timed Stop")
+        try require(!stopProcess.isTerminated && frontmost(options.pid) && focusedWindowIs(app, stopWindow), "exact Set window lost focus before timed Stop")
         try press(beforeStop["Stop"]!.element, actionName: "stop")
         let stopAckDeadline = acknowledgementDeadline(maxSeconds: 2.0, cappedBy: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
         let stopAcknowledged = try waitForTransportValue(
@@ -1698,16 +1711,16 @@ func run() throws -> [String: Any] {
             app: app,
             pid: options.pid,
             bundleID: options.bundleID,
-            window: setWindow,
+            window: stopWindow,
             url: pathURL,
             title: setTitle,
             deadline: stopAckDeadline
         )
         receipt["stop_play_readback"] = stopAcknowledged ? "verified" : "not_observed_before_bound"
         try require(stopAcknowledged, "timed Stop did not read back Play off within the acknowledgement bound")
-        let linkAfterStop = try checkboxValue(controls["Link"]!.element)
-        let arrangementAfterStop = try checkboxValue(controls["Arrangement Record"]!.element)
-        let sessionAfterStop = try checkboxValue(controls["Session Record"]!.element)
+        let linkAfterStop = try checkboxValue(beforeStop["Link"]!.element)
+        let arrangementAfterStop = try checkboxValue(beforeStop["Arrangement Record"]!.element)
+        let sessionAfterStop = try checkboxValue(beforeStop["Session Record"]!.element)
         setAction("stop", outcome: "known")
         if linkAtStop != 0 || arrangementAtStop != 0 || sessionAtStop != 0
             || linkAfterStop != 0 || arrangementAfterStop != 0 || sessionAfterStop != 0 {

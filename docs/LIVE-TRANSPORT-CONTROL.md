@@ -44,13 +44,17 @@ focused, and requires Play, Link, Arrangement Record, and Session Record off
 before starting.
 
 After one Play press, the native helper uses a monotonic deadline and attempts
-one Stop at that deadline from its own process. It verifies the exact Set URL,
-Live PID, foreground and focused Set window, current desktop visibility, and
-the exact enabled Stop button before pressing; it then verifies Play off. The
-timed Stop runs even if the Python command is waiting for the helper. If focus,
-process, or Set identity changes, the helper stops and marks the result for
-manual inspection. It records any Link or recording state seen at the deadline
-and asks for manual review if one is on. It never retries an uncertain action.
+one Stop when that deadline arrives. It verifies the original Live process
+generation and exact Set window on the current desktop. If another Live
+window has focus, the helper can raise the original Set window and wait up to
+one second to verify focus. The receipt records a successful refocus. Live must
+remain in the foreground throughout. The helper reads the current Stop control
+from that exact Set window, presses it once and verifies Play off.
+
+The native helper runs independently of the Python caller's wait. Loss of Live
+foreground, a process or Set identity change, or unverified focus or Stop
+requires manual inspection. The receipt also reports Link or recording state
+seen at the deadline. An uncertain action is never retried.
 
 An explicit Stop can end an already playing Set without first closing Settings:
 

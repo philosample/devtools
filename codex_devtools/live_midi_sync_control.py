@@ -108,7 +108,7 @@ def _complete_settings_tree(snapshot: dict) -> tuple[dict, dict, list[dict]]:
         not isinstance(window, dict)
         or type(window.get("index")) is not int
         or not isinstance(window.get("title"), str)
-        or not window["title"]
+        or (not window["title"] and window.get("title_readable") is not True)
         for window in windows
     ):
         raise ValueError("native AX windows list has an invalid row")

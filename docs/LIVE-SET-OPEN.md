@@ -145,6 +145,30 @@ destination URL/file identity and stopped transport. This proves only the
 same-process AX URL and file observations; it does not prove M4L recall, runtime,
 wire, or hardware behavior.
 
+## Read Save readiness without saving
+
+`ax live-save-readiness` focuses one exact Set window under the pinned Live PID,
+opens its File menu, reads whether the unique `Save Live Set` item is enabled,
+and sends one `AXCancel` to close the menu. It binds the process generation, Set
+document URL, current Set file hash/identity, and verifies that no menu remains
+selected. It never presses Save, opens another Set, or accepts a prompt. A
+disabled Save item is evidence that Live reports this document clean at that
+instant; it does not attest unsaved in-memory state beyond the menu's own
+readiness. Any ambiguity or failed dismissal stops for manual inspection.
+
+```sh
+python3 -m codex_devtools ax live-save-readiness \
+  --pid 84769 --expected-bundle-id com.ableton.live \
+  --set /private/owned/Current.als --sha256 SOURCE_SHA256 \
+  --app "/Applications/Ableton Live 12 Beta.app"
+```
+
+The result format is `codex-devtools-live-save-readiness-v1` and `save_enabled`
+is the observed menu state (`false` clean, `true` dirty). A caller may use this
+only to choose between a no-save open and a separately authorized
+`--save-owned-source` open with a private preimage backup. It must not treat a
+stopped receipt as clean.
+
 ## Explicitly preserve an owned source before opening
 
 Only `--save-owned-source` authorizes one `File` → `Save Live Set` action on the
