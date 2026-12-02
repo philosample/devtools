@@ -240,6 +240,19 @@ def build_parser() -> argparse.ArgumentParser:
     source_capture.add_argument("--seconds", type=float, default=5.0)
     source_capture.add_argument("--max-events", type=int, default=256)
     source_capture.add_argument("--max-bytes", type=int, default=4096)
+    row5 = midi_sub.add_parser(
+        "row5-capture-play",
+        help="run one guarded 16-second Play from a validated passive-source READY",
+    )
+    row5.add_argument("--pid", required=True, type=int)
+    row5.add_argument("--expected-bundle-id", required=True)
+    row5.add_argument("--set", required=True, type=Path)
+    row5.add_argument("--expected-output-count", required=True, type=int)
+    row5.add_argument("--source-uid", required=True, type=int)
+    row5.add_argument("--capture-out", required=True, type=Path)
+    row5.add_argument("--transport-receipt", required=True, type=Path)
+    row5.add_argument("--max-events", type=int, default=256)
+    row5.add_argument("--max-bytes", type=int, default=4096)
     ax = commands.add_parser(
         "ax", help="inspect macOS Accessibility and perform explicit bounded controls"
     )
@@ -1235,6 +1248,22 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _json_out(result)
                 return 0 if result["status"] == "captured" else 1
+            if args.action == "row5-capture-play":
+                from .row5_capture_play import capture_stock_random
+
+                result = capture_stock_random(
+                    pid=args.pid,
+                    expected_bundle_id=args.expected_bundle_id,
+                    set_path=args.set,
+                    source_uid=args.source_uid,
+                    expected_output_count=args.expected_output_count,
+                    capture_out=args.capture_out,
+                    transport_receipt=args.transport_receipt,
+                    max_events=args.max_events,
+                    max_bytes=args.max_bytes,
+                )
+                _json_out(result)
+                return 0 if result["status"] == "captured_and_played" else 1
         if args.group == "max" and args.action == "inspect":
             report = inventory(args.path)
             if args.json:

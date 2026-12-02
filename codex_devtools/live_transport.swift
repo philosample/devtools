@@ -30,6 +30,10 @@ struct Options {
     var preflightHash = ""
     var positionX: Double?
     var positionY: Double?
+    var readyMonotonicNanoseconds: UInt64?
+    var captureSeconds: Int?
+    var tailSeconds: Int?
+    var marginSeconds: Int?
 }
 
 struct TransportFailure: Error {
@@ -113,10 +117,24 @@ func parseOptions() throws -> Options {
         case "--set": result.setPath = value
         case "--action": result.action = value
         case "--play-for-seconds":
-            guard let parsed = Int(value), (1...15).contains(parsed) else {
-                throw TransportFailure(phase: "arguments", message: "play duration must be an integer from 1 to 15 seconds")
+            guard let parsed = Int(value), (1...16).contains(parsed) else {
+                throw TransportFailure(phase: "arguments", message: "play duration must be an integer from 1 to 16 seconds")
             }
             result.playForSeconds = parsed
+        case "--ready-monotonic-ns":
+            guard let parsed = UInt64(value), parsed > 0 else {
+                throw TransportFailure(phase: "arguments", message: "READY monotonic timestamp must be positive")
+            }
+            result.readyMonotonicNanoseconds = parsed
+        case "--capture-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "capture duration must be an integer") }
+            result.captureSeconds = parsed
+        case "--tail-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "tail duration must be an integer") }
+            result.tailSeconds = parsed
+        case "--margin-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "safety margin must be an integer") }
+            result.marginSeconds = parsed
         case "--expected-count":
             guard let parsed = Int(value), (1...128).contains(parsed) else {
                 throw TransportFailure(phase: "arguments", message: "expected output count must be 1–128")
@@ -193,13 +211,22 @@ func parseOptions() throws -> Options {
         }
     }
     if result.action == "play" {
-        guard (1...15).contains(result.playForSeconds), result.expectedCount > 0,
+        guard (1...16).contains(result.playForSeconds), result.expectedCount > 0,
               !result.baselinePath.isEmpty, result.baselineHash.count == 64 else {
-            throw TransportFailure(phase: "arguments", message: "play requires a 1–15 second duration, output count and checked baseline")
+            throw TransportFailure(phase: "arguments", message: "play requires a 1–16 second duration, output count and checked baseline")
+        }
+        let readyValues = [result.captureSeconds, result.tailSeconds, result.marginSeconds]
+        if result.readyMonotonicNanoseconds != nil || readyValues.contains(where: { $0 != nil }) {
+            guard result.playForSeconds == 16,
+                  result.captureSeconds == 28, result.tailSeconds == 5, result.marginSeconds == 3,
+                  result.readyMonotonicNanoseconds != nil else {
+                throw TransportFailure(phase: "arguments", message: "READY-bound Play requires the fixed 16s/28s/5s/3s profile")
+            }
         }
     } else {
-        guard result.playForSeconds == 0 else {
-            throw TransportFailure(phase: "arguments", message: "play duration is valid only for play")
+        guard result.playForSeconds == 0, result.readyMonotonicNanoseconds == nil,
+              result.captureSeconds == nil, result.tailSeconds == nil, result.marginSeconds == nil else {
+            throw TransportFailure(phase: "arguments", message: "play and READY timing options are valid only for play")
         }
     }
     return result
@@ -1407,6 +1434,37 @@ func validateBaselineAge(_ observed: String) throws {
     }
 }
 
+func row5LatestPlayStart(
+    ready: UInt64,
+    captureSeconds: Int,
+    playSeconds: Int,
+    tailSeconds: Int,
+    marginSeconds: Int
+) -> UInt64? {
+    let available = captureSeconds - playSeconds - tailSeconds - marginSeconds
+    guard available > 0 else { return nil }
+    let (deadline, overflow) = ready.addingReportingOverflow(UInt64(available) * 1_000_000_000)
+    return overflow ? nil : deadline
+}
+
+func row5PlayStartIsAllowed(now: UInt64, latestStart: UInt64) -> Bool {
+    now <= latestStart
+}
+
+func readyPlayLatestStart() throws -> UInt64? {
+    guard let ready = options.readyMonotonicNanoseconds else { return nil }
+    guard let deadline = row5LatestPlayStart(
+        ready: ready,
+        captureSeconds: options.captureSeconds!,
+        playSeconds: options.playForSeconds,
+        tailSeconds: options.tailSeconds!,
+        marginSeconds: options.marginSeconds!
+    ) else {
+        throw TransportFailure(phase: phase, message: "READY latest-start deadline overflowed or is non-positive")
+    }
+    return deadline
+}
+
 func validateCurrentOutputs(_ settings: AXUIElement, baseline: [String: Any]) throws {
     let rows = baseline["outputs"] as! [[String: Any]]
     let expected = Dictionary(uniqueKeysWithValues: rows.map { ($0["name"] as! String, $0["description"] as! String) })
@@ -1598,6 +1656,12 @@ func run() throws -> [String: Any] {
     try require(initialState["arrangement_record"] as? Int == 0, "Play preflight requires Arrangement Record off")
     try require(initialState["session_record"] as? Int == 0, "Play preflight requires Session Record off")
 
+    if let latestStart = try readyPlayLatestStart() {
+        receipt["latest_play_start_monotonic_nanoseconds"] = latestStart
+        try require(row5PlayStartIsAllowed(now: DispatchTime.now().uptimeNanoseconds, latestStart: latestStart),
+                    "READY-bound Play latest-start deadline expired; no action attempted")
+    }
+
     setWindow = try closeSettingsAfterIsolation(
         app, pid: options.pid, process: process, settings: settingsWindow,
         setWindow: setWindow, setTitle: setTitle, baseline: baseline
@@ -1623,6 +1687,11 @@ func run() throws -> [String: Any] {
 
     let playGeneration = try processGeneration(process)
     let start = DispatchTime.now().uptimeNanoseconds
+    if let latestStart = try readyPlayLatestStart(), let ready = options.readyMonotonicNanoseconds {
+        receipt["ready_monotonic_nanoseconds"] = ready
+        receipt["latest_play_start_monotonic_nanoseconds"] = latestStart
+        try require(start <= latestStart, "READY-bound Play latest-start deadline expired; no Play action attempted")
+    }
     let deadline = start + UInt64(options.playForSeconds) * 1_000_000_000
     phase = "play"
     let playControl = controls["Play"]!.element

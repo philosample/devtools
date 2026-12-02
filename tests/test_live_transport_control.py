@@ -2407,7 +2407,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             set_path.write_bytes(b"test Set")
             for duration, expected_count, message in (
                 (0, 23, "duration"),
-                (16, 23, "duration"),
+                (17, 23, "duration"),
                 (1, None, "expected output count"),
                 (1, 0, "expected output count"),
                 (1, -1, "expected output count"),

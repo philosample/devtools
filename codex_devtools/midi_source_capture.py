@@ -182,6 +182,7 @@ def _collect_native(
     source_uid: int,
     seconds: float,
     on_ready: Callable[[dict], None] | None,
+    callback_wait_seconds: float = 0.0,
 ) -> tuple[dict | None, dict | None, str | None, int | None, list[str]]:
     process = subprocess.Popen(
         command,
@@ -212,7 +213,7 @@ def _collect_native(
     stderr_reader.start()
 
     started = time.monotonic()
-    deadline = started + READY_TIMEOUT_SECONDS + seconds + 8.0
+    deadline = started + READY_TIMEOUT_SECONDS + seconds + 8.0 + callback_wait_seconds
     marker = None
     try:
         first_line = lines.get(timeout=READY_TIMEOUT_SECONDS)
@@ -340,6 +341,7 @@ def capture_source(
     max_events: int = 256,
     max_bytes: int = 4096,
     on_ready: Callable[[dict], None] | None = None,
+    callback_wait_seconds: float = 0.0,
 ) -> dict:
     """Compile and run the passive source listener, saving an exclusive receipt."""
     out = out.expanduser().absolute()
@@ -361,6 +363,11 @@ def capture_source(
         raise ValueError("max-events must be between 1 and 65536")
     if not 1 <= max_bytes <= 1048576:
         raise ValueError("max-bytes must be between 1 and 1048576")
+    if (
+        type(callback_wait_seconds) not in (int, float)
+        or not 0 <= callback_wait_seconds <= 240
+    ):
+        raise ValueError("callback wait allowance must be between 0 and 240 seconds")
 
     source = Path(__file__).with_name("midi_source_capture.swift")
     source_bytes = source.read_bytes()
@@ -382,6 +389,7 @@ def capture_source(
         },
         "capture_scope": "passive CoreMIDI input connection to exactly one online source UID; no output port or send API",
         "ready_timeout_seconds": READY_TIMEOUT_SECONDS,
+        "callback_wait_allowance_seconds": callback_wait_seconds,
         "status": "failed",
     }
     try:
@@ -454,6 +462,7 @@ def capture_source(
                     source_uid=source_uid,
                     seconds=seconds,
                     on_ready=on_ready,
+                    callback_wait_seconds=callback_wait_seconds,
                 )
                 receipt["native_returncode"] = returncode
                 receipt["ready_validated"] = ready is not None
