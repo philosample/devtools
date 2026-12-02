@@ -1198,7 +1198,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
             self.assertNotIn(forbidden, body)
         wait = source[
             source.index("func waitForOwnedSourceSaved(") : source.index(
-                "func runOpenExisting("
+                "func runSaveReadinessProbe("
             )
         ]
         for required in (

@@ -16,6 +16,7 @@ struct Options {
     var resumeReceipt: String?
     var receiptSHA256: String?
     var openExisting = false
+    var probeSaveReadiness = false
     var reconcilePendingOpen = false
     var cancelSelectedFileMenu = false
     var observeOriginalPendingOpen = false
@@ -381,6 +382,7 @@ func parseOptions() -> Options {
         if key == "--save-copy-only" { result.saveCopyOnly = true; index += 1; continue }
         if key == "--project-required-dialog" { result.projectRequiredDialog = true; index += 1; continue }
         if key == "--open-existing" { result.openExisting = true; index += 1; continue }
+        if key == "--probe-save-readiness" { result.probeSaveReadiness = true; index += 1; continue }
         if key == "--reconcile-pending-open" { result.reconcilePendingOpen = true; index += 1; continue }
         if key == "--cancel-selected-file-menu" { result.cancelSelectedFileMenu = true; index += 1; continue }
         if key == "--observe-original-pending-open" { result.observeOriginalPendingOpen = true; index += 1; continue }
@@ -415,7 +417,7 @@ func parseOptions() -> Options {
     }
     if result.resumeReceipt != nil {
         guard result.receiptSHA256 != nil && result.pid == 0 && result.bundleID.isEmpty && result.sourceSet.isEmpty &&
-              result.destinationSet == nil && result.appPath == nil && !result.stopBeforeReopen && !result.openExisting &&
+              result.destinationSet == nil && result.appPath == nil && !result.stopBeforeReopen && !result.openExisting && !result.probeSaveReadiness &&
               !result.saveCopyOnly && !result.saveOwnedSource && result.sourceSHA256 == nil && result.destinationSHA256 == nil &&
               result.backupReceipt == nil && result.expectedFinalSet == nil && !result.projectRequiredDialog &&
               !result.reconcilePendingOpen && !result.cancelSelectedFileMenu &&
@@ -424,6 +426,20 @@ func parseOptions() -> Options {
               result.preflightReceipt == nil && result.preflightReceiptSHA256 == nil &&
               result.attemptMarker == nil else {
             fail("resume requires only a receipt path, SHA-256 and optional --execute")
+        }
+        return result
+    }
+    if result.probeSaveReadiness {
+        guard result.pid > 0, !result.bundleID.isEmpty, !result.sourceSet.isEmpty,
+              result.sourceSHA256 != nil, result.appPath != nil, result.destinationSet == nil,
+              result.destinationSHA256 == nil, !result.execute, !result.stopBeforeReopen,
+              !result.openExisting, !result.reconcilePendingOpen, !result.cancelSelectedFileMenu,
+              !result.observeOriginalPendingOpen, result.originalOpenReceipt == nil,
+              result.originalOpenReceiptSHA256 == nil, result.preflightReceipt == nil,
+              result.preflightReceiptSHA256 == nil, result.attemptMarker == nil,
+              result.expectedGeneration == nil, !result.saveOwnedSource, result.backupReceipt == nil,
+              !result.saveCopyOnly, result.expectedFinalSet == nil, !result.projectRequiredDialog else {
+            fail("--probe-save-readiness requires exact source/PID/app pins only; it never saves or opens")
         }
         return result
     }
@@ -438,6 +454,11 @@ func parseOptions() -> Options {
     }
     if result.openExisting && (result.destinationSet == nil || result.appPath == nil || result.sourceSHA256 == nil || result.destinationSHA256 == nil) {
         fail("--open-existing requires exact source/destination hashes, destination and app")
+    }
+    if result.probeSaveReadiness && (result.openExisting || result.destinationSet != nil || result.destinationSHA256 != nil ||
+        result.saveOwnedSource || result.backupReceipt != nil || result.execute || result.appPath == nil || result.sourceSHA256 == nil ||
+        result.cancelSelectedFileMenu || result.reconcilePendingOpen || result.stopBeforeReopen || result.saveCopyOnly || result.resumeReceipt != nil) {
+        fail("--probe-save-readiness requires only exact source/PID/app pins; it never saves or opens")
     }
     if result.cancelSelectedFileMenu || result.observeOriginalPendingOpen {
         guard result.openExisting && result.cancelSelectedFileMenu && result.observeOriginalPendingOpen &&
@@ -464,7 +485,7 @@ func parseOptions() -> Options {
     } else if !result.cancelSelectedFileMenu && result.expectedGeneration != nil {
         fail("--expected-generation requires --reconcile-pending-open")
     }
-    if !result.openExisting && !result.saveCopyOnly && (result.sourceSHA256 != nil || result.destinationSHA256 != nil || result.saveOwnedSource || result.backupReceipt != nil) {
+    if !result.openExisting && !result.probeSaveReadiness && !result.saveCopyOnly && (result.sourceSHA256 != nil || result.destinationSHA256 != nil || result.saveOwnedSource || result.backupReceipt != nil) {
         fail("existing-Set open options require --open-existing")
     }
     if result.openExisting && result.execute && result.saveOwnedSource && result.backupReceipt == nil {
@@ -2756,6 +2777,141 @@ func waitForOwnedSourceSaved(app: AXUIElement, process: NSRunningApplication, op
     throw LifecycleFailure(phase: phase, message: "Save outcome unknown: no positive file transition followed by stable bytes/identity/URL; unchanged/no-op Save is not inferred complete")
 }
 
+func runSaveReadinessProbe(_ options: Options) throws -> [String: Any] {
+    phase = "save-readiness-preflight"
+    initialPID = Int(options.pid); initialBundleID = options.bundleID
+    try require(AXIsProcessTrusted(), "Accessibility permission is not already trusted")
+    guard let process = NSRunningApplication(processIdentifier: options.pid) else {
+        throw LifecycleFailure(phase: phase, message: "exact target Live PID is unavailable")
+    }
+    try require(process.bundleIdentifier == options.bundleID, "exact PID bundle identifier mismatch")
+    let running = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }
+    try require(running.count == 1 && running[0].processIdentifier == options.pid, "ambiguous running Live applications")
+    guard let launchDate = process.launchDate, let generation = processGenerationValue(launchDate) else {
+        throw LifecycleFailure(phase: phase, message: "exact Live process generation unavailable")
+    }
+    let source = try canonicalURL(options.sourceSet)
+    let sourcePin = try setPin(source)
+    try require(sourcePin["sha256"] as? String == options.sourceSHA256, "reviewed source Set SHA-256 mismatch")
+    guard let appPath = options.appPath else {
+        throw LifecycleFailure(phase: phase, message: "exact Live.app path required")
+    }
+    let appURL = URL(fileURLWithPath: appPath)
+    try require(appURL.path == appPath && appURL.resolvingSymlinksInPath().path == appPath && appURL.pathExtension == "app" &&
+                process.bundleURL?.path == appPath && Bundle(url: appURL)?.bundleIdentifier == options.bundleID,
+                "exact Live app differs from running target")
+    let app = AXUIElementCreateApplication(options.pid)
+    try ensureNoDialogs(app)
+    let sourceWindow = try exactDocumentWindow(app, url: source)
+    try activateExactTarget(process, app: app, sourceWindow: sourceWindow, options: options)
+    try requireSameProcess(process, options: options)
+    try ensureNoDialogs(app)
+    let focusedSourceWindow = try exactDocumentWindow(app, url: source)
+    try require(CFEqual(focusedSourceWindow, sourceWindow) && focusedWindowIs(app, sourceWindow),
+                "exact source Set window lost focus before File menu inspection")
+
+    let (fileMenu, beforeMenu, selectedCount) = try exactFileMenuSnapshot(app)
+    try require(selectedCount == 0 || (selectedCount == 1 && beforeMenu["selected"] as? Bool == true),
+                "another or ambiguous Live menu is already selected")
+    activeFileMenu = fileMenu
+    let wasSelected = beforeMenu["selected"] as? Bool == true
+    var menuOpenedByProbe = false
+    var cancelAttempted = false
+    var saveEnabled: Bool?
+    do {
+        if !wasSelected {
+            phase = "open-file-menu-for-save-readiness"
+            try requireFreshMenuFocus(app: app, pid: options.pid, sourceWindow: sourceWindow, menu: fileMenu)
+            let actions = try actionNames(fileMenu)
+            try require(actions.contains(kAXPressAction as String), "File menu lacks AXPress")
+            menuNavigationAttempted = true
+            try press(fileMenu)
+            menuOpenedByProbe = true
+        }
+        phase = "inspect-save-menu-item"
+        let deadline = Date().addingTimeInterval(menuReadinessTimeout)
+        while Date() < deadline {
+            try requireSameProcess(process, options: options)
+            try ensureNoDialogs(app)
+            try require(focusedWindowIs(app, sourceWindow) && NSWorkspace.shared.frontmostApplication?.processIdentifier == options.pid,
+                        "exact source Set lost focus during File menu inspection")
+            let snapshot = try exactFileMenuSnapshot(app)
+            try require(CFEqual(snapshot.0, fileMenu) && snapshot.2 == 1 && snapshot.1["selected"] as? Bool == true,
+                        "exact File menu did not become uniquely selected")
+            let candidates = try allElements(try children(fileMenu)).filter {
+                (try? role($0)) == (kAXMenuItemRole as String) && title($0) == "Save Live Set"
+            }
+            if candidates.count == 1, let enabled = attributeBool(candidates[0], kAXEnabledAttribute as String) {
+                saveEnabled = enabled
+                menuNavigationVerified = true
+                break
+            }
+            if candidates.count > 1 { throw LifecycleFailure(phase: phase, message: "Save Live Set menu item is ambiguous") }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        try require(saveEnabled != nil, "File menu did not expose one Save Live Set item before the bounded readiness deadline")
+        phase = "cancel-file-menu-after-save-readiness"
+        try requireFreshMenuFocus(app: app, pid: options.pid, sourceWindow: sourceWindow, menu: fileMenu)
+        let cancelActions = try actionNames(fileMenu)
+        try require(cancelActions.contains(kAXCancelAction as String), "File menu lacks AXCancel")
+        cancelAttempted = true
+        fileMenuCancelAttempted = true
+        let cancelError = AXUIElementPerformAction(fileMenu, kAXCancelAction as CFString)
+        try require(cancelError == .success, "File menu AXCancel failed; outcome unknown and never retry")
+        let cancelDeadline = Date().addingTimeInterval(menuReadinessTimeout)
+        var dismissed = false
+        while Date() < cancelDeadline {
+            try requireSameProcess(process, options: options)
+            try ensureNoDialogs(app)
+            let after = try exactFileMenuSnapshot(app)
+            try require(CFEqual(after.0, fileMenu), "File menu identity changed after AXCancel")
+            if after.2 == 0 && after.1["selected"] as? Bool == false {
+                dismissed = true
+                break
+            }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        try require(dismissed, "File menu remained selected after its one AXCancel; never retry")
+        try require(focusedWindowIs(app, sourceWindow) && NSWorkspace.shared.frontmostApplication?.processIdentifier == options.pid,
+                    "exact source Set focus changed after File menu dismissal")
+        let finalPin = try setPin(source)
+        try require(samePin(sourcePin, finalPin), "source Set bytes/identity changed during read-only readiness probe")
+        phase = "complete"
+        return ["format": "codex-devtools-live-save-readiness-v1", "status": "observed", "read_only": true,
+                "target": ["pid": options.pid, "bundle_identifier": options.bundleID, "process_generation": generation],
+                "source_set_url": source.absoluteString, "source_file": sourcePin, "save_enabled": saveEnabled!,
+                "file_menu": ["role": "AXMenuBarItem", "title": "File", "selected_at_inspection": true,
+                              "selected_after": false, "cancel_action": "AXCancel_succeeded"],
+                "actions": ["focus": "verified", "file_menu": "AXCancel_succeeded", "save": "not_attempted", "open": "not_attempted"]]
+    } catch {
+        // Best-effort cleanup only while the same process still owns the exact,
+        // frontmost source window and a fresh unique selected File element is
+        // identical to the one this probe opened. Never act on a stale AX handle.
+        // A failed AXCancel is uncertain; never retry it.
+        if menuOpenedByProbe && !cancelAttempted,
+           let currentProcess = NSRunningApplication(processIdentifier: options.pid),
+           currentProcess.bundleIdentifier == options.bundleID,
+           !currentProcess.isTerminated, !process.isTerminated,
+           currentProcess.bundleURL == process.bundleURL,
+           let currentLaunchDate = currentProcess.launchDate,
+           processGenerationValue(currentLaunchDate) == generation,
+           NSWorkspace.shared.runningApplications.filter({ $0.bundleIdentifier == options.bundleID }).count == 1,
+           NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == options.bundleID })?.processIdentifier == options.pid,
+           let focused = try? exactDocumentWindow(app, url: source),
+           CFEqual(focused, sourceWindow), focusedWindowIs(app, sourceWindow),
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == options.pid,
+           let current = try? exactFileMenuSnapshot(app),
+           current.2 == 1, current.1["selected"] as? Bool == true,
+           CFEqual(current.0, fileMenu),
+           let actions = try? actionNames(current.0), actions.contains(kAXCancelAction as String) {
+            cancelAttempted = true
+            fileMenuCancelAttempted = true
+            _ = AXUIElementPerformAction(current.0, kAXCancelAction as CFString)
+        }
+        throw error
+    }
+}
+
 func runOpenExisting(_ options: Options) throws -> [String: Any] {
     phase = "preflight"
     initialPID = Int(options.pid); initialBundleID = options.bundleID
@@ -3091,6 +3247,26 @@ if options.openExisting {
         let report = options.cancelSelectedFileMenu
             ? stoppedFileMenuCancel(options, error: message)
             : stoppedOpen(options, error: message)
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8) ?? "{}") }
+        exit(1)
+    }
+    exit(0)
+}
+if options.probeSaveReadiness {
+    do {
+        let report = try runSaveReadinessProbe(options)
+        let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        print(String(data: data, encoding: .utf8) ?? "{}")
+    } catch {
+        let message = (error as? LifecycleFailure)?.message ?? String(describing: error)
+        let report: [String: Any] = ["format": "codex-devtools-live-save-readiness-v1", "status": "stopped",
+            "read_only": true, "target": ["pid": initialPID ?? Int(options.pid), "bundle_identifier": initialBundleID ?? options.bundleID],
+            "phase": phase, "error": message,
+            "actions": ["focus": focusVerified ? "verified" : focusAttempted ? "outcome_unknown" : "not_attempted",
+                        "file_menu": fileMenuCancelAttempted ? "outcome_unknown" : menuNavigationAttempted ? "outcome_unknown" : "not_attempted",
+                        "save": "not_attempted", "open": "not_attempted"],
+            "manual_inspection_required": menuNavigationAttempted || fileMenuCancelAttempted,
+            "menu_diagnostics": menuDiagnostics ?? NSNull()]
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8) ?? "{}") }
         exit(1)
     }
