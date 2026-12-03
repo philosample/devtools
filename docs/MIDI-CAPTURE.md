@@ -47,6 +47,43 @@ READY-derived timing boundary. The combined command result is emitted as JSON.
 This is a source candidate and offline-tested path; it does not itself provide
 native acceptance or prove the expected fixture reached the selected source.
 
+### One-case guarded capture-play
+
+`midi capture-play --profile one-case` uses the same precompiled helper and
+validated passive-source READY callback for a fixed 2-second Play inside a
+24-second capture. It requires the exact process, bundle, local Set path, source
+UID and fresh all-off output Sync baseline already required by the guarded
+transport. Immediately before its Play press it reads the exact Set's
+Arrangement position sliders (`Transport.ArrangementPosition.Bars`, `.Beats`
+and `.Subdivisions`) and requires 1.1.1. The single latest-start deadline is
+READY + 17 seconds: 2 seconds of Play, the existing 2-second Stop/readback
+allowance, at least 1 second of observed post-Stop listener tail and 2 seconds
+of additional margin. Expiry is checked again directly at the Play action
+boundary. The `--help` output is host-independent and has no Live/Max effects.
+
+The command writes separate raw capture and transport receipts, then returns a
+`codex-devtools-capture-play-v1` JSON envelope. READY, Play press, observed
+Play-on, Stop press, observed Stop-off, packet callbacks, and the packet
+collection cutoff use Swift's `DispatchTime.now().uptimeNanoseconds`. The
+listener atomically closes packet collection and snapshots accepted events
+before endpoint recheck and teardown; cleanup time cannot lengthen the observed
+tail. The envelope checks that at least one packet callback falls after the
+actual Play press and before the Stop press, and that Stop-off precedes the
+packet collection cutoff by at least one second. Missing observations,
+mismatched run IDs, out-of-order boundaries, late Play, invalid transport state,
+or a short tail fail the envelope. It proves source-side overlap and observed
+transport state, not which device produced those packets or later native
+acceptance.
+
+```sh
+python3 -m codex_devtools midi capture-play --profile one-case \
+  --pid <verified-live-pid> --expected-bundle-id com.ableton.live \
+  --set /absolute/path/to/selected.als --expected-output-count <observed-count> \
+  --source-uid <verified-online-source-uid> \
+  --capture-out /private/tmp/one-case-source-capture.json \
+  --transport-receipt /private/tmp/one-case-transport.json
+```
+
 Each new run directory contains the original `.mmon`, `preflight.mmon`, parsed `events.json`/`events.csv`, and `receipt.json`. After MIDI Monitor closes the capture document, the CLI waits up to 30 seconds for a parseable save with a `streamSettings` mapping, a `portInputStream` list, all stream lists disconnected, and bytes unchanged for 0.5 seconds. A still-connected, malformed, unreadable, or changing document fails capture; it is never accepted as a completed capture. The receipt's capture hash is tied to the stable bytes that passed this validation, and a later file change causes failure. The receipt records configured and resolved source settings/IDs, requested interval, buffer size, elapsed time, app version when available, and SHA-256 hashes for the template, AppleScript adapter, native capture, preflight, and exports. Failure receipts hash any partial artifacts that were saved. Output directories and export files are created exclusively; existing paths are refused.
 
 `midi report` always prints the `.mmon` file hash, parser source hash, native document version and event count. Pass `--receipt` for a run-directory receipt to verify the exact capture bytes and path, event count, matching configured/resolved source identities, and either that the saved source settings still match them or that every validated stream list in the saved capture is empty. Receipt status `inconclusive` remains inspectable but causes report exit 1; receipt mismatches and malformed evidence exit 2. Reports without a receipt remain useful for historical captures but cannot prove the capture's source identity. `--expect` requires at least one explicit event-count rule; empty rules are rejected so a vacuous assertion cannot pass. Report exits 1 when an expectation fails. A full buffer produces an inconclusive capture result (exit 1); adapter or configuration failures exit 2. Partial evidence is retained on failure; the test document may remain open. A successful capture is not automatically a passing behavioral test. Use expectations requiring positive event counts when silence is not expected.

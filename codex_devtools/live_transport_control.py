@@ -768,6 +768,8 @@ def _native_command(
     capture_seconds: int | None = None,
     tail_seconds: int | None = None,
     margin_seconds: int | None = None,
+    require_arrangement_start: bool = False,
+    stop_ack_allowance_seconds: int | None = None,
 ) -> list[str]:
     command = [
         str(binary),
@@ -799,6 +801,12 @@ def _native_command(
         command.extend(("--capture-seconds", str(capture_seconds)))
         command.extend(("--tail-seconds", str(tail_seconds)))
         command.extend(("--margin-seconds", str(margin_seconds)))
+        if stop_ack_allowance_seconds is not None:
+            command.extend(
+                ("--stop-ack-allowance-seconds", str(stop_ack_allowance_seconds))
+            )
+        if require_arrangement_start:
+            command.append("--require-arrangement-start")
     if window_identity is not None:
         command.extend(("--window-identity", window_identity))
     if expected_generation is not None:
@@ -846,6 +854,8 @@ def run_live_transport(
     _capture_seconds: int | None = None,
     _tail_seconds: int | None = None,
     _margin_seconds: int | None = None,
+    _require_arrangement_start: bool = False,
+    _stop_ack_allowance_seconds: int | None = None,
 ) -> dict:
     """Inspect by default; explicitly play briefly or stop one exact Set."""
     if platform.system() != "Darwin":
@@ -957,20 +967,33 @@ def run_live_transport(
         _capture_seconds,
         _tail_seconds,
         _margin_seconds,
+        _stop_ack_allowance_seconds,
     )
     if any(value is not None for value in ready_values):
         if (
             selected_action != "play"
+            or type(_require_arrangement_start) is not bool
             or type(_ready_monotonic_ns) is not int
             or _ready_monotonic_ns <= 0
-            or any(type(value) is not int for value in ready_values[1:])
-            or _capture_seconds != 28
-            or _tail_seconds != 5
-            or _margin_seconds != 3
-            or play_for_seconds != 16
+            or any(type(value) is not int for value in ready_values[1:4])
+            or (
+                _stop_ack_allowance_seconds is not None
+                and type(_stop_ack_allowance_seconds) is not int
+            )
+            or not (
+                (
+                    play_for_seconds,
+                    _capture_seconds,
+                    _tail_seconds,
+                    _margin_seconds,
+                    _require_arrangement_start,
+                    _stop_ack_allowance_seconds,
+                )
+                in {(16, 28, 5, 3, False, None), (2, 24, 1, 2, True, 2)}
+            )
         ):
             raise ValueError(
-                "READY-bound Play requires the fixed 16s/28s/5s/3s Row 5 profile"
+                "READY-bound Play requires an approved fixed capture profile"
             )
         if (
             _prepared_helper is None
@@ -978,15 +1001,18 @@ def run_live_transport(
             or _prepared_helper.is_symlink()
         ):
             raise ValueError("READY-bound Play requires the precompiled regular helper")
-    elif _prepared_helper is not None:
-        if (
-            selected_action != "play"
-            or not _prepared_helper.is_file()
-            or _prepared_helper.is_symlink()
-        ):
-            raise ValueError(
-                "prepared helper is valid only for Play and must be a regular file"
-            )
+    elif _require_arrangement_start or _stop_ack_allowance_seconds is not None:
+        raise ValueError(
+            "Arrangement start and Stop acknowledgement guards require the approved READY profile"
+        )
+    elif _prepared_helper is not None and (
+        selected_action != "play"
+        or not _prepared_helper.is_file()
+        or _prepared_helper.is_symlink()
+    ):
+        raise ValueError(
+            "prepared helper is valid only for Play and must be a regular file"
+        )
 
     initial = _initial_receipt(
         selected_action, pid, expected_bundle_id, source_set, play_for_seconds
@@ -1161,6 +1187,8 @@ def run_live_transport(
                 capture_seconds=_capture_seconds,
                 tail_seconds=_tail_seconds,
                 margin_seconds=_margin_seconds,
+                require_arrangement_start=_require_arrangement_start,
+                stop_ack_allowance_seconds=_stop_ack_allowance_seconds,
             )
             try:
                 result = subprocess.run(

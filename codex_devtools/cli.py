@@ -253,6 +253,20 @@ def build_parser() -> argparse.ArgumentParser:
     row5.add_argument("--transport-receipt", required=True, type=Path)
     row5.add_argument("--max-events", type=int, default=256)
     row5.add_argument("--max-bytes", type=int, default=4096)
+    capture_play = midi_sub.add_parser(
+        "capture-play",
+        help="capture one passive MIDI source and run one guarded fixed-profile Play",
+    )
+    capture_play.add_argument("--profile", required=True, choices=("one-case",))
+    capture_play.add_argument("--pid", required=True, type=int)
+    capture_play.add_argument("--expected-bundle-id", required=True)
+    capture_play.add_argument("--set", required=True, type=Path)
+    capture_play.add_argument("--expected-output-count", required=True, type=int)
+    capture_play.add_argument("--source-uid", required=True, type=int)
+    capture_play.add_argument("--capture-out", required=True, type=Path)
+    capture_play.add_argument("--transport-receipt", required=True, type=Path)
+    capture_play.add_argument("--max-events", type=int, default=256)
+    capture_play.add_argument("--max-bytes", type=int, default=4096)
     ax = commands.add_parser(
         "ax", help="inspect macOS Accessibility and perform explicit bounded controls"
     )
@@ -1252,6 +1266,22 @@ def main(argv: list[str] | None = None) -> int:
                 from .row5_capture_play import capture_stock_random
 
                 result = capture_stock_random(
+                    pid=args.pid,
+                    expected_bundle_id=args.expected_bundle_id,
+                    set_path=args.set,
+                    source_uid=args.source_uid,
+                    expected_output_count=args.expected_output_count,
+                    capture_out=args.capture_out,
+                    transport_receipt=args.transport_receipt,
+                    max_events=args.max_events,
+                    max_bytes=args.max_bytes,
+                )
+                _json_out(result)
+                return 0 if result["status"] == "captured_and_played" else 1
+            if args.action == "capture-play":
+                from .row5_capture_play import capture_one_case
+
+                result = capture_one_case(
                     pid=args.pid,
                     expected_bundle_id=args.expected_bundle_id,
                     set_path=args.set,

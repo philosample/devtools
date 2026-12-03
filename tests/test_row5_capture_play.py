@@ -113,6 +113,48 @@ class Row5CapturePlayTests(unittest.TestCase):
         self.assertEqual(capture.call_args.kwargs["source_uid"], 7123)
         self.assertEqual(capture.call_args.kwargs["expected_output_count"], 18)
 
+    def test_one_case_cli_routes_profile_and_help_is_host_independent(self):
+        output = StringIO()
+        with (
+            patch(
+                "codex_devtools.row5_capture_play.capture_one_case",
+                return_value={"status": "captured_and_played"},
+            ) as capture,
+            redirect_stdout(output),
+        ):
+            code = main(
+                [
+                    "midi",
+                    "capture-play",
+                    "--profile",
+                    "one-case",
+                    "--pid",
+                    "384",
+                    "--expected-bundle-id",
+                    BUNDLE,
+                    "--set",
+                    "/private/tmp/case.als",
+                    "--expected-output-count",
+                    "18",
+                    "--source-uid",
+                    "7123",
+                    "--capture-out",
+                    "/private/tmp/capture.json",
+                    "--transport-receipt",
+                    "/private/tmp/transport.json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(output.getvalue()), {"status": "captured_and_played"}
+        )
+        self.assertEqual(capture.call_args.kwargs["pid"], 384)
+        help_output = StringIO()
+        with redirect_stdout(help_output), self.assertRaises(SystemExit) as raised:
+            main(["midi", "capture-play", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("--profile {one-case}", help_output.getvalue())
+
     def test_guarded_transport_accepts_16_and_rejects_17(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)
@@ -231,6 +273,162 @@ class Row5CapturePlayTests(unittest.TestCase):
             self.assertEqual(events[2][1], marker["observed_monotonic_nanoseconds"])
             self.assertEqual(result["profile"]["latest_start_after_ready_seconds"], 4)
 
+    def test_one_case_entry_uses_fixed_budget_and_requires_real_boundaries(self):
+        from codex_devtools.row5_capture_play import capture_one_case
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "one-case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            marker = {
+                "event": "READY",
+                "schema": READY_SCHEMA,
+                "run_id": "f2044274-a741-4df0-94ed-7aa6490a66ef",
+                "source_uid": 7123,
+                "process_id": 901,
+                "connected": True,
+                "observed_monotonic_nanoseconds": 10_000_000_000,
+            }
+
+            def compile_helper(_source, helper):
+                helper.write_bytes(b"offline test helper")
+                return subprocess.CompletedProcess(["swiftc"], 0, "", "")
+
+            def capture_source(out, source_uid, **kwargs):
+                kwargs["on_ready"](marker)
+                packets = [
+                    {
+                        "sequence": 0,
+                        "sourceUniqueID": source_uid,
+                        "coreMIDITimestamp": 1,
+                        "observedMonotonicNanoseconds": 11_005_000_000,
+                        "bytes": [0x90, 60, 100],
+                    },
+                    {
+                        "sequence": 1,
+                        "sourceUniqueID": source_uid,
+                        "coreMIDITimestamp": 2,
+                        "observedMonotonicNanoseconds": 12_500_000_000,
+                        "bytes": [0x80, 60, 0],
+                    },
+                ]
+                native = {
+                    "status": "captured",
+                    "runID": marker["run_id"],
+                    "processID": marker["process_id"],
+                    "requestedSourceUID": source_uid,
+                    "source": {
+                        "uniqueID": source_uid,
+                        "offline": False,
+                        "name": "Mock IAC",
+                        "displayName": "Mock IAC",
+                    },
+                    "requestedSeconds": 24,
+                    "maxEvents": 256,
+                    "maxBytes": 4096,
+                    "packets": packets,
+                    "packetCount": len(packets),
+                    "byteCount": 6,
+                    "startedMonotonicNanoseconds": 9_000_000_000,
+                    "packetCollectionEndedMonotonicNanoseconds": 40_000_000_000,
+                    "completedMonotonicNanoseconds": 90_000_000_000,
+                    "elapsedMonotonicNanoseconds": 81_000_000_000,
+                    "cleanup": {
+                        "sourceDisconnected": True,
+                        "inputPortDisposed": True,
+                        "clientDisposed": True,
+                    },
+                    "error": None,
+                }
+                receipt = {
+                    "format": "codex-devtools-raw-midi-source-capture-v1",
+                    "status": "captured",
+                    "run_id": marker["run_id"],
+                    "ready": marker,
+                    "native_returncode": 0,
+                    "ready_validated": True,
+                    "native": native,
+                }
+                out.write_text(json.dumps(receipt))
+                return receipt
+
+            def run_transport(*args, **kwargs):
+                self.assertEqual(kwargs["play_for_seconds"], 2)
+                self.assertEqual(kwargs["_capture_seconds"], 24)
+                self.assertEqual(kwargs["_tail_seconds"], 1)
+                self.assertEqual(kwargs["_margin_seconds"], 2)
+                self.assertTrue(kwargs["_require_arrangement_start"])
+                self.assertEqual(kwargs["_stop_ack_allowance_seconds"], 2)
+                report = {
+                    "status": "complete",
+                    "play_started_at_monotonic_ns": 11_000_000_000,
+                    "play_on_observed_monotonic_ns": 11_000_001_000,
+                    "stop_pressed_at_monotonic_ns": 13_000_000_000,
+                    "stop_off_observed_monotonic_ns": 13_000_001_000,
+                    "latest_play_start_monotonic_nanoseconds": 27_000_000_000,
+                    "arrangement_start": {
+                        "bars": 1,
+                        "beats": 1,
+                        "subdivisions": 1,
+                        "observed_at_monotonic_ns": 10_900_000_000,
+                    },
+                    "target": {"pid": 384, "bundle_identifier": BUNDLE},
+                    "set_url": set_path.as_uri(),
+                    "play_readback": "verified",
+                    "stop_play_readback": "verified",
+                    "transport_before_stop": {
+                        "play": 1,
+                        "link": 0,
+                        "arrangement_record": 0,
+                        "session_record": 0,
+                    },
+                    "transport": {
+                        "play": 0,
+                        "link": 0,
+                        "arrangement_record": 0,
+                        "session_record": 0,
+                    },
+                    "actions": {
+                        "play": {"outcome": "known"},
+                        "stop": {"outcome": "known"},
+                    },
+                }
+                kwargs["receipt_path"].write_text("offline transport artifact")
+                return report
+
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+                    side_effect=compile_helper,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.capture_source",
+                    side_effect=capture_source,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    side_effect=run_transport,
+                ),
+            ):
+                result = capture_one_case(
+                    pid=384,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+            self.assertEqual(result["format"], "codex-devtools-capture-play-v1")
+            self.assertEqual(result["status"], "captured_and_played")
+            self.assertEqual(result["profile"]["latest_start_after_ready_seconds"], 17)
+            self.assertTrue(result["capture_run_id_matches"])
+            self.assertEqual(result["timing"]["status"], "passed")
+
     def test_helper_compile_failure_never_starts_listener(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)
@@ -328,21 +526,126 @@ class Row5CapturePlayTests(unittest.TestCase):
         ).read_text()
         self.assertIn("func readyPlayLatestStart() throws -> UInt64?", source)
         self.assertIn(
-            "result.captureSeconds == 28, result.tailSeconds == 5, result.marginSeconds == 3",
+            "let row5 = result.playForSeconds == 16 && result.captureSeconds == 28 && result.tailSeconds == 5 && result.marginSeconds == 3",
             source,
         )
+        self.assertIn(
+            "let oneCase = result.playForSeconds == 2 && result.captureSeconds == 24 && result.tailSeconds == 1 && result.marginSeconds == 2 && result.stopAcknowledgementAllowanceSeconds == 2 && result.requireArrangementStart",
+            source,
+        )
+        self.assertIn("result.stopAcknowledgementAllowanceSeconds == 2", source)
+        self.assertIn('receipt["play_started_at_monotonic_ns"] = $0', source)
+        self.assertIn('receipt["stop_pressed_at_monotonic_ns"]', source)
+        self.assertIn('receipt["stop_off_observed_monotonic_ns"]', source)
+        self.assertIn("exactArrangementPositionControls(setWindow)", source)
+        self.assertIn("currentArrangementStartObservation(positionControls)", source)
+        press_body = source.split("func press(", 1)[1].split("func exactControls(", 1)[
+            0
+        ]
+        self.assertLess(
+            press_body.index("actionNames(element)"), press_body.index("let dispatchAt")
+        )
+        self.assertLess(
+            press_body.index("let dispatchAt"),
+            press_body.index("AXUIElementPerformAction"),
+        )
+        self.assertIn("latestStart: UInt64? = nil", source)
         self.assertIn("options.captureSeconds!", source)
         self.assertIn("playSeconds: options.playForSeconds", source)
         self.assertIn("tailSeconds: options.tailSeconds!", source)
         self.assertIn("marginSeconds: options.marginSeconds!", source)
         self.assertIn(
-            'try require(start <= latestStart, "READY-bound Play latest-start deadline expired; no Play action attempted")',
-            source,
+            "try require(row5PlayStartIsAllowed(now: dispatchAt, latestStart: latestStart)",
+            press_body,
         )
-        self.assertIn('try press(playControl, actionName: "play")', source)
+        listener = (
+            Path(__file__).parents[1] / "codex_devtools" / "midi_source_capture.swift"
+        ).read_text()
+        self.assertIn("let snapshot = state.finishCollection()", listener)
         self.assertLess(
-            source.index("try require(start <= latestStart"),
-            source.index('try press(playControl, actionName: "play")'),
+            listener.index("let snapshot = state.finishCollection()"),
+            listener.index("MIDIPortDisconnectSource(input, source)"),
+        )
+        self.assertIn(
+            "packetCollectionEndedMonotonicNanoseconds = snapshot.2", listener
+        )
+
+    def test_one_case_timing_requires_actual_transitions_and_full_tail(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        ready = {"observed_monotonic_nanoseconds": 10 * billion}
+        capture = {
+            "native": {
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "completedMonotonicNanoseconds": 90 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 11 * billion + 5,
+                    }
+                ],
+            }
+        }
+        transport = {
+            "play_started_at_monotonic_ns": 11 * billion,
+            "play_on_observed_monotonic_ns": 11 * billion + 10,
+            "stop_pressed_at_monotonic_ns": 13 * billion,
+            "stop_off_observed_monotonic_ns": 13 * billion + 20,
+            "latest_play_start_monotonic_nanoseconds": 27 * billion,
+            "status": "complete",
+            "target": {"pid": 384, "bundle_identifier": BUNDLE},
+            "set_url": Path("/private/tmp/case.als").as_uri(),
+            "transport": {
+                "play": 0,
+                "link": 0,
+                "arrangement_record": 0,
+                "session_record": 0,
+            },
+            "transport_before_stop": {
+                "play": 1,
+                "link": 0,
+                "arrangement_record": 0,
+                "session_record": 0,
+            },
+            "play_readback": "verified",
+            "stop_play_readback": "verified",
+            "actions": {"play": {"outcome": "known"}, "stop": {"outcome": "known"}},
+            "arrangement_start": {
+                "bars": 1,
+                "beats": 1,
+                "subdivisions": 1,
+                "observed_at_monotonic_ns": 10_900_000_000,
+            },
+        }
+        args = {
+            "pid": 384,
+            "bundle_id": BUNDLE,
+            "set_path": Path("/private/tmp/case.als"),
+            "source_uid": 7123,
+        }
+        self.assertEqual(
+            assess_one_case_timing(ready, capture, transport, **args)["status"],
+            "passed",
+        )
+        transport.pop("stop_off_observed_monotonic_ns")
+        self.assertEqual(
+            assess_one_case_timing(ready, capture, transport, **args)["status"],
+            "incomplete",
+        )
+        transport["stop_off_observed_monotonic_ns"] = 39_500_000_000
+        self.assertEqual(
+            assess_one_case_timing(ready, capture, transport, **args)[
+                "tail_minimum_met"
+            ],
+            False,
+        )
+        transport["arrangement_start"].pop("observed_at_monotonic_ns")
+        self.assertFalse(
+            assess_one_case_timing(ready, capture, transport, **args)[
+                "arrangement_start_matches"
+            ]
         )
 
     def test_production_swift_deadline_accepts_on_time_and_refuses_expired_start(self):
@@ -366,11 +669,50 @@ class Row5CapturePlayTests(unittest.TestCase):
             + "precondition(row5PlayStartIsAllowed(now: deadline, latestStart: deadline))\n"
             + "precondition(!row5PlayStartIsAllowed(now: deadline + 1, latestStart: deadline))\n"
             + "precondition(row5LatestPlayStart(ready: ready, captureSeconds: 28, playSeconds: 16, tailSeconds: 10, marginSeconds: 3) == nil)\n"
+            + "let oneCaseDeadline = row5LatestPlayStart(ready: ready, captureSeconds: 24, playSeconds: 2, tailSeconds: 1, marginSeconds: 2, stopAcknowledgementAllowanceSeconds: 2)!\n"
+            + "precondition(oneCaseDeadline == 26_000_000_000)\n"
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)
             main = root / "main.swift"
             binary = root / "deadline"
+            main.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                [swiftc, str(main), "-o", str(binary)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run(
+                [str(binary)], capture_output=True, text=True, check=False, timeout=5
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_production_arrangement_position_guard_accepts_only_one_one_one(self):
+        swiftc = shutil.which("swiftc")
+        if swiftc is None:
+            self.skipTest(
+                "Swift compiler unavailable; source contract test covers the guard"
+            )
+        source = (
+            Path(__file__).parents[1] / "codex_devtools" / "live_transport.swift"
+        ).read_text()
+        snippet = source.split("func arrangementStartIsOneOneOne(", 1)[1].split(
+            "\n}", 1
+        )[0]
+        harness = (
+            "func arrangementStartIsOneOneOne("
+            + snippet
+            + "\n}\n"
+            + "precondition(arrangementStartIsOneOneOne(bars: 1, beats: 1, subdivisions: 1))\n"
+            + "precondition(!arrangementStartIsOneOneOne(bars: 32, beats: 1, subdivisions: 3))\n"
+        )
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            main = root / "main.swift"
+            binary = root / "arrangement-guard"
             main.write_text(harness, encoding="utf-8")
             compiled = subprocess.run(
                 [swiftc, str(main), "-o", str(binary)],
