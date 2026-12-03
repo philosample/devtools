@@ -172,8 +172,11 @@ manual inspection after an attempted stop. There is no resume or automatic
 replay. Total application window count and Settings window index may change;
 the bounded Settings tree limits, element count, checkbox count, descriptions,
 roles, enabled states and traversal indices remain exact. This new path has
-offline CLI-double coverage only; it does not
-establish a native restore on Live or authorize a MIDI wire test.
+offline CLI-double coverage. Separately, a verified Live Beta trial completed
+seven approved settings actions: three input Track and four output Sync flags.
+A fresh full inventory then matched all 122 controls. This evidence applies
+only to preference restoration and readback in that Live process; it does not
+establish MIDI wire output or hardware response.
 
 This proves only the point-in-time Accessibility state of these settings for
 one Live process. It does not observe MIDI packets, establish transport/play
