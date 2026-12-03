@@ -23,7 +23,7 @@ from .live_midi_sync_control import (
 
 FORMAT = "codex-devtools-live-transport-receipt-v1"
 MIN_PLAY_SECONDS = 1
-MAX_PLAY_SECONDS = 15
+MAX_PLAY_SECONDS = 16
 MAX_EXPECTED_OUTPUT_COUNT = 128
 COMPILE_TIMEOUT_SECONDS = 60
 NATIVE_TIMEOUT_SECONDS = 240
@@ -764,6 +764,12 @@ def _native_command(
     preflight_path: Path | None = None,
     preflight_hash: str | None = None,
     position: tuple[float, float] | None = None,
+    ready_monotonic_ns: int | None = None,
+    capture_seconds: int | None = None,
+    tail_seconds: int | None = None,
+    margin_seconds: int | None = None,
+    require_arrangement_start: bool = False,
+    stop_ack_allowance_seconds: int | None = None,
 ) -> list[str]:
     command = [
         str(binary),
@@ -790,6 +796,17 @@ def _native_command(
         command.extend(
             ("--baseline", str(baseline_path), "--baseline-sha256", baseline_hash)
         )
+    if ready_monotonic_ns is not None:
+        command.extend(("--ready-monotonic-ns", str(ready_monotonic_ns)))
+        command.extend(("--capture-seconds", str(capture_seconds)))
+        command.extend(("--tail-seconds", str(tail_seconds)))
+        command.extend(("--margin-seconds", str(margin_seconds)))
+        if stop_ack_allowance_seconds is not None:
+            command.extend(
+                ("--stop-ack-allowance-seconds", str(stop_ack_allowance_seconds))
+            )
+        if require_arrangement_start:
+            command.append("--require-arrangement-start")
     if window_identity is not None:
         command.extend(("--window-identity", window_identity))
     if expected_generation is not None:
@@ -832,6 +849,13 @@ def run_live_transport(
     preflight_sha256: str | None = None,
     position_x: float | None = None,
     position_y: float | None = None,
+    _prepared_helper: Path | None = None,
+    _ready_monotonic_ns: int | None = None,
+    _capture_seconds: int | None = None,
+    _tail_seconds: int | None = None,
+    _margin_seconds: int | None = None,
+    _require_arrangement_start: bool = False,
+    _stop_ack_allowance_seconds: int | None = None,
 ) -> dict:
     """Inspect by default; explicitly play briefly or stop one exact Set."""
     if platform.system() != "Darwin":
@@ -923,7 +947,7 @@ def run_live_transport(
                 or not MIN_PLAY_SECONDS <= play_for_seconds <= MAX_PLAY_SECONDS
             ):
                 raise ValueError(
-                    "play duration must be an integer from 1 to 15 seconds"
+                    f"play duration must be an integer from 1 to {MAX_PLAY_SECONDS} seconds"
                 )
             if (
                 type(expected_count) is not int
@@ -937,6 +961,58 @@ def run_live_transport(
                 "--play-for-seconds and --expected-count are valid only for play"
             )
         selected_action = action
+
+    ready_values = (
+        _ready_monotonic_ns,
+        _capture_seconds,
+        _tail_seconds,
+        _margin_seconds,
+        _stop_ack_allowance_seconds,
+    )
+    if any(value is not None for value in ready_values):
+        if (
+            selected_action != "play"
+            or type(_require_arrangement_start) is not bool
+            or type(_ready_monotonic_ns) is not int
+            or _ready_monotonic_ns <= 0
+            or any(type(value) is not int for value in ready_values[1:4])
+            or (
+                _stop_ack_allowance_seconds is not None
+                and type(_stop_ack_allowance_seconds) is not int
+            )
+            or not (
+                (
+                    play_for_seconds,
+                    _capture_seconds,
+                    _tail_seconds,
+                    _margin_seconds,
+                    _require_arrangement_start,
+                    _stop_ack_allowance_seconds,
+                )
+                in {(16, 28, 5, 3, False, None), (2, 24, 1, 2, True, 2)}
+            )
+        ):
+            raise ValueError(
+                "READY-bound Play requires an approved fixed capture profile"
+            )
+        if (
+            _prepared_helper is None
+            or not _prepared_helper.is_file()
+            or _prepared_helper.is_symlink()
+        ):
+            raise ValueError("READY-bound Play requires the precompiled regular helper")
+    elif _require_arrangement_start or _stop_ack_allowance_seconds is not None:
+        raise ValueError(
+            "Arrangement start and Stop acknowledgement guards require the approved READY profile"
+        )
+    elif _prepared_helper is not None and (
+        selected_action != "play"
+        or not _prepared_helper.is_file()
+        or _prepared_helper.is_symlink()
+    ):
+        raise ValueError(
+            "prepared helper is valid only for Play and must be a regular file"
+        )
 
     initial = _initial_receipt(
         selected_action, pid, expected_bundle_id, source_set, play_for_seconds
@@ -1027,7 +1103,9 @@ def run_live_transport(
             source = Path(__file__).with_name("live_transport.swift")
             compilation = None
             try:
-                if selected_action == "inspect":
+                if _prepared_helper is not None:
+                    binary = _prepared_helper
+                elif selected_action == "inspect":
                     binary = _cached_inspection_helper(source)
                 else:
                     compilation = _compile_helper(source, binary)
@@ -1105,6 +1183,12 @@ def run_live_transport(
                 position=requested_position
                 if selected_action == "position-window" and not execute
                 else None,
+                ready_monotonic_ns=_ready_monotonic_ns,
+                capture_seconds=_capture_seconds,
+                tail_seconds=_tail_seconds,
+                margin_seconds=_margin_seconds,
+                require_arrangement_start=_require_arrangement_start,
+                stop_ack_allowance_seconds=_stop_ack_allowance_seconds,
             )
             try:
                 result = subprocess.run(

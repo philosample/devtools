@@ -30,6 +30,12 @@ struct Options {
     var preflightHash = ""
     var positionX: Double?
     var positionY: Double?
+    var readyMonotonicNanoseconds: UInt64?
+    var captureSeconds: Int?
+    var tailSeconds: Int?
+    var marginSeconds: Int?
+    var stopAcknowledgementAllowanceSeconds: Int?
+    var requireArrangementStart = false
 }
 
 struct TransportFailure: Error {
@@ -99,6 +105,11 @@ func parseOptions() throws -> Options {
             index += 1
             continue
         }
+        if key == "--require-arrangement-start" {
+            result.requireArrangementStart = true
+            index += 1
+            continue
+        }
         guard index + 1 < args.count else {
             throw TransportFailure(phase: "arguments", message: "missing value for \(key)")
         }
@@ -113,10 +124,27 @@ func parseOptions() throws -> Options {
         case "--set": result.setPath = value
         case "--action": result.action = value
         case "--play-for-seconds":
-            guard let parsed = Int(value), (1...15).contains(parsed) else {
-                throw TransportFailure(phase: "arguments", message: "play duration must be an integer from 1 to 15 seconds")
+            guard let parsed = Int(value), (1...16).contains(parsed) else {
+                throw TransportFailure(phase: "arguments", message: "play duration must be an integer from 1 to 16 seconds")
             }
             result.playForSeconds = parsed
+        case "--ready-monotonic-ns":
+            guard let parsed = UInt64(value), parsed > 0 else {
+                throw TransportFailure(phase: "arguments", message: "READY monotonic timestamp must be positive")
+            }
+            result.readyMonotonicNanoseconds = parsed
+        case "--capture-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "capture duration must be an integer") }
+            result.captureSeconds = parsed
+        case "--tail-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "tail duration must be an integer") }
+            result.tailSeconds = parsed
+        case "--margin-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "safety margin must be an integer") }
+            result.marginSeconds = parsed
+        case "--stop-ack-allowance-seconds":
+            guard let parsed = Int(value) else { throw TransportFailure(phase: "arguments", message: "Stop acknowledgement allowance must be an integer") }
+            result.stopAcknowledgementAllowanceSeconds = parsed
         case "--expected-count":
             guard let parsed = Int(value), (1...128).contains(parsed) else {
                 throw TransportFailure(phase: "arguments", message: "expected output count must be 1–128")
@@ -193,13 +221,24 @@ func parseOptions() throws -> Options {
         }
     }
     if result.action == "play" {
-        guard (1...15).contains(result.playForSeconds), result.expectedCount > 0,
+        guard (1...16).contains(result.playForSeconds), result.expectedCount > 0,
               !result.baselinePath.isEmpty, result.baselineHash.count == 64 else {
-            throw TransportFailure(phase: "arguments", message: "play requires a 1–15 second duration, output count and checked baseline")
+            throw TransportFailure(phase: "arguments", message: "play requires a 1–16 second duration, output count and checked baseline")
+        }
+        let readyValues = [result.captureSeconds, result.tailSeconds, result.marginSeconds]
+        if result.readyMonotonicNanoseconds != nil || readyValues.contains(where: { $0 != nil }) {
+            let row5 = result.playForSeconds == 16 && result.captureSeconds == 28 && result.tailSeconds == 5 && result.marginSeconds == 3 && result.stopAcknowledgementAllowanceSeconds == nil && !result.requireArrangementStart
+            let oneCase = result.playForSeconds == 2 && result.captureSeconds == 24 && result.tailSeconds == 1 && result.marginSeconds == 2 && result.stopAcknowledgementAllowanceSeconds == 2 && result.requireArrangementStart
+            guard (row5 || oneCase), result.readyMonotonicNanoseconds != nil else {
+                throw TransportFailure(phase: "arguments", message: "READY-bound Play requires an approved fixed profile")
+            }
+        } else if result.requireArrangementStart || result.stopAcknowledgementAllowanceSeconds != nil {
+            throw TransportFailure(phase: "arguments", message: "Arrangement start guard is valid only for the approved one-case READY profile")
         }
     } else {
-        guard result.playForSeconds == 0 else {
-            throw TransportFailure(phase: "arguments", message: "play duration is valid only for play")
+        guard result.playForSeconds == 0, result.readyMonotonicNanoseconds == nil,
+              result.captureSeconds == nil, result.tailSeconds == nil, result.marginSeconds == nil else {
+            throw TransportFailure(phase: "arguments", message: "play and READY timing options are valid only for play")
         }
     }
     return result
@@ -300,11 +339,21 @@ func setAction(_ name: String, outcome: String, detail: String? = nil) {
     manualInspectionRequired = actions.values.contains { $0["outcome"] as? String == "unknown" }
 }
 
-func press(_ element: AXUIElement, actionName: String) throws {
+func press(_ element: AXUIElement, actionName: String,
+           latestStart: UInt64? = nil,
+           beforeDispatch: (() throws -> Void)? = nil,
+           onDispatch: ((UInt64) -> Void)? = nil) throws {
     try require(try enabled(element), "exact \(actionName) control is disabled")
     try require(try actionNames(element).contains(kAXPressAction as String), "exact \(actionName) control does not support AXPress")
-    setAction(actionName, outcome: "unknown")
     AXUIElementSetMessagingTimeout(element, 2.0)
+    try beforeDispatch?()
+    let dispatchAt = DispatchTime.now().uptimeNanoseconds
+    if let latestStart {
+        try require(row5PlayStartIsAllowed(now: dispatchAt, latestStart: latestStart),
+                    "READY-bound Play latest-start deadline expired after AX preflight; no action attempted")
+    }
+    onDispatch?(dispatchAt)
+    setAction(actionName, outcome: "unknown")
     let error = AXUIElementPerformAction(element, kAXPressAction as CFString)
     guard error == .success else {
         setAction(actionName, outcome: "unknown", detail: "AXPress returned \(error.rawValue); effect is uncertain")
@@ -662,12 +711,17 @@ func waitForValueUntilDeadline(
     deadline: UInt64,
     now: () -> UInt64,
     read: () throws -> Int,
-    pump: () -> Void
+    pump: () -> Void,
+    onObserved: ((UInt64) -> Void)? = nil
 ) throws -> Bool {
     while now() < deadline {
         let value = try read()
-        if now() >= deadline { return false }
-        if value == expected { return true }
+        let observedAt = now()
+        if observedAt >= deadline { return false }
+        if value == expected {
+            onObserved?(observedAt)
+            return true
+        }
         pump()
     }
     return false
@@ -683,7 +737,8 @@ func waitForTransportValue(
     window: AXUIElement,
     url: URL,
     title: String,
-    deadline: UInt64
+    deadline: UInt64,
+    onObserved: ((UInt64) -> Void)? = nil
 ) throws -> Bool {
     let guardedRead = { () throws -> Int in
         try require(currentProcessMatches(pid, bundleID: bundleID), "Live process identity changed during \(controlName) readback")
@@ -699,8 +754,69 @@ func waitForTransportValue(
         deadline: deadline,
         now: { DispatchTime.now().uptimeNanoseconds },
         read: guardedRead,
-        pump: { pumpRunLoopTurn(until: deadline) }
+        pump: { pumpRunLoopTurn(until: deadline) },
+        onObserved: onObserved
     )
+}
+
+func exactArrangementPositionControls(_ window: AXUIElement) throws -> [String: AXUIElement] {
+    let identities = [
+        "Transport.ArrangementPosition.Bars",
+        "Transport.ArrangementPosition.Beats",
+        "Transport.ArrangementPosition.Subdivisions",
+    ]
+    var controls: [String: AXUIElement] = [:]
+    for element in try elementTree([window]) {
+        guard let identifier = optionalString(element, "AXIdentifier") else { continue }
+        if identifier.hasPrefix("Transport.ArrangementPosition."), !identities.contains(identifier) {
+            throw TransportFailure(phase: phase, message: "unknown Arrangement position AX identifier: \(identifier)")
+        }
+        guard identities.contains(identifier) else { continue }
+        try require(try role(element) == "AXSlider",
+                    "Arrangement position AX role changed: \(identifier)")
+        try require(controls[identifier] == nil, "duplicate Arrangement position element: \(identifier)")
+        controls[identifier] = element
+    }
+    try require(Set(controls.keys) == Set(identities), "one or more exact Arrangement position elements are missing")
+    return controls
+}
+
+func currentArrangementStartObservation(_ controls: [String: AXUIElement]) throws -> [String: Any] {
+    let identities = [
+        "Transport.ArrangementPosition.Bars",
+        "Transport.ArrangementPosition.Beats",
+        "Transport.ArrangementPosition.Subdivisions",
+    ]
+    try require(Set(controls.keys) == Set(identities), "one or more exact Arrangement position elements are missing")
+    var values: [String: Int] = [:]
+    for identifier in identities {
+        guard let element = controls[identifier],
+              try role(element) == "AXSlider",
+              optionalString(element, "AXIdentifier") == identifier,
+              let raw = try axValue(element, kAXValueAttribute as String) as? NSNumber,
+              CFGetTypeID(raw) != CFBooleanGetTypeID() else {
+            throw TransportFailure(phase: phase, message: "Arrangement position value is missing or malformed: \(identifier)")
+        }
+        let number = raw.doubleValue
+        try require(number.isFinite && number.rounded(.towardZero) == number && number >= 1 && number <= 1_000_000,
+                    "Arrangement position value is outside the reviewed integer range: \(identifier)")
+        values[identifier] = Int(number)
+    }
+    let bars = values[identities[0]]!
+    let beats = values[identities[1]]!
+    let subdivisions = values[identities[2]]!
+    try require(arrangementStartIsOneOneOne(bars: bars, beats: beats, subdivisions: subdivisions),
+                "one-case capture requires Arrangement position 1.1.1; observed \(bars).\(beats).\(subdivisions)")
+    return [
+        "bars": bars,
+        "beats": beats,
+        "subdivisions": subdivisions,
+        "observed_at_monotonic_ns": DispatchTime.now().uptimeNanoseconds,
+    ]
+}
+
+func arrangementStartIsOneOneOne(bars: Int, beats: Int, subdivisions: Int) -> Bool {
+    bars == 1 && beats == 1 && subdivisions == 1
 }
 
 func acknowledgementDeadline(maxSeconds: Double, cappedBy deadline: UInt64) -> UInt64 {
@@ -1407,6 +1523,39 @@ func validateBaselineAge(_ observed: String) throws {
     }
 }
 
+func row5LatestPlayStart(
+    ready: UInt64,
+    captureSeconds: Int,
+    playSeconds: Int,
+    tailSeconds: Int,
+    marginSeconds: Int,
+    stopAcknowledgementAllowanceSeconds: Int = 0
+) -> UInt64? {
+    let available = captureSeconds - playSeconds - tailSeconds - marginSeconds - stopAcknowledgementAllowanceSeconds
+    guard available > 0 else { return nil }
+    let (deadline, overflow) = ready.addingReportingOverflow(UInt64(available) * 1_000_000_000)
+    return overflow ? nil : deadline
+}
+
+func row5PlayStartIsAllowed(now: UInt64, latestStart: UInt64) -> Bool {
+    now <= latestStart
+}
+
+func readyPlayLatestStart() throws -> UInt64? {
+    guard let ready = options.readyMonotonicNanoseconds else { return nil }
+    guard let deadline = row5LatestPlayStart(
+        ready: ready,
+        captureSeconds: options.captureSeconds!,
+        playSeconds: options.playForSeconds,
+        tailSeconds: options.tailSeconds!,
+        marginSeconds: options.marginSeconds!,
+        stopAcknowledgementAllowanceSeconds: options.stopAcknowledgementAllowanceSeconds ?? 0
+    ) else {
+        throw TransportFailure(phase: phase, message: "READY latest-start deadline overflowed or is non-positive")
+    }
+    return deadline
+}
+
 func validateCurrentOutputs(_ settings: AXUIElement, baseline: [String: Any]) throws {
     let rows = baseline["outputs"] as! [[String: Any]]
     let expected = Dictionary(uniqueKeysWithValues: rows.map { ($0["name"] as! String, $0["description"] as! String) })
@@ -1598,12 +1747,21 @@ func run() throws -> [String: Any] {
     try require(initialState["arrangement_record"] as? Int == 0, "Play preflight requires Arrangement Record off")
     try require(initialState["session_record"] as? Int == 0, "Play preflight requires Session Record off")
 
+    if let latestStart = try readyPlayLatestStart() {
+        receipt["latest_play_start_monotonic_nanoseconds"] = latestStart
+        try require(row5PlayStartIsAllowed(now: DispatchTime.now().uptimeNanoseconds, latestStart: latestStart),
+                    "READY-bound Play latest-start deadline expired; no action attempted")
+    }
+
     setWindow = try closeSettingsAfterIsolation(
         app, pid: options.pid, process: process, settings: settingsWindow,
         setWindow: setWindow, setTitle: setTitle, baseline: baseline
     )
     try validateBaselineAge(observedAt)
     controls = try exactControls(setWindow)
+    let positionControls = options.requireArrangementStart
+        ? try exactArrangementPositionControls(setWindow)
+        : nil
     try require(controls["Play"]?.value == 0, "Play preflight requires stopped transport")
     try require(controls["Link"]?.value == 0 && controls["Arrangement Record"]?.value == 0 && controls["Session Record"]?.value == 0,
                 "Link or recording state changed before Play")
@@ -1620,14 +1778,42 @@ func run() throws -> [String: Any] {
     try require(linkBeforePress == 0 && arrangementBeforePress == 0 && sessionBeforePress == 0,
                 "Link or recording state changed immediately before Play")
     try require(frontmost(options.pid) && focusedWindowIs(app, setWindow), "exact Set window lost focus immediately before Play")
-
     let playGeneration = try processGeneration(process)
-    let start = DispatchTime.now().uptimeNanoseconds
-    let deadline = start + UInt64(options.playForSeconds) * 1_000_000_000
+    let latestStart = try readyPlayLatestStart()
+    if let latestStart, let ready = options.readyMonotonicNanoseconds {
+        receipt["ready_monotonic_nanoseconds"] = ready
+        receipt["latest_play_start_monotonic_nanoseconds"] = latestStart
+    }
+    var deadline: UInt64?
     phase = "play"
     let playControl = controls["Play"]!.element
     do {
-        try press(playControl, actionName: "play")
+        try press(playControl, actionName: "play", latestStart: latestStart, beforeDispatch: {
+            let currentWindow = try exactSetWindow(app, url: pathURL)
+            try require(CFEqual(currentWindow, setWindow), "original Set window changed before Play AXPress")
+            try validateWindowDocument(currentWindow, url: pathURL)
+            for name in ["Play", "Link", "Arrangement Record", "Session Record"] {
+                try validateControlIdentity(controls[name]!.element, name: name)
+            }
+            let playAtDispatch = try checkboxValue(controls["Play"]!.element)
+            let linkAtDispatch = try checkboxValue(controls["Link"]!.element)
+            let arrangementAtDispatch = try checkboxValue(controls["Arrangement Record"]!.element)
+            let sessionAtDispatch = try checkboxValue(controls["Session Record"]!.element)
+            try require(playAtDispatch == 0 && linkAtDispatch == 0 &&
+                        arrangementAtDispatch == 0 && sessionAtDispatch == 0,
+                        "transport guard changed immediately before Play AXPress")
+            if let positionControls {
+                receipt["arrangement_start"] = try currentArrangementStartObservation(positionControls)
+            }
+            try require(currentProcessMatches(options.pid, bundleID: options.bundleID) &&
+                        frontmost(options.pid) && focusedWindowIs(app, currentWindow),
+                        "exact process or Set focus changed during Play AXPress preflight")
+        }, onDispatch: {
+            deadline = $0 + UInt64(options.playForSeconds) * 1_000_000_000
+            receipt["play_started_at_monotonic_ns"] = $0
+            receipt["stop_deadline_monotonic_ns"] = deadline
+        })
+        guard let deadline else { throw TransportFailure(phase: phase, message: "Play action boundary timestamp was not recorded") }
         let playAckDeadline = acknowledgementDeadline(maxSeconds: 2.0, cappedBy: deadline)
         let playAcknowledged = try waitForTransportValue(
             1,
@@ -1639,7 +1825,8 @@ func run() throws -> [String: Any] {
             window: setWindow,
             url: pathURL,
             title: setTitle,
-            deadline: playAckDeadline
+            deadline: playAckDeadline,
+            onObserved: { receipt["play_on_observed_monotonic_ns"] = $0 }
         )
         receipt["play_readback"] = playAcknowledged ? "verified" : "not_observed_before_bound"
         guard playAcknowledged else {
@@ -1664,8 +1851,14 @@ func run() throws -> [String: Any] {
         receipt["manual_inspection_required"] = manualInspectionRequired
         return receipt
     }
-    receipt["play_started_at_monotonic_ns"] = start
-    receipt["stop_deadline_monotonic_ns"] = deadline
+    guard let deadline else {
+        receipt["status"] = "stopped"
+        receipt["phase"] = "play"
+        receipt["error"] = "Play action boundary timestamp is unavailable"
+        receipt["actions"] = actions
+        receipt["manual_inspection_required"] = manualInspectionRequired
+        return receipt
+    }
 
     let now = DispatchTime.now().uptimeNanoseconds
     if now < deadline {
@@ -1702,7 +1895,9 @@ func run() throws -> [String: Any] {
             "session_record": sessionAtStop,
         ]
         try require(!stopProcess.isTerminated && frontmost(options.pid) && focusedWindowIs(app, stopWindow), "exact Set window lost focus before timed Stop")
-        try press(beforeStop["Stop"]!.element, actionName: "stop")
+        try press(beforeStop["Stop"]!.element, actionName: "stop", onDispatch: {
+            receipt["stop_pressed_at_monotonic_ns"] = $0
+        })
         let stopAckDeadline = acknowledgementDeadline(maxSeconds: 2.0, cappedBy: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
         let stopAcknowledged = try waitForTransportValue(
             0,
@@ -1714,7 +1909,8 @@ func run() throws -> [String: Any] {
             window: stopWindow,
             url: pathURL,
             title: setTitle,
-            deadline: stopAckDeadline
+            deadline: stopAckDeadline,
+            onObserved: { receipt["stop_off_observed_monotonic_ns"] = $0 }
         )
         receipt["stop_play_readback"] = stopAcknowledged ? "verified" : "not_observed_before_bound"
         try require(stopAcknowledged, "timed Stop did not read back Play off within the acknowledgement bound")

@@ -2407,7 +2407,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             set_path.write_bytes(b"test Set")
             for duration, expected_count, message in (
                 (0, 23, "duration"),
-                (16, 23, "duration"),
+                (17, 23, "duration"),
                 (1, None, "expected output count"),
                 (1, 0, "expected output count"),
                 (1, -1, "expected output count"),
@@ -2649,7 +2649,8 @@ precondition(!late && lateClock.reads == 1)
         self.assertIn("DispatchTime.now().uptimeNanoseconds", source)
         self.assertIn("RunLoop.current.run(", source)
         self.assertIn(
-            'try press(beforeStop["Stop"]!.element, actionName: "stop")', source
+            'try press(beforeStop["Stop"]!.element, actionName: "stop", onDispatch:',
+            source,
         )
         self.assertIn("try checkedBaseline()", source)
         self.assertIn(
@@ -2687,15 +2688,17 @@ precondition(!late && lateClock.reads == 1)
         baseline_freshness = source.index(
             "try validateBaselineAge(observedAt)", sync_scan
         )
-        play_press = source.index('try press(playControl, actionName: "play")')
+        play_press = source.index(
+            'try press(playControl, actionName: "play", latestStart:'
+        )
         self.assertLess(baseline_freshness, play_press)
         deadline_wait = source.index("pumpRunLoop(until: deadline)")
         timed_stop = source.index(
-            'try press(beforeStop["Stop"]!.element, actionName: "stop")'
+            'try press(beforeStop["Stop"]!.element, actionName: "stop", onDispatch:'
         )
         self.assertLess(deadline_wait, timed_stop)
         self.assertIn(
-            "let deadline = start + UInt64(options.playForSeconds) * 1_000_000_000",
+            "deadline = $0 + UInt64(options.playForSeconds) * 1_000_000_000",
             source,
         )
         self.assertIn(
@@ -2717,7 +2720,9 @@ precondition(!late && lateClock.reads == 1)
         self.assertIn("func pumpRunLoop(until deadline: UInt64)", source)
         self.assertIn("RunLoop.current.run(", source)
         self.assertNotIn("Thread.sleep", source)
-        play_press = source.index('try press(playControl, actionName: "play")')
+        play_press = source.index(
+            'try press(playControl, actionName: "play", latestStart:'
+        )
         play_ack = source.index(
             "let playAcknowledged = try waitForTransportValue(", play_press
         )
@@ -2726,7 +2731,8 @@ precondition(!late && lateClock.reads == 1)
         )
         deadline_wait = source.index("pumpRunLoop(until: deadline)", attempted_gate)
         timed_stop = source.index(
-            'try press(beforeStop["Stop"]!.element, actionName: "stop")', deadline_wait
+            'try press(beforeStop["Stop"]!.element, actionName: "stop", onDispatch:',
+            deadline_wait,
         )
         stop_ack = source.index(
             "let stopAcknowledged = try waitForTransportValue(", timed_stop

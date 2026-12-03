@@ -23,6 +23,7 @@ final class CaptureState {
     var byteCount = 0
     var error: String? = nil
     var signaled = false
+    var collectionEndedMonotonicNanoseconds: UInt64 = 0
 
     init(sourceUID: Int32, maxEvents: Int, maxBytes: Int) {
         expectedSourceUID = sourceUID
@@ -33,7 +34,7 @@ final class CaptureState {
     func append(_ bytes: [UInt8], timestamp: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if error != nil { return false }
+        if error != nil || collectionEndedMonotonicNanoseconds != 0 { return false }
         if packets.count >= maxEvents || bytes.count > maxBytes - byteCount {
             error = packets.count >= maxEvents ? "event_limit_reached" : "byte_limit_reached"
             signalLocked()
@@ -68,6 +69,15 @@ final class CaptureState {
             done.signal()
         }
     }
+
+    func finishCollection() -> ([CapturedPacket], Int, UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if collectionEndedMonotonicNanoseconds == 0 {
+            collectionEndedMonotonicNanoseconds = DispatchTime.now().uptimeNanoseconds
+        }
+        return (packets, byteCount, collectionEndedMonotonicNanoseconds)
+    }
 }
 
 struct SourceIdentity: Codable {
@@ -90,6 +100,9 @@ struct CaptureResult: Codable {
     var packetCount = 0
     var byteCount = 0
     var elapsedMonotonicNanoseconds: UInt64 = 0
+    var startedMonotonicNanoseconds: UInt64 = 0
+    var completedMonotonicNanoseconds: UInt64 = 0
+    var packetCollectionEndedMonotonicNanoseconds: UInt64 = 0
     var cleanup: [String: Bool] = [:]
     var error: String? = nil
 }
@@ -148,6 +161,7 @@ func run(sourceUID: Int32, seconds: Double, maxEvents: Int, maxBytes: Int, runID
     result.maxEvents = maxEvents
     result.maxBytes = maxBytes
     let started = DispatchTime.now().uptimeNanoseconds
+    result.startedMonotonicNanoseconds = started
     let clientName = "Codex Passive MIDI Source Capture \(UUID().uuidString)"
     guard let (source, identity) = resolveSource(sourceUID), !identity.offline else {
         result.error = "pinned source UID did not resolve to exactly one online CoreMIDI source"
@@ -221,10 +235,12 @@ func run(sourceUID: Int32, seconds: Double, maxEvents: Int, maxBytes: Int, runID
         if wait == .timedOut {
             // Normal bounded-window completion. Callback errors and cap hits signal early.
         }
+        let snapshot = state.finishCollection()
+        result.packets = snapshot.0
+        result.packetCount = snapshot.0.count
+        result.byteCount = snapshot.1
+        result.packetCollectionEndedMonotonicNanoseconds = snapshot.2
         state.lock.lock()
-        result.packets = state.packets
-        result.packetCount = state.packets.count
-        result.byteCount = state.byteCount
         result.error = result.error ?? state.error
         state.lock.unlock()
 
@@ -245,7 +261,8 @@ func run(sourceUID: Int32, seconds: Double, maxEvents: Int, maxBytes: Int, runID
     if clientCreated {
         result.cleanup["clientDisposed"] = MIDIClientDispose(client) == noErr
     }
-    result.elapsedMonotonicNanoseconds = DispatchTime.now().uptimeNanoseconds - started
+    result.completedMonotonicNanoseconds = DispatchTime.now().uptimeNanoseconds
+    result.elapsedMonotonicNanoseconds = result.completedMonotonicNanoseconds - started
     if result.error == nil && result.cleanup.values.allSatisfy({ $0 }) {
         result.status = "captured"
     } else if result.error == nil {
