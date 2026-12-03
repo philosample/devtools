@@ -39,6 +39,40 @@ the Set to 100,000 `FileRef` entries, and each AMXD hash target to 512 MiB.
 These limits and the observed FileRef subset keep parsing bounded; they do not
 claim support for every Ableton Set schema variant.
 
+## Read one device-local named state blob
+
+First list the exact saved device identities and their local PatchSlot reference:
+
+```sh
+python3 -m codex_devtools ableton list-set-device-state-targets \
+  "/path/to/selected.als"
+```
+
+Then select the track ID, device ID, and full `device_path` from that output:
+
+```sh
+python3 -m codex_devtools ableton inspect-set-device-state \
+  "/path/to/selected.als" \
+  --track-id 12 --device-id 0 \
+  --device-path '/LiveSet[0]/Tracks[0]/MidiTrack[0]/DeviceChain[0]/DeviceChain[0]/Devices[0]/MxDeviceMidiEffect[0]' \
+  --named-state 'Markov Brain State'
+```
+
+The reader requires all three identity selectors, reads the PatchSlot FileRef
+and BlobSlot from that same device element, and reports the literal stored
+`Path Value` separately from relative path metadata. For `RelativePathType=3`,
+it also reports a Set-parent-relative candidate when it stays within the Set's
+project directory. It hashes each available candidate and exposes stored file
+size/CRC fields without deciding which candidate Live loaded. Type 1 relative
+semantics are left uncomputed. Conflicting candidates are reported explicitly.
+Blob IDs are reported as metadata and never used to select a blob. A missing device, mismatched XML
+path, missing state key, empty state string, and nonempty state string remain
+distinct outcomes; duplicate references or blobs fail as ambiguous. The
+original `.als` bytes are read-only and their SHA-256 is included in the result.
+This supports the observed NUL-terminated JSON wrapper, one-item string-list
+state field, and the `['symbol', '<string>']` state form seen in the Expression
+fixture. It does not claim support for arbitrary Ableton blob formats.
+
 This is saved-file evidence only. It proves what paths the selected `.als`
 currently contains and the bytes currently present at a literal local AMXD
 path. It does not prove which device instance is active in Live, whether Live

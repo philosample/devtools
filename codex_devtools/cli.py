@@ -531,6 +531,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--expect-amxd-sha256",
         help="require the expected and referenced AMXD bytes to match this SHA-256",
     )
+    set_state = ableton_sub.add_parser(
+        "inspect-set-device-state",
+        help="read a named blob state from one exact saved Set device instance",
+    )
+    set_state.add_argument(
+        "path", type=Path, help="one selected gzip-compressed .als file"
+    )
+    set_state.add_argument("--track-id", required=True, help="exact Ableton track Id")
+    set_state.add_argument(
+        "--device-id", required=True, help="device Id within the selected track"
+    )
+    set_state.add_argument(
+        "--device-path", required=True, help="full XML element path from reader output"
+    )
+    set_state.add_argument(
+        "--named-state", required=True, help="exact JSON object key in the device blob"
+    )
+    ableton_sub.add_parser(
+        "list-set-device-state-targets",
+        help="list exact track/device XML identities and saved local references",
+    ).add_argument("path", type=Path, help="one selected gzip-compressed .als file")
     copy_ref = ableton_sub.add_parser(
         "copy-with-device-ref",
         help="preview or create a sibling Set by replacing one exact device reference",
@@ -776,6 +797,23 @@ def main(argv: list[str] | None = None) -> int:
                 expected_amxd_sha256=args.expect_amxd_sha256,
             )
             _json_out(result)
+            return 0
+        if args.group == "ableton" and args.action == "inspect-set-device-state":
+            from .ableton_set_state import inspect_set_device_named_state
+
+            result = inspect_set_device_named_state(
+                args.path,
+                track_id=args.track_id,
+                device_id=args.device_id,
+                device_path=args.device_path,
+                named_state=args.named_state,
+            )
+            _json_out(result)
+            return 0
+        if args.group == "ableton" and args.action == "list-set-device-state-targets":
+            from .ableton_set_state import list_set_device_named_state_targets
+
+            _json_out(list_set_device_named_state_targets(args.path))
             return 0
         if args.group == "ableton" and args.action == "copy-with-device-ref":
             from .ableton_copy import copy_with_device_ref
