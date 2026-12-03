@@ -112,6 +112,59 @@ native helper immediately before each press. Historical evidence is restore
 only; ordinary isolate and restore keep their original five-minute baseline
 freshness rule.
 
+## Paired historical input Track and output Sync restore
+
+`ax live-midi-combined-restore` is an opt-in recovery path for a saved original
+input inventory and output Sync inventory when Settings has been recreated in
+the same Live process. It rebinds controls by a unique exact description after
+requiring matching process generation, complete checkbox descriptions, roles,
+enabled states, traversal indices, bounds, and independent input/output counts.
+Only an originally-On input Track or output Sync checkbox may be Off. Input
+Sync, Remote Control, output Track/Remote, originally-Off controls, and every
+other checkbox must retain their original values. Preview is offline and
+read-only:
+
+```sh
+python3 -m codex_devtools ax live-midi-combined-restore \
+  --pid PID --expected-bundle-id com.ableton.live \
+  --expected-input-count INPUT_ROWS --expected-output-count OUTPUT_ROWS \
+  --input-baseline /private/tmp/live-inputs-original.json \
+  --sync-baseline /private/tmp/live-sync-original-v2.json \
+  --current-inventory /private/tmp/live-sync-current-v2.json
+```
+
+The preview lists only approved original-On flags currently Off, paired with
+the fresh AX identities observed in the current file. A Settings identity and
+checkbox identity set may have changed; the descriptions, traversal indices,
+roles, enabled states, all other values, exact process generation, and full
+bounded tree must still match. The original files remain immutable.
+
+To apply the previewed restore, keep Settings foreground and pass a new receipt
+path with explicit `--execute`:
+
+```sh
+python3 -m codex_devtools ax live-midi-combined-restore \
+  --pid PID --expected-bundle-id com.ableton.live \
+  --expected-input-count INPUT_ROWS --expected-output-count OUTPUT_ROWS \
+  --input-baseline /private/tmp/live-inputs-original.json \
+  --sync-baseline /private/tmp/live-sync-original-v2.json \
+  --current-inventory /private/tmp/live-sync-current-v2.json \
+  --execute --receipt /private/tmp/live-midi-combined-restore.json
+```
+
+Execution first compares a live complete inventory to the supplied fresh
+current file. It then reobserves the complete state before every single action,
+rebinding to the fresh exact description and identity. The existing input or
+output native guard receives a matching per-action baseline and complete
+current inventory, checks focus/process/freshness and all checkbox values
+again immediately before the press, then reads the full tree back. The wrapper
+also verifies the complete one-action delta before continuing and exact final
+state equality. Any drift or uncertain press stops the transaction. The
+exclusive receipt records known, unknown and not-attempted actions and requires
+manual inspection after an attempted stop. There is no resume or automatic
+replay. This new path has offline CLI-double coverage only; it does not
+establish a native restore on Live or authorize a MIDI wire test.
+
 This proves only the point-in-time Accessibility state of these settings for
 one Live process. It does not observe MIDI packets, establish transport/play
 state, prove output silence or delivery, or substitute for MIDI capture,

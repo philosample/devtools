@@ -434,6 +434,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow the selected isolate/restore action",
     )
     midi_inputs.add_argument("--max-baseline-age-seconds", type=float, default=300.0)
+    midi_combined = ax_sub.add_parser(
+        "live-midi-combined-restore",
+        help="preview or explicitly restore approved input Track and output Sync flags together",
+    )
+    midi_combined.add_argument("--pid", type=int, required=True)
+    midi_combined.add_argument("--expected-bundle-id", required=True)
+    midi_combined.add_argument("--expected-input-count", type=int, required=True)
+    midi_combined.add_argument("--expected-output-count", type=int, required=True)
+    midi_combined.add_argument("--input-baseline", type=Path, required=True)
+    midi_combined.add_argument("--sync-baseline", type=Path, required=True)
+    midi_combined.add_argument("--current-inventory", type=Path, required=True)
+    midi_combined.add_argument("--receipt", type=Path)
+    midi_combined.add_argument(
+        "--execute",
+        action="store_true",
+        help="allow the explicitly approved combined restore actions",
+    )
+    midi_combined.add_argument("--max-baseline-age-seconds", type=float, default=300.0)
     live_transport = ax_sub.add_parser(
         "live-transport",
         help="inspect or explicitly control one exact Live Set or window",
@@ -1036,6 +1054,25 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_path=args.baseline,
                 historical_current_path=args.historical_current_inventory,
                 output_path=args.receipt if args.execute else args.out,
+                execute=args.execute,
+                max_baseline_age_seconds=args.max_baseline_age_seconds,
+            )
+            _json_out(result)
+            return 1 if result["status"] == "stopped" else 0
+        if args.group == "ax" and args.action == "live-midi-combined-restore":
+            from .live_midi_combined_restore import run_combined_restore
+
+            if not args.execute and args.receipt is not None:
+                raise ValueError("--receipt requires explicit --execute")
+            result = run_combined_restore(
+                args.pid,
+                expected_bundle_id=args.expected_bundle_id,
+                expected_input_count=args.expected_input_count,
+                expected_output_count=args.expected_output_count,
+                input_baseline_path=args.input_baseline,
+                sync_baseline_path=args.sync_baseline,
+                current_inventory_path=args.current_inventory,
+                receipt_path=args.receipt,
                 execute=args.execute,
                 max_baseline_age_seconds=args.max_baseline_age_seconds,
             )
