@@ -90,6 +90,21 @@ def _same_bounds(original: object, current: object) -> bool:
     return original == current
 
 
+def _input_family_bounds(value: dict) -> dict:
+    bounds = value.get("bounds")
+    fields = (
+        "max_elements",
+        "max_depth",
+        "max_windows",
+        "elements_observed",
+        "windows_observed",
+        "truncated",
+    )
+    if not isinstance(bounds, dict) or any(field not in bounds for field in fields):
+        raise ValueError("complete input Settings bounds are missing")
+    return {field: bounds[field] for field in fields}
+
+
 def _settings_identity(value: dict) -> str:
     window = value.get("settings_window")
     if (
@@ -100,6 +115,23 @@ def _settings_identity(value: dict) -> str:
     ):
         raise ValueError("unique Settings window identity is missing")
     return window["identity"]
+
+
+def _sync_settings_window(value: dict) -> dict:
+    window = value.get("settings_window")
+    bounds = value.get("bounds")
+    if (
+        not isinstance(window, dict)
+        or not isinstance(bounds, dict)
+        or type(window.get("index")) is not int
+        or type(bounds.get("window_count")) is not int
+        or not 0 <= window["index"] < bounds["window_count"]
+    ):
+        raise ValueError(
+            "Settings window index is outside the observed window inventory"
+        )
+    _settings_identity(value)
+    return window
 
 
 def _inputs_projection(value: dict, expected_count: int) -> dict:
@@ -129,16 +161,22 @@ def _inputs_projection(value: dict, expected_count: int) -> dict:
         flags != set(inputs.FLAGS) for flags in grouped.values()
     ):
         raise ValueError("missing, partial or unexpected input groups")
+    source_window = value.get("settings_window")
+    if not isinstance(source_window, dict):
+        raise ValueError("input Settings window is missing")  # noqa: TRY004 -- malformed inventory follows the CLI ValueError contract
     result = {
         key: copy.deepcopy(value[key])
         for key in (
             "observed_at_utc",
             "target",
-            "settings_window",
-            "bounds",
             "checkboxes",
         )
     }
+    result["settings_window"] = {
+        "title": source_window.get("title"),
+        "identity": source_window.get("identity"),
+    }
+    result["bounds"] = _input_family_bounds(value)
     result.update(
         format=inputs.FORMAT,
         status="observed",
@@ -159,6 +197,7 @@ def _validate_pair(
     bundle: str,
     input_count: int,
     output_count: int,
+    approved_descriptions: tuple[str, ...] | list[str],
     max_age: float,
     now: datetime | None = None,
 ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
@@ -186,6 +225,8 @@ def _validate_pair(
         max_age_seconds=max_age,
         now=now,
     )
+    _sync_settings_window(sync_original)
+    _sync_settings_window(current)
     input_rows = _describe_rows(input_original)
     original_rows = _describe_rows(sync_original)
     current_rows = _describe_rows(current)
@@ -203,28 +244,43 @@ def _validate_pair(
         raise ValueError("original input and Sync Settings identities differ")
     if not _same_bounds(
         input_original.get("bounds"),
-        {
-            key: value
-            for key, value in sync_original["bounds"].items()
-            if key in input_original["bounds"]
-        },
+        _input_family_bounds(sync_original),
     ):
         raise ValueError("original input and Sync bounds differ")
     if current["target"] != sync_original["target"]:
         raise ValueError("current process generation differs from original")
-    if not _same_bounds(sync_original.get("bounds"), current.get("bounds")):
+    if not sync._sync_bounds_match(sync_original.get("bounds"), current.get("bounds")):
         raise ValueError("current complete inventory bounds differ from original")
-    _settings_identity(current)
     if set(current_rows) != set(original_rows):
         raise ValueError("current checkbox descriptions are missing or extra")
+    if (
+        not isinstance(approved_descriptions, (tuple, list))
+        or not approved_descriptions
+    ):
+        raise ValueError("one or more exact approved target descriptions are required")
+    if any(
+        not isinstance(item, str) or not item.strip() for item in approved_descriptions
+    ):
+        raise ValueError("approved target descriptions must be non-empty exact strings")
+    approved = set(approved_descriptions)
+    if len(approved) != len(approved_descriptions):
+        raise ValueError("approved target descriptions must be unique")
+    for description in approved:
+        original = original_rows.get(description)
+        if (
+            original is None
+            or original["value"] != 1
+            or not description.endswith((INPUT_TRACK_SUFFIX, OUTPUT_SYNC_SUFFIX))
+        ):
+            raise ValueError(
+                "approved target must be an exact originally-On input Track or output Sync description"
+            )
     allowed = set()
     for description, original in original_rows.items():
         fresh = current_rows[description]
         if any(original[key] != fresh[key] for key in ("index", "role", "enabled")):
             raise ValueError("current checkbox role or enabled state differs")
-        is_input_track = description.endswith(INPUT_TRACK_SUFFIX)
-        is_output_sync = description.endswith(OUTPUT_SYNC_SUFFIX)
-        if original["value"] == 1 and (is_input_track or is_output_sync):
+        if description in approved:
             allowed.add(description)
             if fresh["value"] not in (0, 1):
                 raise ValueError("approved originally-on flag has an invalid value")
@@ -249,6 +305,7 @@ def preview(
     bundle: str,
     input_count: int,
     output_count: int,
+    approved_descriptions: tuple[str, ...] | list[str],
     max_age: float = 300,
     now: datetime | None = None,
 ) -> dict:
@@ -260,6 +317,7 @@ def preview(
         bundle=bundle,
         input_count=input_count,
         output_count=output_count,
+        approved_descriptions=approved_descriptions,
         max_age=max_age,
         now=now,
     )
@@ -290,6 +348,7 @@ def preview(
         "status": "preview",
         "read_only": True,
         "target": current["target"],
+        "approved_descriptions": sorted(approved),
         "original_input_sha256": _inventory_sha256(input_original),
         "original_sync_sha256": _inventory_sha256(sync_original),
         "current_inventory_sha256": _inventory_sha256(current),
@@ -319,7 +378,6 @@ def _family_baseline(
         row for row in baseline["checkboxes"] if row["description"] == description
     )
     row["value"] = original_value
-    baseline["observed_at_utc"] = _now()
     if family == "input-track":
         return _inputs_projection(baseline, input_count)
     for output in baseline["outputs"]:
@@ -393,6 +451,7 @@ def run_combined_restore(
     expected_bundle_id: str,
     expected_input_count: int,
     expected_output_count: int,
+    approved_descriptions: tuple[str, ...] | list[str],
     input_baseline_path: Path,
     sync_baseline_path: Path,
     current_inventory_path: Path,
@@ -430,6 +489,7 @@ def run_combined_restore(
         bundle=expected_bundle_id,
         input_count=expected_input_count,
         output_count=expected_output_count,
+        approved_descriptions=approved_descriptions,
         max_age=max_baseline_age_seconds,
     )
     report["original_input_sha256"] = _sha256(raw_input)
@@ -503,6 +563,7 @@ def run_combined_restore(
             bundle=expected_bundle_id,
             input_count=expected_input_count,
             output_count=expected_output_count,
+            approved_descriptions=approved_descriptions,
             max_age=max_baseline_age_seconds,
         )
         if {
@@ -539,6 +600,7 @@ def run_combined_restore(
                 bundle=expected_bundle_id,
                 input_count=expected_input_count,
                 output_count=expected_output_count,
+                approved_descriptions=approved_descriptions,
                 max_age=max_baseline_age_seconds,
             )
             state = {
@@ -604,6 +666,7 @@ def run_combined_restore(
                 bundle=expected_bundle_id,
                 input_count=expected_input_count,
                 output_count=expected_output_count,
+                approved_descriptions=approved_descriptions,
                 max_age=max_baseline_age_seconds,
             )
             if {
@@ -622,6 +685,7 @@ def run_combined_restore(
             bundle=expected_bundle_id,
             input_count=expected_input_count,
             output_count=expected_output_count,
+            approved_descriptions=approved_descriptions,
             max_age=max_baseline_age_seconds,
         )
         target_values = {

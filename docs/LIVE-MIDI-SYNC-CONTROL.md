@@ -119,15 +119,20 @@ input inventory and output Sync inventory when Settings has been recreated in
 the same Live process. It rebinds controls by a unique exact description after
 requiring matching process generation, complete checkbox descriptions, roles,
 enabled states, traversal indices, bounds, and independent input/output counts.
-Only an originally-On input Track or output Sync checkbox may be Off. Input
-Sync, Remote Control, output Track/Remote, originally-Off controls, and every
-other checkbox must retain their original values. Preview is offline and
-read-only:
+Pass `--approve-description` once for each exact originally-On input Track or
+output Sync description authorized in this transaction. It is required for
+preview and execute. An originally-On flag within those same families remains
+protected unless its description is approved. Approved flags may have either
+value in the current inventory, allowing a partial restore; every unapproved
+flag and all other checkboxes must retain their original values. Preview is
+offline and read-only:
 
 ```sh
 python3 -m codex_devtools ax live-midi-combined-restore \
   --pid PID --expected-bundle-id com.ableton.live \
   --expected-input-count INPUT_ROWS --expected-output-count OUTPUT_ROWS \
+  --approve-description 'DEVICE: MIDI Input: Track' \
+  --approve-description 'PORT: MIDI Output: Sync' \
   --input-baseline /private/tmp/live-inputs-original.json \
   --sync-baseline /private/tmp/live-sync-original-v2.json \
   --current-inventory /private/tmp/live-sync-current-v2.json
@@ -146,6 +151,8 @@ path with explicit `--execute`:
 python3 -m codex_devtools ax live-midi-combined-restore \
   --pid PID --expected-bundle-id com.ableton.live \
   --expected-input-count INPUT_ROWS --expected-output-count OUTPUT_ROWS \
+  --approve-description 'DEVICE: MIDI Input: Track' \
+  --approve-description 'PORT: MIDI Output: Sync' \
   --input-baseline /private/tmp/live-inputs-original.json \
   --sync-baseline /private/tmp/live-sync-original-v2.json \
   --current-inventory /private/tmp/live-sync-current-v2.json \
@@ -162,7 +169,10 @@ also verifies the complete one-action delta before continuing and exact final
 state equality. Any drift or uncertain press stops the transaction. The
 exclusive receipt records known, unknown and not-attempted actions and requires
 manual inspection after an attempted stop. There is no resume or automatic
-replay. This new path has offline CLI-double coverage only; it does not
+replay. Total application window count and Settings window index may change;
+the bounded Settings tree limits, element count, checkbox count, descriptions,
+roles, enabled states and traversal indices remain exact. This new path has
+offline CLI-double coverage only; it does not
 establish a native restore on Live or authorize a MIDI wire test.
 
 This proves only the point-in-time Accessibility state of these settings for

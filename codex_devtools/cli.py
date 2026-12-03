@@ -442,6 +442,12 @@ def build_parser() -> argparse.ArgumentParser:
     midi_combined.add_argument("--expected-bundle-id", required=True)
     midi_combined.add_argument("--expected-input-count", type=int, required=True)
     midi_combined.add_argument("--expected-output-count", type=int, required=True)
+    midi_combined.add_argument(
+        "--approve-description",
+        action="append",
+        required=True,
+        help="exact originally-On input Track or output Sync description approved for this restore; repeat per target",
+    )
     midi_combined.add_argument("--input-baseline", type=Path, required=True)
     midi_combined.add_argument("--sync-baseline", type=Path, required=True)
     midi_combined.add_argument("--current-inventory", type=Path, required=True)
@@ -1069,6 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_bundle_id=args.expected_bundle_id,
                 expected_input_count=args.expected_input_count,
                 expected_output_count=args.expected_output_count,
+                approved_descriptions=args.approve_description,
                 input_baseline_path=args.input_baseline,
                 sync_baseline_path=args.sync_baseline,
                 current_inventory_path=args.current_inventory,

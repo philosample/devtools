@@ -15,12 +15,26 @@ from codex_devtools.live_midi_combined_restore import (
     preview,
     run_combined_restore,
 )
+from codex_devtools.live_midi_inputs_control import (
+    historical_restore_expected as input_historical_restore_expected,
+)
+from codex_devtools.live_midi_inputs_control import (
+    reconcile as input_reconcile,
+)
 from codex_devtools.live_midi_sync_control import baseline_from_snapshot
+from codex_devtools.live_midi_sync_control import (
+    historical_restore_expected as sync_historical_restore_expected,
+)
 
 PID = 7654
 BUNDLE = "com.ableton.live"
 INPUT_COUNT = 2
 OUTPUT_COUNT = 2
+APPROVED = (
+    "Synthetic Port A: MIDI Input: Track",
+    "Synthetic Port B: MIDI Input: Track",
+    "Synthetic Output A: MIDI Output: Sync",
+)
 
 
 def make_original():
@@ -105,6 +119,9 @@ def make_current(originals=None, *, turn_off=True):
         datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     )
     current["settings_window"]["identity"] = "fresh-settings-window"
+    current["settings_window"]["index"] = 1
+    current["bounds"]["window_count"] = 2
+    current["bounds"]["windows_observed"] = 2
     current["target"]["process_name"] = "Live"
     for row in current["checkboxes"]:
         row["identity"] = f"fresh-{row['index']}"
@@ -166,6 +183,8 @@ class CombinedRestoreTests(unittest.TestCase):
             "--current-inventory",
             str(paths["current"]),
         ]
+        for description in APPROVED:
+            args.extend(["--approve-description", description])
         if execute:
             args.append("--execute")
             args.extend(["--receipt", str(receipt)])
@@ -245,6 +264,14 @@ class CombinedRestoreTests(unittest.TestCase):
                         for row in family_current["checkboxes"]
                     },
                 )
+                self.assertEqual(
+                    baseline["observed_at_utc"],
+                    family_current["observed_at_utc"],
+                )
+                if family == "input-track":
+                    input_historical_restore_expected(baseline, family_current)
+                else:
+                    sync_historical_restore_expected(baseline, family_current)
                 current_rows = {
                     row["description"]: row for row in family_current["checkboxes"]
                 }
@@ -338,6 +365,7 @@ class CombinedRestoreTests(unittest.TestCase):
                     expected_bundle_id=BUNDLE,
                     expected_input_count=INPUT_COUNT,
                     expected_output_count=OUTPUT_COUNT,
+                    approved_descriptions=APPROVED,
                     input_baseline_path=paths["input"],
                     sync_baseline_path=paths["sync"],
                     current_inventory_path=paths["current"],
@@ -374,6 +402,7 @@ class CombinedRestoreTests(unittest.TestCase):
                     expected_bundle_id=BUNDLE,
                     expected_input_count=INPUT_COUNT,
                     expected_output_count=OUTPUT_COUNT,
+                    approved_descriptions=APPROVED,
                     input_baseline_path=paths["input"],
                     sync_baseline_path=paths["sync"],
                     current_inventory_path=paths["current"],
@@ -432,6 +461,7 @@ class CombinedRestoreTests(unittest.TestCase):
                     expected_bundle_id=BUNDLE,
                     expected_input_count=INPUT_COUNT,
                     expected_output_count=OUTPUT_COUNT,
+                    approved_descriptions=APPROVED,
                     input_baseline_path=paths["input"],
                     sync_baseline_path=paths["sync"],
                     current_inventory_path=paths["current"],
@@ -473,6 +503,7 @@ class CombinedRestoreTests(unittest.TestCase):
                     expected_bundle_id=BUNDLE,
                     expected_input_count=INPUT_COUNT,
                     expected_output_count=OUTPUT_COUNT,
+                    approved_descriptions=APPROVED,
                     input_baseline_path=paths["input"],
                     sync_baseline_path=paths["sync"],
                     current_inventory_path=paths["current"],
@@ -512,7 +543,66 @@ class CombinedRestoreTests(unittest.TestCase):
                     bundle=BUNDLE,
                     input_count=args["input_count"],
                     output_count=args["output_count"],
+                    approved_descriptions=APPROVED,
                 )
+
+    def test_input_projection_uses_real_input_family_schema(self):
+        original_input, original_sync = make_original()
+        projected = _inputs_projection(original_sync, INPUT_COUNT)
+        expected = {
+            row["identity"]: row["value"] for row in original_input["checkboxes"]
+        }
+        input_reconcile(original_input, projected, expected)
+        self.assertEqual(
+            projected["settings_window"], original_input["settings_window"]
+        )
+        self.assertEqual(projected["bounds"], original_input["bounds"])
+
+    def test_only_explicit_targets_may_differ_within_approved_families(self):
+        original_input, original_sync = make_original()
+        current = make_current((original_input, original_sync))
+        unapproved_target = "Synthetic Port B: MIDI Input: Track"
+        with self.assertRaisesRegex(ValueError, "outside approved"):
+            preview(
+                original_input,
+                original_sync,
+                current,
+                pid=PID,
+                bundle=BUNDLE,
+                input_count=INPUT_COUNT,
+                output_count=OUTPUT_COUNT,
+                approved_descriptions=(
+                    "Synthetic Port A: MIDI Input: Track",
+                    "Synthetic Output A: MIDI Output: Sync",
+                ),
+            )
+        self.assertIn(
+            unapproved_target,
+            {row["description"] for row in current["checkboxes"]},
+        )
+
+    def test_partial_restore_lists_only_authorized_target_still_off(self):
+        original_input, original_sync = make_original()
+        current = make_current((original_input, original_sync))
+        by_description = {row["description"]: row for row in current["checkboxes"]}
+        by_description["Synthetic Port B: MIDI Input: Track"]["value"] = 1
+        by_description["Synthetic Output A: MIDI Output: Sync"]["value"] = 1
+        for output in current["outputs"]:
+            output["value"] = by_description[output["description"]]["value"]
+        report = preview(
+            original_input,
+            original_sync,
+            current,
+            pid=PID,
+            bundle=BUNDLE,
+            input_count=INPUT_COUNT,
+            output_count=OUTPUT_COUNT,
+            approved_descriptions=APPROVED,
+        )
+        self.assertEqual(
+            [row["description"] for row in report["actions"]],
+            ["Synthetic Port A: MIDI Input: Track"],
+        )
 
     def test_rejects_process_description_value_and_structural_drift(self):
         original_input, original_sync = make_original()
@@ -528,6 +618,7 @@ class CombinedRestoreTests(unittest.TestCase):
             lambda value: value["checkboxes"][0].update(role="AXButton"),
             lambda value: value["checkboxes"][0].update(enabled=False),
             lambda value: value["bounds"].update(elements_observed=999),
+            lambda value: value["settings_window"].update(index=2),
             lambda value: value["checkboxes"][8].update(value=1),
             lambda value: value["checkboxes"][1].update(value=0),
             lambda value: value["checkboxes"][2].update(value=1),
@@ -548,6 +639,7 @@ class CombinedRestoreTests(unittest.TestCase):
                         bundle=BUNDLE,
                         input_count=INPUT_COUNT,
                         output_count=OUTPUT_COUNT,
+                        approved_descriptions=APPROVED,
                     )
                 except ValueError:
                     pass
