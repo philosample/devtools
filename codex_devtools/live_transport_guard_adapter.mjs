@@ -4,6 +4,8 @@ import { basename, dirname, isAbsolute, normalize } from 'node:path';
 
 export const DISPATCH_CLOCK_ID = 'devtools.macos.dispatch-time.uptime-ns/v1';
 export const DEFAULT_CALLER_CLOCK_ID = 'studio-control.cua-performance-ms/dispatch-bridge-v1';
+const MAX_ACTIVE_CHECKPOINT_AGE_MS = 500;
+const MIN_CLICK_SAFETY_MARGIN_MS = 10;
 
 function checkedReceiptPath(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || normalize(path) !== path ||
@@ -198,9 +200,11 @@ export function adaptE4ActiveCheckpoint(checkpoint, clockMap, {
   expectedBundleId,
   expectedSetUrl,
   expectedSetSha256,
+  expectedProcessGeneration,
+  expectedLaunchDateEpochMs,
   nowMs = globalThis.performance?.now?.(),
-  maxCheckpointAgeMs = 500,
-  clickSafetyMarginMs = 10,
+  maxCheckpointAgeMs = MAX_ACTIVE_CHECKPOINT_AGE_MS,
+  clickSafetyMarginMs = MIN_CLICK_SAFETY_MARGIN_MS,
 } = {}) {
   const timestamp = (key) => typeof checkpoint?.[key] === 'string' &&
     /^\d+$/.test(checkpoint[key]) ? BigInt(checkpoint[key]) : null;
@@ -226,8 +230,10 @@ export function adaptE4ActiveCheckpoint(checkpoint, clockMap, {
       clockMap.uncertainty_ms < 0 || checkpoint.attempt_id !== expectedAttemptId ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(expectedAttemptId ?? '') ||
       !target || target.pid !== expectedPid || target.bundle_identifier !== expectedBundleId ||
-      !Number.isSafeInteger(target.process_generation) || target.process_generation <= 0 ||
-      !Number.isSafeInteger(target.launch_date_epoch_ms) ||
+      !Number.isSafeInteger(expectedProcessGeneration) || expectedProcessGeneration <= 0 ||
+      target.process_generation !== expectedProcessGeneration ||
+      !Number.isSafeInteger(expectedLaunchDateEpochMs) || expectedLaunchDateEpochMs <= 0 ||
+      target.launch_date_epoch_ms !== expectedLaunchDateEpochMs ||
       checkpoint.set_url !== expectedSetUrl || checkpoint.set_sha256 !== expectedSetSha256 ||
       !/^[0-9a-f]{64}$/.test(expectedSetSha256 ?? '') ||
       checkpoint.play_readback !== 'verified' ||
@@ -239,8 +245,9 @@ export function adaptE4ActiveCheckpoint(checkpoint, clockMap, {
       stopDeadline - pressed !== BigInt(maxPlaySeconds) * 1_000_000_000n ||
       expires - stopDeadline !== BigInt(ackSeconds) * 1_000_000_000n ||
       !Number.isFinite(nowMs) || !Number.isFinite(maxCheckpointAgeMs) ||
-      maxCheckpointAgeMs <= 0 || !Number.isFinite(clickSafetyMarginMs) ||
-      clickSafetyMarginMs < 0) {
+      maxCheckpointAgeMs <= 0 || maxCheckpointAgeMs > MAX_ACTIVE_CHECKPOINT_AGE_MS ||
+      !Number.isFinite(clickSafetyMarginMs) ||
+      clickSafetyMarginMs < MIN_CLICK_SAFETY_MARGIN_MS) {
     throw new Error('active E4 Play checkpoint is invalid or mismatched');
   }
   const age = nowMs - mappedPublished;

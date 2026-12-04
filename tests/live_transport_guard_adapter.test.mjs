@@ -64,11 +64,20 @@ try {
   };
   const sampleGroup = async () => {
     const samples = [];
-    for (let index = 0; index < 3; index += 1) {
-      samples.push(sampleWithinBound());
-      await new Promise((resolve) => setTimeout(resolve, 20));
+    for (let round = 0; round < 3; round += 1) {
+      for (let index = 0; index < 3; index += 1) {
+        samples.push(sampleWithinBound());
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      try {
+        buildProvisionalDispatchClockMap(samples);
+        return samples;
+      } catch (error) {
+        if (!String(error).includes('uncertainty exceeds the bound') &&
+            !String(error).includes('sample intervals do not overlap')) throw error;
+      }
     }
-    return samples;
+    throw new Error('clock sample group remained above the uncertainty bound');
   };
   const before = await sampleGroup();
   const provisionalMap = buildProvisionalDispatchClockMap(before);
@@ -108,6 +117,8 @@ try {
     expectedBundleId: 'com.ableton.live',
     expectedSetUrl: checkpoint.set_url,
     expectedSetSha256: checkpoint.set_sha256,
+    expectedProcessGeneration: checkpoint.target.process_generation,
+    expectedLaunchDateEpochMs: checkpoint.target.launch_date_epoch_ms,
     nowMs,
   });
   assert.equal(active.state, 'active');
@@ -121,13 +132,74 @@ try {
     expectedBundleId: 'com.ableton.live',
     expectedSetUrl: checkpoint.set_url,
     expectedSetSha256: checkpoint.set_sha256,
+    expectedProcessGeneration: checkpoint.target.process_generation,
+    expectedLaunchDateEpochMs: checkpoint.target.launch_date_epoch_ms,
     nowMs: nowMs + 501,
   }), /stale or too close/);
-  const after = await sampleGroup();
-  const clockMap = buildDispatchClockMap(before, after, {
-    maxSampleUncertaintyMs: 5,
-    maxOffsetDriftMs: 2,
-  });
+  const pinned = {
+    expectedAttemptId: checkpoint.attempt_id,
+    expectedPid: 58198,
+    expectedBundleId: 'com.ableton.live',
+    expectedSetUrl: checkpoint.set_url,
+    expectedSetSha256: checkpoint.set_sha256,
+    expectedProcessGeneration: checkpoint.target.process_generation,
+    expectedLaunchDateEpochMs: checkpoint.target.launch_date_epoch_ms,
+    nowMs,
+  };
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    nowMs: nowMs + 900,
+    maxCheckpointAgeMs: 60_000,
+    clickSafetyMarginMs: 0,
+  }), /invalid or mismatched|stale or too close/);
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    nowMs: nowMs + 900,
+    maxCheckpointAgeMs: 60_000,
+  }), /invalid or mismatched|stale or too close/);
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    maxCheckpointAgeMs: 60_000,
+  }), /invalid or mismatched/);
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    clickSafetyMarginMs: 0,
+  }), /invalid or mismatched/);
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    clickSafetyMarginMs: 9,
+  }), /invalid or mismatched/);
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    expectedProcessGeneration: checkpoint.target.process_generation + 1,
+  }), /invalid or mismatched/);
+  assert.throws(() => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, {
+    ...pinned,
+    expectedLaunchDateEpochMs: checkpoint.target.launch_date_epoch_ms + 1,
+  }), /invalid or mismatched/);
+  const withoutProcessPins = { ...pinned };
+  delete withoutProcessPins.expectedProcessGeneration;
+  delete withoutProcessPins.expectedLaunchDateEpochMs;
+  assert.throws(
+    () => adaptE4ActiveCheckpoint(checkpoint, provisionalMap, withoutProcessPins),
+    /invalid or mismatched/,
+  );
+  let after;
+  let clockMap;
+  for (let attempt = 0; attempt < 3 && clockMap === undefined; attempt += 1) {
+    after = await sampleGroup();
+    try {
+      clockMap = buildDispatchClockMap(before, after, {
+        maxSampleUncertaintyMs: 5,
+        maxOffsetDriftMs: 2,
+      });
+    } catch (error) {
+      if (!String(error).includes('uncertainty exceeds the bound') &&
+          !String(error).includes('intervals do not overlap') &&
+          !String(error).includes('offset drift exceeds the bound')) throw error;
+    }
+  }
+  assert.ok(clockMap, 'bounded before/after probe samples must establish a clock map');
   assert.equal(clockMap.source_clock_id, DISPATCH_CLOCK_ID);
   assert.equal(clockMap.clock_id, 'studio-control.cua-performance-ms/dispatch-bridge-v1');
   assert.ok(clockMap.uncertainty_ms <= 5);

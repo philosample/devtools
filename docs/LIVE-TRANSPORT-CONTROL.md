@@ -163,7 +163,17 @@ transition and must not use that checkpoint.
 An E1 caller should wait while the receipt remains pending. Once active is
 published, collect a fresh provisional clock map inside the same CUA
 `nodeRepl` realm using at least three bounded Swift probe samples. The map must
-be measured after observing the active checkpoint and before the click. Its
+be measured after observing the active checkpoint and before the click. Supply
+`expectedProcessGeneration` and `expectedLaunchDateEpochMs` from the caller's
+fresh, exact Live process observation; both are mandatory and must match the
+checkpoint. For the launch date, pass the integer epoch-millisecond value from
+that observation (for an ISO-8601 timestamp, `Date.parse(pinnedLaunchDate)`);
+never copy either process pin from the checkpoint being validated. The helper
+stores `process_generation` and `launch_date_epoch_ms` separately and the
+adapter requires exact equality for both. Its default freshness limit is
+500 ms and its minimum click safety margin is 10 ms. Callers may choose a
+shorter freshness limit or larger margin, but requests above 500 ms or below
+10 ms are rejected. Its
 conservative latest click time is
 `mapped_stop_deadline_ms - mapping_uncertainty_ms - 10 ms`; refuse if current
 `performance.now()` has reached that time, if checkpoint age exceeds 500 ms,
@@ -174,9 +184,11 @@ adapter requires this non-provisional map. This yields the pre-action deadline
 from the actual native scheduled deadline and subtracts measured uncertainty
 and a 10 ms action margin. A deadline guessed from Play duration or from an
 after-only clock map is invalid. A pending, unknown, expired, mismatched,
-forged, or stale checkpoint never authorizes the click. The offline Swift
-writer test exercises a separate child process through pending → atomic active
-→ terminal, and negative cases; it does not qualify the actual CUA runtime.
+forged, or stale checkpoint never authorizes the click. The offline adapter
+regression covers widened age, reduced margin, missing or mismatched process
+generation/date pins, and valid fresh pins. The Swift writer test exercises a
+separate child process through pending → atomic active → terminal; neither test
+qualifies the actual CUA runtime.
 
 ## Focus one exact Live-owned window
 
