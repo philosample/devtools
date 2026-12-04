@@ -23,6 +23,8 @@ from .live_midi_sync_control import (
 )
 
 FORMAT = "codex-devtools-live-transport-receipt-v1"
+CLOCK_ID = "devtools.macos.dispatch-time.uptime-ns/v1"
+ACTIVE_CHECKPOINT_FORMAT = "codex-devtools-live-transport-active-v1"
 MIN_PLAY_SECONDS = 1
 MAX_PLAY_SECONDS = 16
 MAX_EXPECTED_OUTPUT_COUNT = 128
@@ -88,6 +90,7 @@ def _initial_receipt(
         }
     return {
         "format": FORMAT,
+        "clock_id": CLOCK_ID,
         "status": "stopped",
         "receipt_state": "pending" if attempt_id else None,
         "attempt_id": attempt_id,
@@ -101,6 +104,110 @@ def _initial_receipt(
         "manual_inspection_required": False,
         "error": "native helper has not run; no action was attempted",
     }
+
+
+def read_active_transport_checkpoint(
+    path: Path,
+    *,
+    expected_attempt_id: str,
+    pid: int,
+    bundle_id: str,
+    set_path: Path,
+    now_monotonic_ns: int,
+    max_age_ns: int = 500_000_000,
+    safety_margin_ns: int = 10_000_000,
+) -> dict:
+    """Read one fresh verified Play checkpoint before its native Stop deadline."""
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or os.path.normpath(str(path)) != str(path)
+        or type(now_monotonic_ns) is not int
+        or now_monotonic_ns <= 0
+        or type(max_age_ns) is not int
+        or max_age_ns <= 0
+        or type(safety_margin_ns) is not int
+        or safety_margin_ns < 0
+    ):
+        raise ValueError("active checkpoint read bounds or path are invalid")
+    try:
+        if str(uuid.UUID(expected_attempt_id)) != expected_attempt_id:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(
+            "active checkpoint attempt ID must be a canonical UUID"
+        ) from error
+    try:
+        details = path.lstat()
+        if (
+            stat.S_ISLNK(details.st_mode)
+            or not stat.S_ISREG(details.st_mode)
+            or details.st_uid != os.getuid()
+            or details.st_nlink != 1
+            or details.st_mode & 0o077
+            or details.st_size > 65_536
+        ):
+            raise ValueError("active checkpoint file ownership or mode is unsafe")
+        checkpoint = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("active checkpoint is unreadable or malformed") from error
+
+    def timestamp(name: str) -> int:
+        value = checkpoint.get(name) if isinstance(checkpoint, dict) else None
+        if not isinstance(value, str) or not value.isdecimal():
+            raise ValueError(f"active checkpoint {name} is invalid")
+        parsed = int(value)
+        if parsed <= 0:
+            raise ValueError(f"active checkpoint {name} is invalid")
+        return parsed
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError("active checkpoint must be an object")
+    target = checkpoint.get("target")
+    published = timestamp("published_at_monotonic_ns_decimal")
+    play_pressed = timestamp("play_started_at_monotonic_ns_decimal")
+    play_observed = timestamp("play_on_observed_monotonic_ns_decimal")
+    deadline = timestamp("stop_deadline_monotonic_ns_decimal")
+    expires = timestamp("expires_at_monotonic_ns_decimal")
+    if (
+        checkpoint.get("format") != ACTIVE_CHECKPOINT_FORMAT
+        or checkpoint.get("receipt_state") != "active"
+        or checkpoint.get("status") != "playing"
+        or checkpoint.get("attempt_id") != expected_attempt_id
+        or checkpoint.get("clock_id") != CLOCK_ID
+        or not isinstance(target, dict)
+        or target.get("pid") != pid
+        or target.get("bundle_identifier") != bundle_id
+        or type(target.get("process_generation")) is not int
+        or target["process_generation"] <= 0
+        or type(target.get("launch_date_epoch_ms")) is not int
+        or checkpoint.get("set_url") != set_path.as_uri()
+        or not isinstance(checkpoint.get("set_sha256"), str)
+        or len(checkpoint["set_sha256"]) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in checkpoint["set_sha256"]
+        )
+        or checkpoint.get("play_readback") != "verified"
+        or play_pressed > play_observed
+        or play_observed > published
+        or published >= deadline
+        or deadline >= expires
+        or type(checkpoint.get("maximum_play_seconds")) is not int
+        or not 1 <= checkpoint["maximum_play_seconds"] <= MAX_PLAY_SECONDS
+        or type(checkpoint.get("stop_ack_allowance_seconds")) is not int
+        or checkpoint["stop_ack_allowance_seconds"] != 2
+        or deadline - play_pressed != checkpoint["maximum_play_seconds"] * 1_000_000_000
+        or expires - deadline != 2_000_000_000
+        or now_monotonic_ns < published
+        or now_monotonic_ns - published > max_age_ns
+        or now_monotonic_ns + safety_margin_ns >= deadline
+        or now_monotonic_ns >= expires
+    ):
+        raise ValueError(
+            "active checkpoint is stale, mismatched, expired or too close to Stop"
+        )
+    return checkpoint
 
 
 def _valid_report(
@@ -122,6 +229,7 @@ def _valid_report(
         or target.get("bundle_identifier") != bundle_id
         or report.get("set_url") != set_path.as_uri()
         or report.get("action") != action
+        or report.get("clock_id") != CLOCK_ID
         or report.get("read_only") is not (action == "inspect")
         or type(report.get("manual_inspection_required")) is not bool
     ):
@@ -778,6 +886,9 @@ def _native_command(
     margin_seconds: int | None = None,
     require_arrangement_start: bool = False,
     stop_ack_allowance_seconds: int | None = None,
+    attempt_id: str | None = None,
+    active_checkpoint_path: Path | None = None,
+    set_sha256: str | None = None,
 ) -> list[str]:
     command = [
         str(binary),
@@ -798,6 +909,14 @@ def _native_command(
         command.append("--execute")
     if play_for_seconds is not None:
         command.extend(("--play-for-seconds", str(play_for_seconds)))
+    if action == "play":
+        if attempt_id is None or active_checkpoint_path is None or set_sha256 is None:
+            raise ValueError(
+                "Play requires a reserved active checkpoint and Set identity"
+            )
+        command.extend(("--attempt-id", attempt_id))
+        command.extend(("--active-checkpoint", str(active_checkpoint_path)))
+        command.extend(("--set-sha256", set_sha256))
     if expected_count is not None:
         command.extend(("--expected-count", str(expected_count)))
     if baseline_path is not None and baseline_hash is not None:
@@ -904,6 +1023,11 @@ def run_live_transport(
         (float(position_x), float(position_y)) if position_x is not None else None
     )
     source_set = _set_file(set_path)
+    set_sha256 = (
+        hashlib.sha256(source_set.read_bytes()).hexdigest()
+        if execute and action == "play"
+        else None
+    )
     if not execute:
         if action in {"focus-window", "position-window"}:
             if play_for_seconds is not None or expected_count is not None:
@@ -1108,6 +1232,8 @@ def run_live_transport(
     if execute or selected_action in {"focus-window", "position-window"}:
         receipt_path = _safe_new_path(receipt_path, "receipt")
         identity = _write_new_json(receipt_path, initial)
+        if selected_action == "play":
+            os.chmod(receipt_path, 0o600)
 
     def save(report: dict, *, terminal: bool = True) -> dict:
         nonlocal identity
@@ -1128,6 +1254,34 @@ def run_live_transport(
             else:
                 report["receipt_state"] = "pending"
         if receipt_path is not None and identity is not None:
+            current = receipt_path.lstat()
+            if (current.st_dev, current.st_ino) != identity:
+                try:
+                    active = json.loads(receipt_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                    raise ValueError(
+                        "active Play checkpoint became unreadable"
+                    ) from error
+                if (
+                    selected_action != "play"
+                    or not isinstance(active, dict)
+                    or active.get("format") != ACTIVE_CHECKPOINT_FORMAT
+                    or active.get("attempt_id") != attempt_id
+                    or active.get("receipt_state") != "active"
+                    or active.get("clock_id") != CLOCK_ID
+                    or active.get("set_url") != source_set.as_uri()
+                    or active.get("set_sha256") != set_sha256
+                    or not stat.S_ISREG(current.st_mode)
+                    or stat.S_ISLNK(current.st_mode)
+                    or current.st_uid != os.getuid()
+                    or current.st_nlink != 1
+                    or current.st_mode & 0o077
+                    or current.st_size > 65_536
+                ):
+                    raise ValueError(
+                        "receipt identity changed outside the guarded active checkpoint"
+                    )
+                identity = (current.st_dev, current.st_ino)
             identity = _replace_owned_json(receipt_path, identity, report)
         return report
 
@@ -1228,6 +1382,11 @@ def run_live_transport(
                 margin_seconds=_margin_seconds,
                 require_arrangement_start=_require_arrangement_start,
                 stop_ack_allowance_seconds=_stop_ack_allowance_seconds,
+                attempt_id=attempt_id if selected_action == "play" else None,
+                active_checkpoint_path=receipt_path
+                if selected_action == "play"
+                else None,
+                set_sha256=set_sha256,
             )
             try:
                 result = subprocess.run(

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from codex_devtools.cli import main
 from codex_devtools.live_transport_control import FORMAT, run_live_transport
-from codex_devtools.midi_source_capture import READY_SCHEMA
+from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
 
 PID = 384
 BUNDLE = "com.ableton.live"
@@ -41,6 +41,7 @@ def zero_sync_baseline():
 def complete_play_report(set_path):
     return {
         "format": FORMAT,
+        "clock_id": MONOTONIC_CLOCK_ID,
         "status": "complete",
         "phase": "complete",
         "action": "play",
@@ -81,6 +82,17 @@ class Row5CapturePlayTests(unittest.TestCase):
         transport = (root / "live_transport.swift").read_text(encoding="utf-8")
         capture = (root / "midi_source_capture.swift").read_text(encoding="utf-8")
         self.assertIn("DispatchTime.now().uptimeNanoseconds", transport)
+        self.assertIn('"clock_id": transportClockID', transport)
+        self.assertIn('receipt["stop_attempt_at_monotonic_ns"] = $0', transport)
+        self.assertIn('receipt["stop_play_readback_at_monotonic_ns"] = $0', transport)
+        self.assertIn(
+            'receipt["stop_attempt_at_monotonic_ns_decimal"] = String($0)',
+            transport,
+        )
+        self.assertIn(
+            'receipt["stop_play_readback_at_monotonic_ns_decimal"] = String($0)',
+            transport,
+        )
         self.assertIn("DispatchTime.now().uptimeNanoseconds", capture)
         for field in (
             'receipt["play_started_at_monotonic_ns"] = $0',
@@ -506,6 +518,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "source_uid": 7123,
                 "process_id": 384,
                 "connected": True,
+                "clock_id": MONOTONIC_CLOCK_ID,
                 "observed_monotonic_nanoseconds": 9_000_000_000,
             }
 
@@ -576,6 +589,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "source_uid": 7123,
                 "process_id": 901,
                 "connected": True,
+                "clock_id": MONOTONIC_CLOCK_ID,
                 "observed_monotonic_nanoseconds": 10_000_000_000,
             }
 
@@ -603,6 +617,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 ]
                 native = {
                     "status": "captured",
+                    "clock_id": MONOTONIC_CLOCK_ID,
                     "runID": marker["run_id"],
                     "processID": marker["process_id"],
                     "requestedSourceUID": source_uid,
@@ -650,6 +665,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 self.assertEqual(kwargs["_stop_ack_allowance_seconds"], 2)
                 report = {
                     "status": "complete",
+                    "clock_id": MONOTONIC_CLOCK_ID,
                     "play_started_at_monotonic_ns": 11_000_000_000,
                     "play_on_observed_monotonic_ns": 11_000_001_000,
                     "stop_pressed_at_monotonic_ns": 13_000_000_000,
@@ -864,8 +880,10 @@ class Row5CapturePlayTests(unittest.TestCase):
 
         billion = 1_000_000_000
         ready = {"observed_monotonic_nanoseconds": 10 * billion}
+        ready["clock_id"] = MONOTONIC_CLOCK_ID
         capture = {
             "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
                 "startedMonotonicNanoseconds": 9 * billion,
                 "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
                 "completedMonotonicNanoseconds": 90 * billion,
@@ -886,6 +904,7 @@ class Row5CapturePlayTests(unittest.TestCase):
             }
         }
         transport = {
+            "clock_id": MONOTONIC_CLOCK_ID,
             "play_started_at_monotonic_ns": 11 * billion,
             "play_on_observed_monotonic_ns": 11 * billion + 10,
             "stop_pressed_at_monotonic_ns": 13 * billion,
@@ -931,6 +950,11 @@ class Row5CapturePlayTests(unittest.TestCase):
         self.assertEqual(timing["play_overlap"]["status"], "observed")
         self.assertTrue(timing["raw_releases"]["passed"])
         self.assertEqual(timing["tail"]["duration_ns"], 26_999_999_980)
+        transport["clock_id"] = "wrong-clock"
+        mismatched_clock = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertFalse(mismatched_clock["same_monotonic_clock"])
+        self.assertEqual(mismatched_clock["status"], "failed")
+        transport["clock_id"] = MONOTONIC_CLOCK_ID
         transport.pop("stop_off_observed_monotonic_ns")
         self.assertEqual(
             assess_one_case_timing(ready, capture, transport, **args)["status"],

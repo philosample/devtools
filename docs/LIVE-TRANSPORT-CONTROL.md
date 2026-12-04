@@ -79,6 +79,105 @@ becomes `terminal_unknown`. Treat only a terminal receipt with the expected
 attempt ID as the result of that invocation. Do not infer success from the
 provisional status or from a receipt file merely existing.
 
+### Cross-process Stop clock adapter
+
+The native receipt declares
+`clock_id: "devtools.macos.dispatch-time.uptime-ns/v1"`. Play/Stop
+dispatch and the first verified Play OFF observation are taken from
+`DispatchTime.now().uptimeNanoseconds`; the E4 terminal fields are
+`stop_attempt_at_monotonic_ns` and
+`stop_play_readback_at_monotonic_ns`. Decimal-string companions preserve the
+full UInt64 values when JavaScript JSON parsing would round integers above
+2^53. Apple documents this Dispatch clock as Mach absolute time converted to
+nanoseconds, relative to boot and excluding sleep ([`DispatchTime`](https://developer.apple.com/documentation/dispatch/dispatchtime),
+[`uptimeNanoseconds`](https://developer.apple.com/documentation/dispatch/dispatchtime/uptimenanoseconds));
+these values are not Unix time and must not be directly compared to a CUA
+`performance.now()` value.
+
+`codex_devtools/live_transport_clock_probe.swift` prints a fresh value from
+that exact native clock. Compile it to a temporary executable and keep its
+bytes pinned for the caller run:
+
+```sh
+xcrun swiftc -O codex_devtools/live_transport_clock_probe.swift \
+  -o /private/tmp/codex-devtools-dispatch-clock-probe
+shasum -a 256 /private/tmp/codex-devtools-dispatch-clock-probe
+```
+
+Import `codex_devtools/live_transport_guard_adapter.mjs` in the CUA caller.
+Call `sampleDispatchClock(probePath)` at least three times immediately before
+the CUA operation and three times after the terminal E4 receipt arrives. Each
+sample brackets the child probe with `performance.now()` calls, so the measured
+offset interval is `dispatchUptimeMs - performanceAfterMs` through
+`dispatchUptimeMs - performanceBeforeMs`. `buildDispatchClockMap` requires the
+three sample intervals in each window to overlap, every child-process bracket
+to stay at or below 250 ms, each inferred offset uncertainty to stay at or
+below 5 ms, and the before/after offset change to stay at or below 2 ms. It
+uses the midpoint offset and reports uncertainty, including sample bracketing
+and floating point conversion bounds. Any malformed sample, wide bracket,
+disjoint interval, excess uncertainty or drift throws; the caller must refuse
+timed Apply.
+
+`adaptE4StopReceipt(receipt, clockMap)` validates a terminal successful Stop,
+then converts decimal UInt64 nanoseconds to milliseconds once and subtracts
+the measured `Dispatch uptime - CUA performance` offset. It returns the
+camelCase `stopAttemptAt` and `stopReadbackAt` values expected by the E1 guard,
+with `clockId` set to `clockMap.clock_id`. Set the CUA clock to
+`{ id: DEFAULT_CALLER_CLOCK_ID, now: () => performance.now() }`; the mapped
+Stop values then use that exact runtime's monotonic millisecond domain. The
+adapter refuses unknown state, uncertain Stop, wrong clock identity, invalid
+decimal timestamps or malformed mappings. The offline Node regression
+compiles and runs the real Swift probe in a separate process, measures the
+actual offset with bounded before/after samples, checks the conversion and
+negative drift/uncertainty cases. It does not operate Live or prove native
+timing acceptance. That Node test proves the bridge implementation in the
+Node test runtime only; it has not established that the CUA `nodeRepl` realm
+uses the same `performance.now()` origin. The E1 caller must import and run the
+probe inside its actual `nodeRepl` realm and return its own before/after
+samples; until that read-only measurement passes under the designated
+operator, cross-realm integration remains unqualified. Re-measure for every
+caller run; never reuse an old offset.
+
+### Active Play deadline checkpoint
+
+For `action=play`, Python creates the transport receipt with mode `0600`, an
+attempt UUID and `receipt_state: "pending"` before launching Swift. The native
+helper can atomically replace that reserved file with
+`codex-devtools-live-transport-active-v1` only after its exact Set Play control
+has read back ON. The checkpoint pins the attempt UUID, PID, bundle, process
+generation and launch time, exact Set URL and SHA-256, clock ID, Play press and
+readback timestamps, native Stop deadline and expiry. The JSON file is fully
+written and `fsync`ed to a unique owner-only temporary file before atomic
+rename. The native helper continues its independent bounded Stop even when
+checkpoint publication fails; the caller must then refuse because no active
+checkpoint is available. Python adopts only the expected active inode and
+replaces it with the terminal receipt after the native process returns.
+The caller must record the owned pending file's device/inode and attempt ID
+with `capturePendingCheckpointIdentity(path, attemptId)` before launching the
+helper. `readActiveCheckpoint(path, pendingIdentity)` then requires the same
+filesystem and attempt, a different inode, current-user ownership, mode `0600`,
+one link, and a stable read. A caller that starts observing only after the
+pending file has already been replaced cannot establish the pending-to-active
+transition and must not use that checkpoint.
+
+An E1 caller should wait while the receipt remains pending. Once active is
+published, collect a fresh provisional clock map inside the same CUA
+`nodeRepl` realm using at least three bounded Swift probe samples. The map must
+be measured after observing the active checkpoint and before the click. Its
+conservative latest click time is
+`mapped_stop_deadline_ms - mapping_uncertainty_ms - 10 ms`; refuse if current
+`performance.now()` has reached that time, if checkpoint age exceeds 500 ms,
+or if any mapping bound fails. `adaptE4ActiveCheckpoint` performs that
+calculation and returns `deadlineAt` in the caller clock. After the caller
+finishes, take three more samples and build the final map; the terminal Stop
+adapter requires this non-provisional map. This yields the pre-action deadline
+from the actual native scheduled deadline and subtracts measured uncertainty
+and a 10 ms action margin. A deadline guessed from Play duration or from an
+after-only clock map is invalid. A pending, unknown, expired, mismatched,
+forged, or stale checkpoint never authorizes the click. The offline Swift
+writer test exercises a separate child process through pending → atomic active
+→ terminal, and negative cases; it does not qualify the actual CUA runtime.
+
 ## Focus one exact Live-owned window
 
 `focus-window` first reads a fresh `ax snapshot` and exact-set inspection. Use

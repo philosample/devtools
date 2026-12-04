@@ -18,7 +18,8 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-READY_SCHEMA = "codex-devtools.raw-midi-source-ready/v1"
+READY_SCHEMA = "codex-devtools.raw-midi-source-ready/v2"
+MONOTONIC_CLOCK_ID = "devtools.macos.dispatch-time.uptime-ns/v1"
 READY_TIMEOUT_SECONDS = 5.0
 MAX_PACKET_DATA_BYTES = 256
 
@@ -43,6 +44,7 @@ def _ready_from_line(
         "source_uid",
         "process_id",
         "connected",
+        "clock_id",
         "observed_monotonic_nanoseconds",
     }
     if not isinstance(marker, dict) or set(marker) != fields:
@@ -61,6 +63,8 @@ def _ready_from_line(
         return None, "READY marker run, source or process identity mismatch"
     if marker.get("connected") is not True:
         return None, "READY marker does not attest a connected source"
+    if marker.get("clock_id") != MONOTONIC_CLOCK_ID:
+        return None, "READY marker clock identity is unknown"
     timestamp = marker.get("observed_monotonic_nanoseconds")
     if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp <= 0:
         return None, "READY marker timestamp is invalid"
@@ -91,6 +95,8 @@ def _assess(
 ) -> tuple[bool, str | None]:
     if native.get("status") != "captured":
         return False, native.get("error") or "native source capture did not complete"
+    if native.get("clock_id") != MONOTONIC_CLOCK_ID:
+        return False, "native capture clock identity differs from READY"
     if (
         native.get("runID") != run_id
         or not isinstance(native.get("processID"), int)

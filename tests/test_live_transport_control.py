@@ -22,11 +22,42 @@ from codex_devtools.live_transport_control import (
     _valid_focus_report,
     _valid_position_report,
     _valid_report,
+    read_active_transport_checkpoint,
     run_live_transport,
 )
 
 PID = 58198
 BUNDLE = "com.ableton.live"
+CLOCK_ID = "devtools.macos.dispatch-time.uptime-ns/v1"
+
+
+def active_checkpoint(set_path, attempt_id, *, published=10_000_000_000):
+    play_pressed = published - 100_000_000
+    play_observed = published - 10_000_000
+    deadline = play_pressed + 2_000_000_000
+    return {
+        "format": "codex-devtools-live-transport-active-v1",
+        "attempt_id": attempt_id,
+        "receipt_state": "active",
+        "status": "playing",
+        "clock_id": CLOCK_ID,
+        "target": {
+            "pid": PID,
+            "bundle_identifier": BUNDLE,
+            "process_generation": 12345,
+            "launch_date_epoch_ms": 1796344160811,
+        },
+        "set_url": set_path.as_uri(),
+        "set_sha256": "a" * 64,
+        "play_readback": "verified",
+        "play_started_at_monotonic_ns_decimal": str(play_pressed),
+        "play_on_observed_monotonic_ns_decimal": str(play_observed),
+        "published_at_monotonic_ns_decimal": str(published),
+        "stop_deadline_monotonic_ns_decimal": str(deadline),
+        "expires_at_monotonic_ns_decimal": str(deadline + 2_000_000_000),
+        "maximum_play_seconds": 2,
+        "stop_ack_allowance_seconds": 2,
+    }
 
 
 def baseline(values=None, *, count=21):
@@ -70,6 +101,7 @@ def transport_report(path, action, *, seconds=None, status="complete"):
     if action == "inspect":
         return {
             "format": FORMAT,
+            "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
             "status": "observed",
             "phase": "complete",
             "action": "inspect",
@@ -103,6 +135,7 @@ def transport_report(path, action, *, seconds=None, status="complete"):
         }
     return {
         "format": FORMAT,
+        "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
         "status": status,
         "phase": "complete" if status == "complete" else "stop",
         "action": action,
@@ -147,6 +180,243 @@ def transport_report(path, action, *, seconds=None, status="complete"):
 
 
 class LiveTransportControlTests(unittest.TestCase):
+    def test_active_checkpoint_reader_requires_fresh_exact_verified_play(self):
+        attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            receipt_path = root / "active.json"
+            fixture = active_checkpoint(set_path, attempt_id)
+            receipt_path.write_text(json.dumps(fixture), encoding="utf-8")
+            os.chmod(receipt_path, 0o600)
+            accepted = read_active_transport_checkpoint(
+                receipt_path,
+                expected_attempt_id=attempt_id,
+                pid=PID,
+                bundle_id=BUNDLE,
+                set_path=set_path,
+                now_monotonic_ns=10_100_000_000,
+            )
+            self.assertEqual(accepted["receipt_state"], "active")
+            self.assertEqual(accepted["clock_id"], CLOCK_ID)
+            for name, value in (
+                ("attempt_id", "differently-owned-attempt"),
+                ("clock_id", "wrong-clock"),
+                ("set_url", "file:///wrong.als"),
+                ("play_readback", "unknown"),
+                ("status", "stopped"),
+            ):
+                mutated = {**fixture, name: value}
+                receipt_path.write_text(json.dumps(mutated), encoding="utf-8")
+                os.chmod(receipt_path, 0o600)
+                with self.subTest(field=name), self.assertRaises(ValueError):
+                    read_active_transport_checkpoint(
+                        receipt_path,
+                        expected_attempt_id=attempt_id,
+                        pid=PID,
+                        bundle_id=BUNDLE,
+                        set_path=set_path,
+                        now_monotonic_ns=10_100_000_000,
+                    )
+            receipt_path.write_text(json.dumps(fixture), encoding="utf-8")
+            os.chmod(receipt_path, 0o600)
+            for now in (10_600_000_001, 11_895_000_000, 14_100_000_001):
+                with self.subTest(now=now), self.assertRaises(ValueError):
+                    read_active_transport_checkpoint(
+                        receipt_path,
+                        expected_attempt_id=attempt_id,
+                        pid=PID,
+                        bundle_id=BUNDLE,
+                        set_path=set_path,
+                        now_monotonic_ns=now,
+                    )
+
+    def test_active_checkpoint_is_after_play_readback_and_before_independent_stop(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools"
+            / "live_transport.swift"
+        ).read_text(encoding="utf-8")
+        play_ack = source.index("guard playAcknowledged else {")
+        publish = source.index("try publishActiveCheckpoint(", play_ack)
+        deadline_wait = source.index("pumpRunLoop(until: deadline)", publish)
+        stop_press = source.index(
+            'try press(beforeStop["Stop"]!.element, actionName: "stop", onDispatch:',
+            deadline_wait,
+        )
+        publisher_catch = source.index("} catch {", publish)
+        publisher_catch_end = source.index("\n        } else {", publisher_catch)
+        self.assertLess(play_ack, publish)
+        self.assertLess(publish, deadline_wait)
+        self.assertLess(deadline_wait, stop_press)
+        self.assertNotIn("throw", source[publisher_catch:publisher_catch_end])
+        self.assertIn(
+            'receipt["active_checkpoint_published"] = false',
+            source[publisher_catch:publisher_catch_end],
+        )
+        self.assertIn(
+            'receipt["stop_attempt_at_monotonic_ns"] = $0', source[stop_press:]
+        )
+
+    def test_swift_active_checkpoint_publication_is_atomic_and_attempt_pinned(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools"
+            / "live_transport.swift"
+        ).read_text(encoding="utf-8")
+        start = source.index("func publishActiveCheckpoint(")
+        end = source.index("\nfunc parseOptions()", start)
+        publisher = source[start:end]
+        harness = (
+            "import Darwin\nimport Foundation\n"
+            'let receiptFormat = "codex-devtools-live-transport-receipt-v1"\n'
+            'let transportClockID = "devtools.macos.dispatch-time.uptime-ns/v1"\n'
+            'let activeCheckpointFormat = "codex-devtools-live-transport-active-v1"\n'
+            "struct TransportFailure: Error { let phase: String; let message: String }\n"
+            + publisher
+            + "\nlet path = CommandLine.arguments[1]\n"
+            + "let attemptID = CommandLine.arguments[2]\n"
+            + "let report: [String: Any] = ["
+            + '"format": activeCheckpointFormat, "attempt_id": attemptID, '
+            + '"receipt_state": "active", "clock_id": transportClockID]\n'
+            + "try publishActiveCheckpoint(path: path, attemptID: attemptID, report: report)\n"
+        )
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            script = root / "active-publisher.swift"
+            binary = root / "active-publisher"
+            script.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(script), "-o", str(binary)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            receipt_path = root / "transport.json"
+            attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
+            pending = {
+                "format": FORMAT,
+                "attempt_id": attempt_id,
+                "clock_id": CLOCK_ID,
+                "receipt_state": "pending",
+                "status": "stopped",
+            }
+            receipt_path.write_text(json.dumps(pending), encoding="utf-8")
+            os.chmod(receipt_path, 0o600)
+            original = receipt_path.stat()
+            rejected = subprocess.run(
+                [
+                    str(binary),
+                    str(receipt_path),
+                    "d2044274-a741-4df0-94ed-7aa6490a66ef",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(
+                receipt_path.read_text(encoding="utf-8"), json.dumps(pending)
+            )
+            self.assertEqual(receipt_path.stat().st_ino, original.st_ino)
+            published = subprocess.run(
+                [str(binary), str(receipt_path), attempt_id],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(published.returncode, 0, published.stderr)
+            active_stat = receipt_path.stat()
+            self.assertNotEqual(active_stat.st_ino, original.st_ino)
+            self.assertEqual(active_stat.st_mode & 0o777, 0o600)
+            checkpoint = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(checkpoint["attempt_id"], attempt_id)
+            self.assertEqual(checkpoint["receipt_state"], "active")
+
+            from codex_devtools.live_midi_sync_control import _replace_owned_json
+
+            terminal = {
+                "format": FORMAT,
+                "attempt_id": attempt_id,
+                "clock_id": CLOCK_ID,
+                "receipt_state": "terminal_success",
+                "status": "complete",
+            }
+            _replace_owned_json(
+                receipt_path,
+                (active_stat.st_dev, active_stat.st_ino),
+                terminal,
+            )
+            self.assertEqual(
+                json.loads(receipt_path.read_text(encoding="utf-8"))["receipt_state"],
+                "terminal_success",
+            )
+
+    def test_python_terminal_writer_adopts_only_native_active_attempt_inode(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            receipt_path = root / "transport.json"
+
+            def publish_active(command, **_kwargs):
+                path = Path(command[command.index("--active-checkpoint") + 1])
+                attempt_id = command[command.index("--attempt-id") + 1]
+                checkpoint = active_checkpoint(set_path, attempt_id)
+                checkpoint["set_sha256"] = hashlib.sha256(
+                    set_path.read_bytes()
+                ).hexdigest()
+                current = path.stat()
+                from codex_devtools.live_midi_sync_control import _replace_owned_json
+
+                _replace_owned_json(path, (current.st_dev, current.st_ino), checkpoint)
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    json.dumps(transport_report(set_path, "play", seconds=2)),
+                    "",
+                )
+
+            with (
+                patch(
+                    "codex_devtools.live_transport_control.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.live_transport_control._compile_helper",
+                    return_value=subprocess.CompletedProcess(["swiftc"], 0, "", ""),
+                ),
+                patch(
+                    "codex_devtools.live_transport_control.run_live_midi_sync",
+                    return_value=baseline(),
+                ),
+                patch(
+                    "codex_devtools.live_transport_control.subprocess.run",
+                    side_effect=publish_active,
+                ),
+            ):
+                report = run_live_transport(
+                    PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    action="play",
+                    play_for_seconds=2,
+                    expected_count=21,
+                    receipt_path=receipt_path,
+                    execute=True,
+                )
+                saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "complete", report.get("error"))
+        self.assertEqual(report["receipt_state"], "terminal_success")
+        self.assertEqual(report["attempt_id"], saved["attempt_id"])
+
     def test_position_window_cli_routes_read_only_preflight_and_coordinates(self):
         output = io.StringIO()
         with (
@@ -1843,6 +2113,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             set_path.write_bytes(b"test Set")
             native = {
                 "format": FORMAT,
+                "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
                 "action": "inspect",
                 "actions": {},
                 "target": {"pid": PID, "bundle_identifier": BUNDLE},
@@ -1873,6 +2144,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
                 ("error", ""),
                 ("actions", {"play": {"attempted": False}}),
                 ("status", "observed"),
+                ("clock_id", "wrong-clock"),
             ):
                 candidate = {**native, name: value}
                 malformed.append(candidate)
@@ -1918,6 +2190,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             set_path.write_bytes(b"test Set")
             report = {
                 "format": FORMAT,
+                "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
                 "action": "inspect",
                 "actions": {},
                 "target": {"pid": PID, "bundle_identifier": BUNDLE},
@@ -2355,6 +2628,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             receipt_path = root / "refused-play.json"
             refused = {
                 "format": FORMAT,
+                "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
                 "status": "stopped",
                 "phase": "identity",
                 "action": "play",
@@ -2712,7 +2986,7 @@ precondition(!late && lateClock.reads == 1)
         )
         self.assertLess(deadline_wait, timed_stop)
         self.assertIn(
-            "deadline = $0 + UInt64(options.playForSeconds) * 1_000_000_000",
+            "let stopDeadline = $0 + UInt64(options.playForSeconds) * 1_000_000_000",
             source,
         )
         self.assertIn(

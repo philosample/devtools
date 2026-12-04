@@ -11,6 +11,8 @@ let maxElements = 1500
 let maxDepth = 12
 let outputSuffix = ": MIDI Output: Sync"
 let receiptFormat = "codex-devtools-live-transport-receipt-v1"
+let transportClockID = "devtools.macos.dispatch-time.uptime-ns/v1"
+let activeCheckpointFormat = "codex-devtools-live-transport-active-v1"
 
 struct Options {
     var pid: pid_t = 0
@@ -36,6 +38,9 @@ struct Options {
     var marginSeconds: Int?
     var stopAcknowledgementAllowanceSeconds: Int?
     var requireArrangementStart = false
+    var attemptID = ""
+    var activeCheckpointPath = ""
+    var setSHA256 = ""
 }
 
 struct TransportFailure: Error {
@@ -82,12 +87,83 @@ func isObservedWindowSharingOverlay(_ signature: WindowSharingOverlaySignature) 
 var options = Options()
 var phase = "arguments"
 var actions: [String: [String: Any]] = [:]
-var receipt: [String: Any] = [:]
+var receipt: [String: Any] = ["clock_id": transportClockID]
 var manualInspectionRequired = false
 var canonicalSetURL: URL?
 
 func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
     if try !condition() { throw TransportFailure(phase: phase, message: message) }
+}
+
+func publishActiveCheckpoint(path: String, attemptID: String, report: [String: Any]) throws {
+    let url = URL(fileURLWithPath: path)
+    guard url.path == path, url.path.hasPrefix("/"),
+          UUID(uuidString: attemptID)?.uuidString.lowercased() == attemptID,
+          report["format"] as? String == activeCheckpointFormat,
+          report["attempt_id"] as? String == attemptID,
+          report["receipt_state"] as? String == "active",
+          report["clock_id"] as? String == transportClockID else {
+        throw TransportFailure(phase: "active-checkpoint", message: "active checkpoint identity is invalid")
+    }
+    var reserved = stat()
+    guard lstat(path, &reserved) == 0, (reserved.st_mode & S_IFMT) == S_IFREG,
+          reserved.st_uid == getuid(), reserved.st_nlink == 1,
+          (reserved.st_mode & 0o077) == 0,
+          let pendingData = try? Data(contentsOf: url), pendingData.count <= 65_536,
+          let pending = try? JSONSerialization.jsonObject(with: pendingData) as? [String: Any],
+          pending["format"] as? String == receiptFormat,
+          pending["attempt_id"] as? String == attemptID,
+          pending["receipt_state"] as? String == "pending",
+          pending["clock_id"] as? String == transportClockID else {
+        throw TransportFailure(phase: "active-checkpoint", message: "reserved pending receipt is missing, unsafe or mismatched")
+    }
+    guard JSONSerialization.isValidJSONObject(report),
+          let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) else {
+        throw TransportFailure(phase: "active-checkpoint", message: "active checkpoint JSON is invalid")
+    }
+    let parentPath = url.deletingLastPathComponent().path
+    var parent = stat()
+    guard lstat(parentPath, &parent) == 0, (parent.st_mode & S_IFMT) == S_IFDIR else {
+        throw TransportFailure(phase: "active-checkpoint", message: "active checkpoint parent is not a real directory")
+    }
+    let temporaryPath = (url.deletingLastPathComponent() as NSURL)
+        .appendingPathComponent(".active-checkpoint-\(UUID().uuidString)")!.path
+    let fd = open(temporaryPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+    guard fd >= 0 else {
+        throw TransportFailure(phase: "active-checkpoint", message: "could not reserve atomic checkpoint temporary")
+    }
+    var renamed = false
+    defer {
+        close(fd)
+        if !renamed { _ = unlink(temporaryPath) }
+    }
+    let writeStatus = data.withUnsafeBytes { buffer -> Bool in
+        guard let base = buffer.baseAddress else { return false }
+        var offset = 0
+        while offset < buffer.count {
+            let written = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
+            if written <= 0 { return false }
+            offset += written
+        }
+        return true
+    }
+    guard writeStatus, fsync(fd) == 0 else {
+        throw TransportFailure(phase: "active-checkpoint", message: "atomic checkpoint write or fsync failed")
+    }
+    var current = stat()
+    guard lstat(path, &current) == 0,
+          current.st_dev == reserved.st_dev, current.st_ino == reserved.st_ino,
+          current.st_uid == reserved.st_uid, current.st_nlink == 1,
+          (current.st_mode & 0o077) == 0,
+          rename(temporaryPath, path) == 0 else {
+        throw TransportFailure(phase: "active-checkpoint", message: "reserved pending receipt changed before atomic publication")
+    }
+    renamed = true
+    let directoryFD = open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    if directoryFD >= 0 {
+        _ = fsync(directoryFD)
+        close(directoryFD)
+    }
 }
 
 func parseOptions() throws -> Options {
@@ -123,6 +199,9 @@ func parseOptions() throws -> Options {
         case "--bundle-id": result.bundleID = value
         case "--set": result.setPath = value
         case "--action": result.action = value
+        case "--attempt-id": result.attemptID = value
+        case "--active-checkpoint": result.activeCheckpointPath = value
+        case "--set-sha256": result.setSHA256 = value
         case "--play-for-seconds":
             guard let parsed = Int(value), (1...16).contains(parsed) else {
                 throw TransportFailure(phase: "arguments", message: "play duration must be an integer from 1 to 16 seconds")
@@ -222,7 +301,11 @@ func parseOptions() throws -> Options {
     }
     if result.action == "play" {
         guard (1...16).contains(result.playForSeconds), result.expectedCount > 0,
-              !result.baselinePath.isEmpty, result.baselineHash.count == 64 else {
+              !result.baselinePath.isEmpty, result.baselineHash.count == 64,
+              UUID(uuidString: result.attemptID)?.uuidString.lowercased() == result.attemptID,
+              !result.activeCheckpointPath.isEmpty,
+              result.setSHA256.count == 64,
+              result.activeCheckpointPath.hasPrefix("/") else {
             throw TransportFailure(phase: "arguments", message: "play requires a 1–16 second duration, output count and checked baseline")
         }
         let readyValues = [result.captureSeconds, result.tailSeconds, result.marginSeconds]
@@ -237,7 +320,9 @@ func parseOptions() throws -> Options {
         }
     } else {
         guard result.playForSeconds == 0, result.readyMonotonicNanoseconds == nil,
-              result.captureSeconds == nil, result.tailSeconds == nil, result.marginSeconds == nil else {
+              result.captureSeconds == nil, result.tailSeconds == nil, result.marginSeconds == nil,
+              result.attemptID.isEmpty, result.activeCheckpointPath.isEmpty,
+              result.setSHA256.isEmpty else {
             throw TransportFailure(phase: "arguments", message: "play and READY timing options are valid only for play")
         }
     }
@@ -1624,6 +1709,7 @@ func transportReport(
 ) -> [String: Any] {
     var result: [String: Any] = [
         "format": receiptFormat,
+        "clock_id": transportClockID,
         "status": status,
         "phase": reportPhase,
         "action": action,
@@ -1647,6 +1733,11 @@ func run() throws -> [String: Any] {
     }
     let pathURL = try setURL()
     canonicalSetURL = pathURL
+    if options.action == "play" {
+        let currentSetHash = SHA256.hash(data: try Data(contentsOf: pathURL))
+            .map { String(format: "%02x", $0) }.joined()
+        try require(currentSetHash == options.setSHA256, "exact Set bytes changed before guarded Play")
+    }
     guard let process = NSRunningApplication(processIdentifier: options.pid),
           process.bundleIdentifier == options.bundleID, !process.isTerminated else {
         throw TransportFailure(phase: phase, message: "exact Live PID or bundle identity is unavailable")
@@ -1809,9 +1900,11 @@ func run() throws -> [String: Any] {
                         frontmost(options.pid) && focusedWindowIs(app, currentWindow),
                         "exact process or Set focus changed during Play AXPress preflight")
         }, onDispatch: {
-            deadline = $0 + UInt64(options.playForSeconds) * 1_000_000_000
+            let stopDeadline = $0 + UInt64(options.playForSeconds) * 1_000_000_000
+            deadline = stopDeadline
             receipt["play_started_at_monotonic_ns"] = $0
-            receipt["stop_deadline_monotonic_ns"] = deadline
+            receipt["stop_deadline_monotonic_ns"] = stopDeadline
+            receipt["stop_deadline_monotonic_ns_decimal"] = String(stopDeadline)
         })
         guard let deadline else { throw TransportFailure(phase: phase, message: "Play action boundary timestamp was not recorded") }
         let playAckDeadline = acknowledgementDeadline(maxSeconds: 2.0, cappedBy: deadline)
@@ -1834,6 +1927,51 @@ func run() throws -> [String: Any] {
             throw TransportFailure(phase: phase, message: "Play readback did not confirm on before the acknowledgement bound")
         }
         setAction("play", outcome: "known")
+        if let deadline,
+           let playPressed = receipt["play_started_at_monotonic_ns"] as? UInt64,
+           let playObserved = receipt["play_on_observed_monotonic_ns"] as? UInt64,
+           let launchDate = process.launchDate,
+           deadline > DispatchTime.now().uptimeNanoseconds {
+            let publishedAt = DispatchTime.now().uptimeNanoseconds
+            let expiresAt = deadline + 2_000_000_000
+            let checkpoint: [String: Any] = [
+                "format": activeCheckpointFormat,
+                "attempt_id": options.attemptID,
+                "receipt_state": "active",
+                "status": "playing",
+                "clock_id": transportClockID,
+                "target": [
+                    "pid": options.pid,
+                    "bundle_identifier": options.bundleID,
+                    "process_generation": playGeneration,
+                    "launch_date_epoch_ms": Int64(launchDate.timeIntervalSince1970 * 1000),
+                ],
+                "set_url": pathURL.absoluteString,
+                "set_sha256": options.setSHA256,
+                "play_readback": "verified",
+                "play_started_at_monotonic_ns_decimal": String(playPressed),
+                "play_on_observed_monotonic_ns_decimal": String(playObserved),
+                "published_at_monotonic_ns_decimal": String(publishedAt),
+                "stop_deadline_monotonic_ns_decimal": String(deadline),
+                "expires_at_monotonic_ns_decimal": String(expiresAt),
+                "maximum_play_seconds": options.playForSeconds,
+                "stop_ack_allowance_seconds": 2,
+            ]
+            do {
+                try publishActiveCheckpoint(
+                    path: options.activeCheckpointPath,
+                    attemptID: options.attemptID,
+                    report: checkpoint
+                )
+                receipt["active_checkpoint_published"] = true
+            } catch {
+                receipt["active_checkpoint_published"] = false
+                receipt["active_checkpoint_error"] = String(describing: error)
+            }
+        } else {
+            receipt["active_checkpoint_published"] = false
+            receipt["active_checkpoint_error"] = "verified Play/deadline checkpoint is incomplete or expired"
+        }
     } catch {
         // Once Play is attempted, the independent deadline Stop still runs even
         // if the AX call or immediate readback has an uncertain outcome.
@@ -1897,6 +2035,8 @@ func run() throws -> [String: Any] {
         try require(!stopProcess.isTerminated && frontmost(options.pid) && focusedWindowIs(app, stopWindow), "exact Set window lost focus before timed Stop")
         try press(beforeStop["Stop"]!.element, actionName: "stop", onDispatch: {
             receipt["stop_pressed_at_monotonic_ns"] = $0
+            receipt["stop_attempt_at_monotonic_ns"] = $0
+            receipt["stop_attempt_at_monotonic_ns_decimal"] = String($0)
         })
         let stopAckDeadline = acknowledgementDeadline(maxSeconds: 2.0, cappedBy: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
         let stopAcknowledged = try waitForTransportValue(
@@ -1910,7 +2050,11 @@ func run() throws -> [String: Any] {
             url: pathURL,
             title: setTitle,
             deadline: stopAckDeadline,
-            onObserved: { receipt["stop_off_observed_monotonic_ns"] = $0 }
+            onObserved: {
+                receipt["stop_off_observed_monotonic_ns"] = $0
+                receipt["stop_play_readback_at_monotonic_ns"] = $0
+                receipt["stop_play_readback_at_monotonic_ns_decimal"] = String($0)
+            }
         )
         receipt["stop_play_readback"] = stopAcknowledged ? "verified" : "not_observed_before_bound"
         try require(stopAcknowledged, "timed Stop did not read back Play off within the acknowledgement bound")
@@ -1965,6 +2109,7 @@ func run() throws -> [String: Any] {
 do {
     options = try parseOptions()
     canonicalSetURL = URL(fileURLWithPath: options.setPath)
+    if options.action == "play" { receipt["attempt_id"] = options.attemptID }
     if options.action == "position-window" && options.execute {
         actions = ["position": ["attempted": false, "outcome": "not_attempted"]]
     } else if options.execute {

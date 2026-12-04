@@ -14,7 +14,7 @@ from .live_midi_inputs_control import FLAGS as INPUT_FLAGS
 from .live_midi_inputs_control import run_live_midi_inputs
 from .live_midi_sync_control import run_live_midi_sync
 from .midi_capture import endpoints as midi_endpoints
-from .midi_source_capture import capture_source
+from .midi_source_capture import MONOTONIC_CLOCK_ID, capture_source
 
 MAX_CALLBACK_SECONDS = live_transport_control.NATIVE_TIMEOUT_SECONDS
 PROFILES = {
@@ -280,6 +280,12 @@ def assess_one_case_timing(
             }
         )
     raw_releases = note_ons > 0 and note_offs > 0 and not any(note_debt.values())
+    same_clock = (
+        ready.get("clock_id") == MONOTONIC_CLOCK_ID
+        and isinstance(native, dict)
+        and native.get("clock_id") == MONOTONIC_CLOCK_ID
+        and transport.get("clock_id") == MONOTONIC_CLOCK_ID
+    )
     target = transport.get("target")
     transport_state = transport.get("transport")
     before_stop = transport.get("transport_before_stop")
@@ -326,10 +332,12 @@ def assess_one_case_timing(
         and packet_timestamps_valid
         and bool(play_packets)
         and raw_releases
+        and same_clock
         and semantic
         and position_matches
         else "failed",
-        "same_monotonic_clock": True,
+        "same_monotonic_clock": same_clock,
+        "clock_id": MONOTONIC_CLOCK_ID,
         "capture_started_monotonic_ns": capture_start,
         "ready_monotonic_ns": marker_ns,
         "play_pressed_monotonic_ns": play_press,
