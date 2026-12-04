@@ -22,6 +22,7 @@ from codex_devtools.live_transport_control import (
     _valid_focus_report,
     _valid_position_report,
     _valid_report,
+    _wait_for_pending_ack,
     read_active_transport_checkpoint,
     run_live_transport,
 )
@@ -180,6 +181,110 @@ def transport_report(path, action, *, seconds=None, status="complete"):
 
 
 class LiveTransportControlTests(unittest.TestCase):
+    def test_pending_ack_requires_exact_launch_ready_attempt_and_inode(self):
+        attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            ack = root / "ack.json"
+            payload = {
+                "format": "codex-devtools-live-transport-pending-ack-v1",
+                "attempt_id": attempt_id,
+                "pending_device": 1,
+                "pending_inode": 2,
+            }
+            ack.write_text(json.dumps(payload), encoding="utf-8")
+            os.chmod(ack, 0o600)
+            with self.assertRaisesRegex(ValueError, "launch-ready receipt"):
+                _wait_for_pending_ack(
+                    ack,
+                    receipt_identity=(1, 3),
+                    attempt_id=attempt_id,
+                    timeout_seconds=0.05,
+                )
+            ack.write_text(
+                json.dumps({**payload, "pending_inode": 3}), encoding="utf-8"
+            )
+            os.chmod(ack, 0o600)
+            ack_identity = _wait_for_pending_ack(
+                ack,
+                receipt_identity=(1, 3),
+                attempt_id=attempt_id,
+                timeout_seconds=0.05,
+            )
+            self.assertEqual(ack_identity, (ack.stat().st_dev, ack.stat().st_ino))
+            ack.write_text(
+                json.dumps(
+                    {**payload, "attempt_id": "d2044274-a741-4df0-94ed-7aa6490a66ef"}
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(ack, 0o600)
+            with self.assertRaisesRegex(ValueError, "launch-ready receipt"):
+                _wait_for_pending_ack(
+                    ack,
+                    receipt_identity=(1, 2),
+                    attempt_id=attempt_id,
+                    timeout_seconds=0.05,
+                )
+
+    def test_pending_ack_timeout_refuses_before_native_play_and_preserves_noop_stop(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "recall.als"
+            set_path.write_bytes(b"test Set")
+            receipt_path = root / "play.json"
+            ack_path = root / "play.ack.json"
+            events = []
+            attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
+            with (
+                patch(
+                    "codex_devtools.live_transport_control.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.live_transport_control._compile_helper",
+                    side_effect=lambda *_args: (
+                        events.append("compile")
+                        or subprocess.CompletedProcess(["swiftc"], 0, "", "")
+                    ),
+                ),
+                patch(
+                    "codex_devtools.live_transport_control.run_live_midi_sync",
+                    side_effect=lambda *_args, **_kwargs: (
+                        events.append("sync-inspect") or baseline()
+                    ),
+                ),
+                patch(
+                    "codex_devtools.live_transport_control.subprocess.run",
+                    side_effect=lambda *_args, **_kwargs: events.append(
+                        "native-helper"
+                    ),
+                ),
+            ):
+                report = run_live_transport(
+                    PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    action="play",
+                    play_for_seconds=3,
+                    expected_count=21,
+                    receipt_path=receipt_path,
+                    pending_ack_path=ack_path,
+                    pending_ack_timeout_seconds=0.05,
+                    execute=True,
+                    _attempt_id=attempt_id,
+                )
+            saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(events, ["compile", "sync-inspect"])
+        self.assertEqual(report, saved)
+        self.assertEqual(report["receipt_state"], "terminal_refusal")
+        self.assertEqual(report["phase"], "pending-acknowledgment")
+        self.assertEqual(report["attempt_id"], attempt_id)
+        self.assertEqual(report["actions"]["play"]["outcome"], "not_attempted")
+        self.assertEqual(report["actions"]["stop"]["outcome"], "not_attempted")
+
     def test_active_checkpoint_reader_requires_fresh_exact_verified_play(self):
         attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
@@ -1781,6 +1886,47 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
         self.assertEqual(json.loads(output.getvalue())["status"], "observed")
         self.assertIsNone(run.call_args.kwargs["action"])
         self.assertFalse(run.call_args.kwargs["execute"])
+
+    def test_cli_routes_pending_ack_bounds_to_explicit_play(self):
+        output = io.StringIO()
+        with (
+            patch(
+                "codex_devtools.live_transport_control.run_live_transport",
+                return_value={"status": "stopped", "receipt_state": "terminal_refusal"},
+            ) as run,
+            redirect_stdout(output),
+        ):
+            code = main(
+                [
+                    "ax",
+                    "live-transport",
+                    "--pid",
+                    str(PID),
+                    "--expected-bundle-id",
+                    BUNDLE,
+                    "--set",
+                    "/private/tmp/recall.als",
+                    "--action",
+                    "play",
+                    "--execute",
+                    "--play-for-seconds",
+                    "3",
+                    "--expected-output-count",
+                    "21",
+                    "--receipt",
+                    "/private/tmp/play.json",
+                    "--pending-ack",
+                    "/private/tmp/play.ack.json",
+                    "--pending-ack-timeout-seconds",
+                    "2.5",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            run.call_args.kwargs["pending_ack_path"], Path("/private/tmp/play.ack.json")
+        )
+        self.assertEqual(run.call_args.kwargs["pending_ack_timeout_seconds"], 2.5)
+        self.assertTrue(run.call_args.kwargs["execute"])
 
     def test_cli_routes_read_only_focus_window_preflight_to_transport_handler(self):
         output = io.StringIO()

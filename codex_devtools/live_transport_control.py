@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -28,6 +29,7 @@ ACTIVE_CHECKPOINT_FORMAT = "codex-devtools-live-transport-active-v1"
 MIN_PLAY_SECONDS = 1
 MAX_PLAY_SECONDS = 16
 MAX_EXPECTED_OUTPUT_COUNT = 128
+MAX_PENDING_ACK_WAIT_SECONDS = 30.0
 COMPILE_TIMEOUT_SECONDS = 60
 NATIVE_TIMEOUT_SECONDS = 240
 _INSPECTION_CACHE_FORMAT = "codex-devtools-live-transport-helper-cache-v1"
@@ -104,6 +106,78 @@ def _initial_receipt(
         "manual_inspection_required": False,
         "error": "native helper has not run; no action was attempted",
     }
+
+
+def _validate_pending_ack(
+    ack_path: Path,
+    *,
+    receipt_identity: tuple[int, int],
+    attempt_id: str,
+) -> tuple[bool, tuple[int, int] | None]:
+    try:
+        before = ack_path.lstat()
+    except FileNotFoundError:
+        return False, None
+    except OSError as error:
+        raise ValueError("pending acknowledgment cannot be inspected") from error
+    if (
+        stat.S_ISLNK(before.st_mode)
+        or not stat.S_ISREG(before.st_mode)
+        or before.st_uid != os.getuid()
+        or before.st_nlink != 1
+        or before.st_mode & 0o077
+        or before.st_size > 4096
+    ):
+        raise ValueError("pending acknowledgment ownership or mode is unsafe")
+    try:
+        payload = json.loads(ack_path.read_text(encoding="utf-8"))
+        after = ack_path.lstat()
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("pending acknowledgment is unreadable") from error
+    if (
+        stat.S_ISLNK(after.st_mode)
+        or not stat.S_ISREG(after.st_mode)
+        or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        raise ValueError("pending acknowledgment changed while being read")
+    if (
+        not isinstance(payload, dict)
+        or payload.get("format") != "codex-devtools-live-transport-pending-ack-v1"
+        or payload.get("attempt_id") != attempt_id
+        or payload.get("pending_device") != receipt_identity[0]
+        or payload.get("pending_inode") != receipt_identity[1]
+    ):
+        raise ValueError(
+            "pending acknowledgment does not match the launch-ready receipt"
+        )
+    return True, (after.st_dev, after.st_ino)
+
+
+def _wait_for_pending_ack(
+    ack_path: Path,
+    *,
+    receipt_identity: tuple[int, int],
+    attempt_id: str,
+    timeout_seconds: float,
+) -> tuple[int, int]:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        acknowledged, ack_identity = _validate_pending_ack(
+            ack_path,
+            receipt_identity=receipt_identity,
+            attempt_id=attempt_id,
+        )
+        if acknowledged:
+            if ack_identity is None:
+                raise ValueError("pending acknowledgment identity is unavailable")
+            return ack_identity
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "caller did not acknowledge the launch-ready pending receipt"
+            )
+        time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
 
 
 def read_active_transport_checkpoint(
@@ -967,6 +1041,8 @@ def run_live_transport(
     play_for_seconds: int | None = None,
     expected_count: int | None = None,
     receipt_path: Path | None = None,
+    pending_ack_path: Path | None = None,
+    pending_ack_timeout_seconds: float = 10.0,
     execute: bool = False,
     window_identity: str | None = None,
     expected_generation: int | None = None,
@@ -1094,6 +1170,30 @@ def run_live_transport(
                 "--play-for-seconds and --expected-count are valid only for play"
             )
         selected_action = action
+
+    if pending_ack_path is not None:
+        if selected_action != "play" or not execute:
+            raise ValueError("pending acknowledgment is valid only for explicit Play")
+        if (
+            receipt_path is None
+            or not isinstance(pending_ack_timeout_seconds, (int, float))
+            or isinstance(pending_ack_timeout_seconds, bool)
+            or not math.isfinite(pending_ack_timeout_seconds)
+            or not 0.05 <= pending_ack_timeout_seconds <= MAX_PENDING_ACK_WAIT_SECONDS
+        ):
+            raise ValueError("pending acknowledgment path or wait bound is invalid")
+        receipt_path = _safe_new_path(receipt_path, "receipt")
+        pending_ack_path = _safe_new_path(pending_ack_path, "pending acknowledgment")
+        if receipt_path == pending_ack_path:
+            raise ValueError("pending acknowledgment must use a distinct path")
+        if receipt_path.parent != pending_ack_path.parent:
+            raise ValueError(
+                "pending acknowledgment and receipt must share one directory"
+            )
+    elif pending_ack_timeout_seconds != 10.0:
+        raise ValueError(
+            "pending acknowledgment timeout requires its acknowledgment path"
+        )
 
     ready_values = (
         _ready_monotonic_ns,
@@ -1388,6 +1488,50 @@ def run_live_transport(
                 else None,
                 set_sha256=set_sha256,
             )
+            pending_acknowledgment = None
+            if pending_ack_path is not None:
+                launch_ready = {
+                    **initial,
+                    "receipt_state": "pending",
+                    "launch_ready": True,
+                }
+                identity = _replace_owned_json(receipt_path, identity, launch_ready)
+                try:
+                    ack_identity = _wait_for_pending_ack(
+                        pending_ack_path,
+                        receipt_identity=identity,
+                        attempt_id=attempt_id,
+                        timeout_seconds=float(pending_ack_timeout_seconds),
+                    )
+                    pending_acknowledgment = {
+                        "state": "verified",
+                        "attempt_id": attempt_id,
+                        "pending_device": identity[0],
+                        "pending_inode": identity[1],
+                        "ack_device": ack_identity[0],
+                        "ack_inode": ack_identity[1],
+                    }
+                    ack_stat = pending_ack_path.lstat()
+                    if (
+                        stat.S_ISLNK(ack_stat.st_mode)
+                        or (
+                            ack_stat.st_dev,
+                            ack_stat.st_ino,
+                        )
+                        != ack_identity
+                    ):
+                        raise ValueError(
+                            "pending acknowledgment changed after validation"
+                        )
+                    pending_ack_path.unlink()
+                except (OSError, TimeoutError, ValueError) as error:
+                    refused = {
+                        **initial,
+                        "phase": "pending-acknowledgment",
+                        "error": str(error),
+                    }
+                    save(refused)
+                    return refused
             try:
                 result = subprocess.run(
                     command,
@@ -1575,6 +1719,8 @@ def run_live_transport(
                     if execute or selected_action in {"focus-window", "position-window"}
                     else uncertain
                 )
+            if pending_acknowledgment is not None and isinstance(report, dict):
+                report["pending_acknowledgment"] = pending_acknowledgment
             return (
                 save(report)
                 if execute or selected_action in {"focus-window", "position-window"}

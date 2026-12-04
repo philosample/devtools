@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, normalize } from 'node:path';
 
 export const DISPATCH_CLOCK_ID = 'devtools.macos.dispatch-time.uptime-ns/v1';
 export const DEFAULT_CALLER_CLOCK_ID = 'studio-control.cua-performance-ms/dispatch-bridge-v1';
 const MAX_ACTIVE_CHECKPOINT_AGE_MS = 500;
 const MIN_CLICK_SAFETY_MARGIN_MS = 10;
+const PENDING_ACK_FORMAT = 'codex-devtools-live-transport-pending-ack-v1';
+const MAX_WAIT_MS = 240_000;
 
 function checkedReceiptPath(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || normalize(path) !== path ||
@@ -39,11 +41,78 @@ export function capturePendingCheckpointIdentity(path, expectedAttemptId) {
   const { checkpoint, identity } = stableOwnedJson(path);
   if (checkpoint?.format !== 'codex-devtools-live-transport-receipt-v1' ||
       checkpoint?.receipt_state !== 'pending' ||
+      checkpoint?.launch_ready !== true ||
       checkpoint?.clock_id !== DISPATCH_CLOCK_ID ||
       checkpoint?.attempt_id !== expectedAttemptId) {
     throw new Error('checkpoint is not the expected pending attempt');
   }
   return Object.freeze({ ...identity, attemptId: expectedAttemptId });
+}
+
+function boundedWait(timeoutMs, pollIntervalMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_WAIT_MS ||
+      !Number.isFinite(pollIntervalMs) || pollIntervalMs < 1 || pollIntervalMs > 1000) {
+    throw new RangeError('checkpoint waiter bounds are invalid');
+  }
+  return { timeoutMs, pollIntervalMs };
+}
+
+function pause(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function waitForPendingAndAcknowledge(path, ackPath, expectedAttemptId, {
+  timeoutMs = 30_000,
+  pollIntervalMs = 10,
+} = {}) {
+  checkedReceiptPath(path);
+  checkedReceiptPath(ackPath);
+  if (dirname(path) !== dirname(ackPath)) {
+    throw new Error('pending receipt and acknowledgment must share one directory');
+  }
+  const bounds = boundedWait(timeoutMs, pollIntervalMs);
+  const started = globalThis.performance?.now?.();
+  if (!Number.isFinite(started)) { throw new Error('monotonic waiter clock is unavailable'); }
+  while (globalThis.performance.now() - started <= bounds.timeoutMs) {
+    let record;
+    try { record = stableOwnedJson(path); }
+    catch (error) {
+      if (error?.code !== 'ENOENT' &&
+          !String(error?.message ?? error).includes('changed while it was read')) throw error;
+    }
+    if (record) {
+      const checkpoint = record.checkpoint;
+      if (checkpoint?.attempt_id !== expectedAttemptId) {
+        throw new Error('pending checkpoint belongs to a different attempt');
+      }
+      if (checkpoint?.receipt_state !== 'pending') {
+        throw new Error('pending checkpoint was replaced before caller acknowledgment');
+      }
+      if (checkpoint?.launch_ready === true) {
+        const identity = capturePendingCheckpointIdentity(path, expectedAttemptId);
+        const current = stableOwnedJson(path);
+        if (current.identity.dev !== identity.dev || current.identity.ino !== identity.ino) {
+          throw new Error('launch-ready pending checkpoint changed before acknowledgment');
+        }
+        const payload = JSON.stringify({
+          format: PENDING_ACK_FORMAT,
+          attempt_id: identity.attemptId,
+          pending_device: identity.dev,
+          pending_inode: identity.ino,
+        }) + '\n';
+        const fd = openSync(ackPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, payload, 'utf8');
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        return identity;
+      }
+    }
+    await pause(Math.min(bounds.pollIntervalMs, bounds.timeoutMs));
+  }
+  throw new Error('timed out waiting for launch-ready pending checkpoint');
 }
 
 export function readActiveCheckpoint(path, expectedPendingIdentity) {
@@ -63,6 +132,60 @@ export function readActiveCheckpoint(path, expectedPendingIdentity) {
     throw new Error('active checkpoint does not follow the observed pending attempt');
   }
   return checkpoint;
+}
+
+export async function waitForActiveCheckpoint(path, expectedPendingIdentity, {
+  timeoutMs = 30_000,
+  pollIntervalMs = 10,
+} = {}) {
+  const bounds = boundedWait(timeoutMs, pollIntervalMs);
+  const started = globalThis.performance?.now?.();
+  if (!Number.isFinite(started)) { throw new Error('monotonic waiter clock is unavailable'); }
+  let lastError;
+  while (globalThis.performance.now() - started <= bounds.timeoutMs) {
+    try { return readActiveCheckpoint(path, expectedPendingIdentity); }
+    catch (error) { lastError = error; }
+    await pause(Math.min(bounds.pollIntervalMs, bounds.timeoutMs));
+  }
+  throw new Error(`timed out waiting for matching active checkpoint: ${String(lastError?.message ?? lastError)}`);
+}
+
+export async function waitForTerminalReceipt(path, expectedAttemptId, {
+  timeoutMs = 240_000,
+  pollIntervalMs = 20,
+} = {}) {
+  checkedReceiptPath(path);
+  const bounds = boundedWait(timeoutMs, pollIntervalMs);
+  const started = globalThis.performance?.now?.();
+  if (!Number.isFinite(started)) { throw new Error('monotonic waiter clock is unavailable'); }
+  let lastError;
+  while (globalThis.performance.now() - started <= bounds.timeoutMs) {
+    try {
+      const { checkpoint } = stableOwnedJson(path);
+      if (checkpoint?.attempt_id !== expectedAttemptId ||
+          checkpoint?.clock_id !== DISPATCH_CLOCK_ID) {
+        throw new Error('terminal receipt identity or clock is mismatched');
+      }
+      if (checkpoint?.format === 'codex-devtools-live-transport-active-v1' &&
+          checkpoint?.receipt_state === 'active') {
+        await pause(Math.min(bounds.pollIntervalMs, bounds.timeoutMs));
+        continue;
+      }
+      if (checkpoint?.format !== 'codex-devtools-live-transport-receipt-v1') {
+        throw new Error('terminal receipt format is mismatched');
+      }
+      if (['terminal_success', 'terminal_refusal', 'terminal_unknown'].includes(checkpoint.receipt_state)) {
+        return checkpoint;
+      }
+    } catch (error) {
+      lastError = error;
+      if (error?.code !== 'ENOENT' && !String(error?.message ?? error).includes('changed while it was read')) {
+        throw error;
+      }
+    }
+    await pause(Math.min(bounds.pollIntervalMs, bounds.timeoutMs));
+  }
+  throw new Error(`timed out waiting for terminal receipt; independent Stop remains owned by E4: ${String(lastError?.message ?? 'receipt is still pending')}`);
 }
 
 function validSample(sample) {

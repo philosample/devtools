@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,9 @@ import {
   buildProvisionalDispatchClockMap,
   readActiveCheckpoint,
   sampleDispatchClock,
+  waitForPendingAndAcknowledge,
+  waitForActiveCheckpoint,
+  waitForTerminalReceipt,
 } from '../codex_devtools/live_transport_guard_adapter.mjs';
 
 const source = fileURLToPath(new URL('../codex_devtools/live_transport_clock_probe.swift', import.meta.url));
@@ -26,6 +29,7 @@ try {
     attempt_id: attemptId,
     clock_id: DISPATCH_CLOCK_ID,
     receipt_state: 'pending',
+    launch_ready: true,
   }), { mode: 0o600 });
   chmodSync(receiptPath, 0o600);
   const pendingIdentity = capturePendingCheckpointIdentity(receiptPath, attemptId);
@@ -51,6 +55,50 @@ try {
   }), { mode: 0o600 });
   renameSync(forgedPath, receiptPath);
   assert.throws(() => readActiveCheckpoint(receiptPath, pendingIdentity), /observed pending attempt/);
+
+  const pendingPath = join(directory, 'pending-live.json');
+  const pendingAckPath = join(directory, 'pending-live.ack.json');
+  const pendingAttemptId = 'a2044274-a741-4df0-94ed-7aa6490a66ef';
+  writeFileSync(pendingPath, JSON.stringify({
+    format: 'codex-devtools-live-transport-receipt-v1',
+    attempt_id: pendingAttemptId,
+    clock_id: DISPATCH_CLOCK_ID,
+    receipt_state: 'pending',
+    launch_ready: true,
+  }), { mode: 0o600 });
+  chmodSync(pendingPath, 0o600);
+  const acknowledgedIdentity = await waitForPendingAndAcknowledge(
+    pendingPath, pendingAckPath, pendingAttemptId, { timeoutMs: 100, pollIntervalMs: 2 },
+  );
+  assert.equal(acknowledgedIdentity.attemptId, pendingAttemptId);
+  const ack = JSON.parse(readFileSync(pendingAckPath, 'utf8'));
+  assert.equal(ack.pending_device, acknowledgedIdentity.dev);
+  assert.equal(ack.pending_inode, acknowledgedIdentity.ino);
+  const pythonAckCheck = execFileSync('python3', ['-c', [
+    'import json, sys',
+    'from pathlib import Path',
+    'from codex_devtools.live_transport_control import _wait_for_pending_ack',
+    'identity = _wait_for_pending_ack(Path(sys.argv[1]), receipt_identity=(int(sys.argv[2]), int(sys.argv[3])), attempt_id=sys.argv[4], timeout_seconds=0.1)',
+    'print(json.dumps(identity))',
+  ].join('; '), pendingAckPath, String(acknowledgedIdentity.dev), String(acknowledgedIdentity.ino), pendingAttemptId], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONPATH: process.cwd() },
+  });
+  assert.deepEqual(JSON.parse(pythonAckCheck), [
+    lstatSync(pendingAckPath).dev,
+    lstatSync(pendingAckPath).ino,
+  ], 'the independent Python launcher accepts only the Node adapter acknowledgment for the pinned inode');
+  assert.throws(() => capturePendingCheckpointIdentity(pendingPath, attemptId), /expected pending attempt/);
+  await assert.rejects(
+    waitForPendingAndAcknowledge(pendingPath, join(directory, 'wrong.ack.json'), attemptId, {
+      timeoutMs: 20, pollIntervalMs: 2,
+    }),
+    /different attempt/,
+  );
+  await assert.rejects(
+    waitForActiveCheckpoint(pendingPath, acknowledgedIdentity, { timeoutMs: 20, pollIntervalMs: 2 }),
+    /timed out waiting for matching active checkpoint/,
+  );
 
   execFileSync('/usr/bin/xcrun', ['swiftc', '-O', source, '-o', probe], { timeout: 30_000 });
   const sampleWithinBound = () => {
@@ -242,6 +290,23 @@ try {
   }));
   assert.throws(() => buildDispatchClockMap(before, drifted, { maxOffsetDriftMs: 2 }), /drift/);
   assert.throws(() => adaptE4StopReceipt({ status: 'stopped' }, clockMap), /verified terminal Stop/);
+
+  const terminalPath = join(directory, 'terminal.json');
+  const terminalAttempt = 'b2044274-a741-4df0-94ed-7aa6490a66ef';
+  await assert.rejects(
+    waitForTerminalReceipt(terminalPath, terminalAttempt, { timeoutMs: 20, pollIntervalMs: 2 }),
+    /timed out waiting for terminal receipt/,
+  );
+  writeFileSync(terminalPath, JSON.stringify({
+    format: 'codex-devtools-live-transport-receipt-v1',
+    attempt_id: terminalAttempt,
+    clock_id: DISPATCH_CLOCK_ID,
+    receipt_state: 'terminal_refusal',
+    status: 'stopped',
+  }), { mode: 0o600 });
+  assert.equal((await waitForTerminalReceipt(terminalPath, terminalAttempt, {
+    timeoutMs: 100, pollIntervalMs: 2,
+  })).receipt_state, 'terminal_refusal');
   process.stdout.write(JSON.stringify({
     status: 'passed',
     cross_process_samples_per_window: before.length,

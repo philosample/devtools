@@ -509,6 +509,14 @@ def build_parser() -> argparse.ArgumentParser:
     live_transport.add_argument("--expected-output-count", type=int)
     live_transport.add_argument("--receipt", type=Path)
     live_transport.add_argument(
+        "--pending-ack",
+        type=Path,
+        help="require a caller acknowledgment of the launch-ready pending Play receipt before the native helper starts",
+    )
+    live_transport.add_argument(
+        "--pending-ack-timeout-seconds", type=float, default=10.0
+    )
+    live_transport.add_argument(
         "--window-identity", help="exact CFHash identity from a fresh AX snapshot"
     )
     live_transport.add_argument("--expected-generation", type=int)
@@ -1175,6 +1183,8 @@ def main(argv: list[str] | None = None) -> int:
                 play_for_seconds=args.play_for_seconds,
                 expected_count=args.expected_output_count,
                 receipt_path=args.receipt,
+                pending_ack_path=args.pending_ack,
+                pending_ack_timeout_seconds=args.pending_ack_timeout_seconds,
                 execute=args.execute,
                 window_identity=args.window_identity,
                 expected_generation=args.expected_generation,

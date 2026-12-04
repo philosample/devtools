@@ -190,6 +190,39 @@ generation/date pins, and valid fresh pins. The Swift writer test exercises a
 separate child process through pending → atomic active → terminal; neither test
 qualifies the actual CUA runtime.
 
+For callers that coordinate an E1 action, pass `--pending-ack <new-path>` to
+explicit Play. Immediately before launching Swift, Python atomically publishes
+a final `receipt_state: "pending"`, `launch_ready: true` version of the receipt
+and waits up to `--pending-ack-timeout-seconds` (0.05–30 seconds; default 10)
+for the matching acknowledgment. The E4 Node adapter's
+`waitForPendingAndAcknowledge(path, ackPath, attemptId)` observes that exact
+owned file, captures its device/inode and attempt, and creates an owner-only
+acknowledgment containing those pins. Python verifies the ack file's owner,
+mode, inode stability, attempt and pending-receipt device/inode before it may
+launch the native helper. A timeout or mismatch records terminal refusal with
+Play and Stop marked not attempted; no helper or Play action occurs. The ack
+path must be new, distinct from the receipt and share its directory.
+
+After acknowledgment, `waitForActiveCheckpoint` waits for the exact successor
+active inode. `waitForTerminalReceipt` recognizes only a same-attempt, same
+clock terminal report and is bounded to 240 seconds by default. A waiter timeout
+does not terminate or cancel the Python/Swift helper; the independent native
+Stop keeps running. The E1 composition uses the terminal report with three
+fresh after-probes and `adaptE4StopReceipt`; failures remain unknown. These
+Node-side file/process APIs and `performance.now()` bridge are tested in Node.
+The available CUA API documentation does not establish filesystem, subprocess
+or clock-probe access from CUA `nodeRepl`, so this composition is not evidence
+that it can run inside CUA or that its clock origin matches Live. Native CUA
+geometry, AX target mapping and host acceptance remain separate gates.
+
+Offline adapter and cross-process waiter checks:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 node tests/live_transport_guard_adapter.test.mjs
+PYTHONDONTWRITEBYTECODE=1 node tests/live_transport_checkpoint_waiters.test.mjs
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_live_transport_control.py' -v
+```
+
 ## Focus one exact Live-owned window
 
 `focus-window` first reads a fresh `ax snapshot` and exact-set inspection. Use
