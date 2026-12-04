@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import subprocess
@@ -121,6 +122,7 @@ class Row5CapturePlayTests(unittest.TestCase):
             transport = {
                 "status": "observed",
                 "action": "inspect",
+                "read_only": True,
                 "set_url": set_path.as_uri(),
                 "target": {"pid": PID, "bundle_identifier": BUNDLE},
                 "transport": {
@@ -179,6 +181,10 @@ class Row5CapturePlayTests(unittest.TestCase):
                         }
                     ],
                 ),
+                patch(
+                    "codex_devtools.row5_capture_play.observe_live_track_output_route",
+                    side_effect=ValueError("exact route unavailable"),
+                ) as route_read,
                 patch("codex_devtools.row5_capture_play.capture_source") as capture,
                 patch(
                     "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
@@ -192,23 +198,74 @@ class Row5CapturePlayTests(unittest.TestCase):
                     expected_source_name="Mock IAC",
                     expected_input_count=12,
                     input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
                     expected_output_count=18,
                     capture_out=root / "capture.json",
                     transport_receipt=root / "transport.json",
                 )
         self.assertEqual(result["status"], "refused")
         self.assertEqual(result["phase"], "pre-listener-preflight")
-        self.assertIn("no supported read-only observer", result["error"])
+        self.assertIn("exact route unavailable", result["error"])
         self.assertRegex(result["attempt_id"], r"^[0-9a-f-]{36}$")
         self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
         capture.assert_not_called()
         compile_helper.assert_not_called()
+        route_read.assert_called_once()
         inspect_transport.assert_called_once_with(
             PID,
             expected_bundle_id=BUNDLE,
             set_path=set_path,
             action="inspect",
         )
+
+    def test_stale_second_preflight_refuses_after_compile_but_before_listener(self):
+        from codex_devtools.row5_capture_play import capture_one_case_preflight
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play._preflight_capture_play",
+                    side_effect=[
+                        {"status": "passed"},
+                        ValueError("route snapshot stale before listener startup"),
+                    ],
+                ) as preflight,
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+                    return_value=subprocess.CompletedProcess([], 0, "", ""),
+                ) as compile_helper,
+                patch("codex_devtools.row5_capture_play.capture_source") as capture,
+            ):
+                result = capture_one_case_preflight(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertIn("stale before listener", result["error"])
+        self.assertEqual(preflight.call_count, 2)
+        compile_helper.assert_called_once()
+        capture.assert_not_called()
 
     def test_preflight_reads_exact_stopped_set_settings_endpoint_and_route_observer(
         self,
@@ -222,6 +279,7 @@ class Row5CapturePlayTests(unittest.TestCase):
             transport = {
                 "status": "observed",
                 "action": "inspect",
+                "read_only": True,
                 "set_url": set_path.as_uri(),
                 "target": {"pid": PID, "bundle_identifier": BUNDLE},
                 "transport": {
@@ -279,8 +337,17 @@ class Row5CapturePlayTests(unittest.TestCase):
                 ]
 
             def route_read(*_args, **_kwargs):
-                calls.append("selected-track-route")
-                return {"sha256": "a" * 64, "output_route": "Studio Capture Out"}
+                calls.append("case-named-track-route")
+                return {
+                    "status": "observed",
+                    "read_only": True,
+                    "set_url": set_path.as_uri(),
+                    "set_sha256": hashlib.sha256(set_path.read_bytes()).hexdigest(),
+                    "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                    "track_name": "fixture:refocus-01a20a4f:seed-anchor",
+                    "output_type": "IAC Driver (Studio Capture)",
+                    "output_channel": "Ch. 10",
+                }
 
             with (
                 patch(
@@ -300,7 +367,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                     side_effect=endpoints,
                 ),
                 patch(
-                    "codex_devtools.row5_capture_play._observe_selected_live_output_route",
+                    "codex_devtools.row5_capture_play.observe_live_track_output_route",
                     side_effect=route_read,
                 ),
             ):
@@ -313,15 +380,21 @@ class Row5CapturePlayTests(unittest.TestCase):
                     source_uid=7123,
                     expected_source_name="Mock IAC",
                     input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
                 )
         self.assertEqual(
-            calls, ["transport", "sync", "inputs", "endpoints", "selected-track-route"]
+            calls,
+            ["transport", "sync", "inputs", "endpoints", "case-named-track-route"],
         )
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["source_endpoint"]["unique_id"], 7123)
         self.assertEqual(
-            result["live_track_output_route"]["output_route"], "Studio Capture Out"
+            result["live_track_output_route"]["output_type"],
+            "IAC Driver (Studio Capture)",
         )
+        self.assertEqual(result["live_track_output_route"]["output_channel"], "Ch. 10")
 
     def test_preflight_rejects_wrong_set_or_live_settings_before_endpoint_resolution(
         self,
@@ -345,6 +418,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 transport = {
                     "status": "observed",
                     "action": "inspect",
+                    "read_only": True,
                     "set_url": set_path.as_uri(),
                     "target": {"pid": PID, "bundle_identifier": BUNDLE},
                     "transport": {
@@ -374,6 +448,9 @@ class Row5CapturePlayTests(unittest.TestCase):
                         source_uid=7123,
                         expected_source_name="Mock IAC",
                         input_route_name="IAC Driver Studio Capture",
+                        expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                        expected_output_type="IAC Driver (Studio Capture)",
+                        expected_output_channel="Ch. 10",
                     )
                 endpoints.assert_not_called()
 
@@ -455,6 +532,63 @@ class Row5CapturePlayTests(unittest.TestCase):
             main(["midi", "capture-play", "--help"])
         self.assertEqual(raised.exception.code, 0)
         self.assertIn("--profile {one-case,one-case-preflight}", help_output.getvalue())
+
+    def test_preflight_cli_routes_exact_case_track_and_output_expectations(self):
+        output = StringIO()
+        with (
+            patch(
+                "codex_devtools.row5_capture_play.capture_one_case_preflight",
+                return_value={"status": "captured_and_played"},
+            ) as capture,
+            redirect_stdout(output),
+        ):
+            code = main(
+                [
+                    "midi",
+                    "capture-play",
+                    "--profile",
+                    "one-case-preflight",
+                    "--pid",
+                    "384",
+                    "--expected-bundle-id",
+                    BUNDLE,
+                    "--set",
+                    "/private/tmp/case.als",
+                    "--expected-output-count",
+                    "18",
+                    "--source-uid",
+                    "7123",
+                    "--expected-source-name",
+                    "Mock IAC",
+                    "--expected-input-count",
+                    "12",
+                    "--input-route-name",
+                    "IAC Driver Studio Capture",
+                    "--expected-track-name",
+                    "fixture:refocus-01a20a4f:seed-anchor",
+                    "--expected-output-type",
+                    "IAC Driver (Studio Capture)",
+                    "--expected-output-channel",
+                    "Ch. 10",
+                    "--capture-out",
+                    "/private/tmp/capture.json",
+                    "--transport-receipt",
+                    "/private/tmp/transport.json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(output.getvalue()), {"status": "captured_and_played"}
+        )
+        self.assertEqual(
+            capture.call_args.kwargs["expected_track_name"],
+            "fixture:refocus-01a20a4f:seed-anchor",
+        )
+        self.assertEqual(
+            capture.call_args.kwargs["expected_output_type"],
+            "IAC Driver (Studio Capture)",
+        )
+        self.assertEqual(capture.call_args.kwargs["expected_output_channel"], "Ch. 10")
 
     def test_guarded_transport_accepts_16_and_rejects_17(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:

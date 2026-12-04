@@ -15,8 +15,11 @@ The optional window filter is an exact title and must match one window. The
 JSON contains the timestamp, every reported window title, and a breadth-first
 tree for the selected window(s). Each tree record includes role, subrole, title,
 description, identifier, help, scalar value, enabled state, depth and parent
-index where available. Attribute-specific AX errors are recorded instead of
-silently treating failed reads as a control value. Strings are limited to 512
+index where available. The top-level `windows` inventory also includes each
+window's `AXDocument` value when exposed, so a caller can bind an observation
+to an exact open Set path. Missing or failed document reads are recorded and
+must not be guessed from a window title. Attribute-specific AX errors are
+recorded instead of silently treating failed reads as a control value. Strings are limited to 512
 UTF-8 bytes; windows are capped at 64, element count defaults to 500 (hard
 maximum 2048), and tree depth defaults to 10 (hard maximum 32). The
 `bounds.windows_truncated` and `bounds.truncated` fields signal when either cap
@@ -31,12 +34,12 @@ The versioned top-level shape is:
   "observed_at_utc": "...",
   "read_only": true,
   "permission": "Accessibility already trusted; no prompt requested",
-  "target": {"pid": 1234, "process_name": "...", "bundle_identifier": "..."},
+  "target": {"pid": 1234, "process_name": "...", "bundle_identifier": "...", "launch_date": "..."},
   "bounds": {"max_elements": 500, "max_depth": 10, "max_windows": 64,
               "windows_observed": 1, "window_count": 1,
               "windows_truncated": false, "elements_observed": 1,
               "truncated": false, "window_title_filter": "Settings"},
-  "windows": [{"index": 0, "title": "Settings"}],
+  "windows": [{"index": 0, "title": "Settings", "document": "file:///.../selected.als"}],
   "trees": [{"window_index": 0, "elements": [
     {"index": 0, "depth": 0, "role": "window", "title": "Settings",
      "description": "...", "value": false, "enabled": true}

@@ -268,6 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
     capture_play.add_argument("--expected-source-name")
     capture_play.add_argument("--expected-input-count", type=int)
     capture_play.add_argument("--input-route-name")
+    capture_play.add_argument("--expected-track-name")
+    capture_play.add_argument("--expected-output-type")
+    capture_play.add_argument("--expected-output-channel")
     capture_play.add_argument("--capture-out", required=True, type=Path)
     capture_play.add_argument("--transport-receipt", required=True, type=Path)
     capture_play.add_argument("--max-events", type=int, default=256)
@@ -1307,6 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
                     expected_source_name=args.expected_source_name,
                     expected_input_count=args.expected_input_count,
                     input_route_name=args.input_route_name,
+                    expected_track_name=args.expected_track_name,
+                    expected_output_type=args.expected_output_type,
+                    expected_output_channel=args.expected_output_channel,
                 )
                 _json_out(result)
                 return 0 if result["status"] == "captured_and_played" else 1

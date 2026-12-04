@@ -13,6 +13,7 @@ from . import live_transport_control
 from .live_midi_inputs_control import FLAGS as INPUT_FLAGS
 from .live_midi_inputs_control import run_live_midi_inputs
 from .live_midi_sync_control import run_live_midi_sync
+from .live_track_route import observe_live_track_output_route
 from .midi_capture import endpoints as midi_endpoints
 from .midi_source_capture import MONOTONIC_CLOCK_ID, capture_source
 
@@ -45,13 +46,6 @@ PROFILES = {
 }
 
 
-def _observe_selected_live_output_route() -> dict:
-    """Fail closed until a supported observer can read the selected track route."""
-    raise ValueError(
-        "selected Live track MIDI output route has no supported read-only observer"
-    )
-
-
 def _preflight_capture_play(
     *,
     pid: int,
@@ -62,6 +56,9 @@ def _preflight_capture_play(
     source_uid: int,
     expected_source_name: str,
     input_route_name: str,
+    expected_track_name: str,
+    expected_output_type: str,
+    expected_output_channel: str,
 ) -> dict:
     """Read exact host, settings and endpoint state before opening a listener."""
     transport = live_transport_control.run_live_transport(
@@ -70,6 +67,7 @@ def _preflight_capture_play(
     if (
         transport.get("status") != "observed"
         or transport.get("action") != "inspect"
+        or transport.get("read_only") is not True
         or transport.get("set_url") != set_path.as_uri()
         or not isinstance(transport.get("target"), dict)
         or transport["target"].get("pid") != pid
@@ -147,7 +145,28 @@ def _preflight_capture_play(
             "exact online MIDI source name and UID did not resolve uniquely"
         )
     set_sha256 = hashlib.sha256(set_path.read_bytes()).hexdigest()
-    route = _observe_selected_live_output_route()
+    route = observe_live_track_output_route(
+        pid=pid,
+        expected_bundle_id=expected_bundle_id,
+        set_path=set_path,
+        expected_track_name=expected_track_name,
+        expected_output_type=expected_output_type,
+        expected_output_channel=expected_output_channel,
+    )
+    route_target = route.get("target")
+    if (
+        route.get("status") != "observed"
+        or route.get("read_only") is not True
+        or route.get("set_url") != transport["set_url"]
+        or route.get("set_sha256") != set_sha256
+        or not isinstance(route_target, dict)
+        or route_target.get("pid") != pid
+        or route_target.get("bundle_identifier") != expected_bundle_id
+        or route.get("track_name") != expected_track_name
+        or route.get("output_type") != expected_output_type
+        or route.get("output_channel") != expected_output_channel
+    ):
+        raise ValueError("case-named Live track route did not bind to this exact Set")
     return {
         "status": "passed",
         "exact_set_transport": {
@@ -394,6 +413,9 @@ def _capture_profile(
     expected_source_name: str | None = None,
     expected_input_count: int | None = None,
     input_route_name: str | None = None,
+    expected_track_name: str | None = None,
+    expected_output_type: str | None = None,
+    expected_output_channel: str | None = None,
     max_events: int = 256,
     max_bytes: int = 4096,
 ) -> dict:
@@ -443,11 +465,15 @@ def _capture_profile(
             preflight_error = "preflight profile requires expected MIDI input row count"
         elif any(
             not isinstance(value, str) or not value.strip()
-            for value in (expected_source_name, input_route_name)
-        ):
-            preflight_error = (
-                "preflight profile requires exact source and input route names"
+            for value in (
+                expected_source_name,
+                input_route_name,
+                expected_track_name,
+                expected_output_type,
+                expected_output_channel,
             )
+        ):
+            preflight_error = "preflight profile requires exact source, input route, track and output route names"
         else:
             preflight_error = None
         if preflight_error is not None:
@@ -471,6 +497,9 @@ def _capture_profile(
                 source_uid=source_uid,
                 expected_source_name=expected_source_name,
                 input_route_name=input_route_name,
+                expected_track_name=expected_track_name,
+                expected_output_type=expected_output_type,
+                expected_output_channel=expected_output_channel,
             )
         except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
             return {
@@ -561,6 +590,38 @@ def _capture_profile(
                 "capture": None,
                 "transport": None,
             }
+
+        if profile_name == "one-case-preflight":
+            try:
+                preflight = _preflight_capture_play(
+                    pid=pid,
+                    expected_bundle_id=expected_bundle_id,
+                    set_path=set_path,
+                    expected_input_count=expected_input_count,
+                    expected_output_count=expected_output_count,
+                    source_uid=source_uid,
+                    expected_source_name=expected_source_name,
+                    input_route_name=input_route_name,
+                    expected_track_name=expected_track_name,
+                    expected_output_type=expected_output_type,
+                    expected_output_channel=expected_output_channel,
+                )
+            except (
+                OSError,
+                TypeError,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as error:
+                return {
+                    "format": "codex-devtools-capture-play-v1",
+                    "status": "refused",
+                    "attempt_id": attempt_id,
+                    "phase": "pre-listener-preflight",
+                    "error": str(error),
+                    "capture": None,
+                    "transport_outcome": {"status": "not_attempted"},
+                    "preflight": {"status": "failed"},
+                }
 
         def play_from_ready(marker: dict) -> None:
             nonlocal outcome

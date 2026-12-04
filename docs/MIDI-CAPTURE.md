@@ -95,13 +95,30 @@ pre-listener checks; it requires `--expected-source-name`,
 it verifies the exact Set is stopped, reads the complete all-off MIDI Output
 Sync inventory and named MIDI Input Track/Sync/Remote Control rows from the
 same Settings window, and resolves the online CoreMIDI source by both exact
-name and UID. A source endpoint identity does not identify the selected Live
-track's MIDI output route. The current DevTools APIs expose no supported
-read-only observer for that selected track route, so this opt-in profile
-records a pre-listener refusal until an operator-qualified observer is
-available; it does not compile the listener helper or invoke Play. The report
-names the missing observation. This refusal is not ordinary one-case caller
-acceptance and must not be represented as a completed capture.
+name and UID. It also requires `--expected-track-name`,
+`--expected-output-type`, and `--expected-output-channel`. A read-only Live AX
+observer matches that exact track name to one unique underlying track path,
+reads its direct Output Type/Channel rows twice, and binds the snapshots to the
+same Live PID, process launch date, exact open Set document URL/hash, and Set
+window identity. Both snapshots must be current and untruncated, and the
+observed route must equal the caller's expected type and channel. Missing,
+ambiguous, stale, wrong-process, wrong-Set or changed values refuse before
+listener startup and Play. This proves the named case track's current Live
+route; it does not prove that track is the UI-selected track or prove emitted
+MIDI bytes. The CoreMIDI endpoint UID is separate source identity evidence.
+
+For the portable row 7 fixture, pass the case's exact track name and current
+Live route values, for example:
+
+```sh
+--expected-track-name 'fixture:refocus-01a20a4f:seed-anchor' \
+--expected-output-type 'IAC Driver (Studio Capture)' \
+--expected-output-channel 'Ch. 10'
+```
+
+Confirm those expected values from the current disposable case handoff before
+running; saved Set values and archived AX snapshots are not current preflight
+inputs.
 
 Each capture-play attempt has an `attempt_id`; the paired transport receipt
 uses that same ID. The one-case envelope reports fresh READY, packet overlap
