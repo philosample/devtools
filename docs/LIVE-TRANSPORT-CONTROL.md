@@ -69,6 +69,16 @@ on. Stop is a verified no-op if Play is already off. Receipts are new
 files and report each action as not attempted, known, or unknown. A receipt
 requiring manual inspection must be inspected before another action.
 
+Executed transport receipts carry a UUID `attempt_id` from the initial
+checkpoint through the terminal write. The initial file is marked
+`receipt_state: "pending"`; readers must continue waiting while it remains
+pending, even though its provisional `status` is `stopped`. A completed native
+action becomes `terminal_success`, a known preflight or action refusal becomes
+`terminal_refusal`, and uncertain action/readback or required manual inspection
+becomes `terminal_unknown`. Treat only a terminal receipt with the expected
+attempt ID as the result of that invocation. Do not infer success from the
+provisional status or from a receipt file merely existing.
+
 ## Focus one exact Live-owned window
 
 `focus-window` first reads a fresh `ax snapshot` and exact-set inspection. Use

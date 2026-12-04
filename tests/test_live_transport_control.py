@@ -1952,6 +1952,15 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             completed = subprocess.CompletedProcess(
                 args=["native"], returncode=0, stdout=json.dumps(native), stderr=""
             )
+
+            def inspect_sync(*_args, **_kwargs):
+                events.append("sync-inspect")
+                pending = json.loads(receipt_path.read_text(encoding="utf-8"))
+                self.assertEqual(pending["receipt_state"], "pending")
+                self.assertEqual(pending["status"], "stopped")
+                self.assertRegex(pending["attempt_id"], r"^[0-9a-f-]{36}$")
+                return baseline()
+
             with (
                 patch(
                     "codex_devtools.live_transport_control.platform.system",
@@ -1966,9 +1975,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
                 ),
                 patch(
                     "codex_devtools.live_transport_control.run_live_midi_sync",
-                    side_effect=lambda *_args, **_kwargs: (
-                        events.append("sync-inspect") or baseline()
-                    ),
+                    side_effect=inspect_sync,
                 ),
                 patch(
                     "codex_devtools.live_transport_control.subprocess.run",
@@ -1993,6 +2000,8 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
         self.assertEqual(events, ["compile", "sync-inspect", "native-play-stop"])
         self.assertEqual(result, saved)
         self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["receipt_state"], "terminal_success")
+        self.assertEqual(result["attempt_id"], saved["attempt_id"])
         command = native_commands[0]
         self.assertIn("--play-for-seconds", command)
         self.assertIn("--baseline-sha256", command)
@@ -2095,6 +2104,8 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
         self.assertEqual(sync_counts, [23])
         self.assertEqual(report["status"], "stopped")
         self.assertEqual(report["phase"], "output-isolation-preflight")
+        self.assertEqual(report["receipt_state"], "terminal_refusal")
+        self.assertRegex(report["attempt_id"], r"^[0-9a-f-]{36}$")
         self.assertIn("row count", report["error"])
         self.assertTrue(all(not row["attempted"] for row in report["actions"].values()))
 
@@ -2211,6 +2222,8 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
         self.assertEqual(report, saved)
         self.assertTrue(report["manual_inspection_required"])
         self.assertEqual(report["actions"]["stop"]["outcome"], "unknown")
+        self.assertEqual(report["receipt_state"], "terminal_unknown")
+        self.assertRegex(report["attempt_id"], r"^[0-9a-f-]{36}$")
 
     def test_inspection_timeout_keeps_empty_read_only_actions(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
@@ -2326,6 +2339,7 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
                 )
             saved = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assertEqual(report, saved)
+        self.assertEqual(report["receipt_state"], "terminal_refusal")
         self.assertEqual(report["set_url"], set_path.as_uri())
         self.assertEqual(report["actions"]["stop"]["outcome"], "not_attempted")
         self.assertFalse(report["actions"]["stop"]["attempted"])

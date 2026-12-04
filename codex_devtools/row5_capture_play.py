@@ -6,9 +6,14 @@ import hashlib
 import platform
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from . import live_transport_control
+from .live_midi_inputs_control import FLAGS as INPUT_FLAGS
+from .live_midi_inputs_control import run_live_midi_inputs
+from .live_midi_sync_control import run_live_midi_sync
+from .midi_capture import endpoints as midi_endpoints
 from .midi_source_capture import capture_source
 
 MAX_CALLBACK_SECONDS = live_transport_control.NATIVE_TIMEOUT_SECONDS
@@ -29,7 +34,142 @@ PROFILES = {
         "stop_ack_allowance_seconds": 2,
         "require_arrangement_start": True,
     },
+    "one-case-preflight": {
+        "play_seconds": 2,
+        "capture_seconds": 24,
+        "tail_seconds": 1,
+        "margin_seconds": 2,
+        "stop_ack_allowance_seconds": 2,
+        "require_arrangement_start": True,
+    },
 }
+
+
+def _observe_selected_live_output_route() -> dict:
+    """Fail closed until a supported observer can read the selected track route."""
+    raise ValueError(
+        "selected Live track MIDI output route has no supported read-only observer"
+    )
+
+
+def _preflight_capture_play(
+    *,
+    pid: int,
+    expected_bundle_id: str,
+    set_path: Path,
+    expected_input_count: int,
+    expected_output_count: int,
+    source_uid: int,
+    expected_source_name: str,
+    input_route_name: str,
+) -> dict:
+    """Read exact host, settings and endpoint state before opening a listener."""
+    transport = live_transport_control.run_live_transport(
+        pid, expected_bundle_id=expected_bundle_id, set_path=set_path, action="inspect"
+    )
+    if (
+        transport.get("status") != "observed"
+        or transport.get("action") != "inspect"
+        or transport.get("set_url") != set_path.as_uri()
+        or not isinstance(transport.get("target"), dict)
+        or transport["target"].get("pid") != pid
+        or transport["target"].get("bundle_identifier") != expected_bundle_id
+        or not isinstance(transport.get("transport"), dict)
+        or any(
+            transport["transport"].get(key) != 0
+            for key in ("play", "link", "arrangement_record", "session_record")
+        )
+    ):
+        raise ValueError("exact Set transport preflight did not verify stopped state")
+
+    sync = run_live_midi_sync(
+        pid, expected_bundle_id=expected_bundle_id, expected_count=expected_output_count
+    )
+    inputs = run_live_midi_inputs(
+        pid, expected_bundle_id=expected_bundle_id, expected_count=expected_input_count
+    )
+    settings = sync.get("settings_window")
+    if (
+        sync.get("status") != "observed"
+        or sync.get("read_only") is not True
+        or sync.get("expected_output_count") != expected_output_count
+        or not isinstance(sync.get("outputs"), list)
+        or len(sync["outputs"]) != expected_output_count
+        or any(
+            not isinstance(row, dict) or row.get("value") != 0
+            for row in sync["outputs"]
+        )
+        or not isinstance(settings, dict)
+        or settings.get("title") != "Settings"
+        or not isinstance(settings.get("identity"), str)
+    ):
+        raise ValueError("complete MIDI Output Sync Settings preflight did not pass")
+    input_settings = inputs.get("settings_window")
+    checkboxes = inputs.get("checkboxes")
+    route_rows = (
+        [
+            row
+            for row in checkboxes
+            if isinstance(row, dict)
+            and isinstance(row.get("description"), str)
+            and row["description"].startswith(f"{input_route_name}: MIDI Input: ")
+        ]
+        if isinstance(checkboxes, list)
+        else []
+    )
+    route_flags = {
+        row["description"].rpartition(": MIDI Input: ")[2]: row for row in route_rows
+    }
+    if (
+        inputs.get("status") != "observed"
+        or inputs.get("read_only") is not True
+        or inputs.get("expected_input_count") != expected_input_count
+        or not isinstance(input_settings, dict)
+        or input_settings.get("title") != "Settings"
+        or input_settings.get("identity") != settings.get("identity")
+        or len(route_rows) != len(INPUT_FLAGS)
+        or set(route_flags) != set(INPUT_FLAGS)
+        or any(row.get("value") != 0 for row in route_flags.values())
+    ):
+        raise ValueError("named MIDI input route is missing, ambiguous or enabled")
+
+    endpoint_matches = [
+        endpoint
+        for endpoint in midi_endpoints()
+        if isinstance(endpoint, dict)
+        and endpoint.get("direction") == "source"
+        and endpoint.get("offline") is False
+        and endpoint.get("uniqueID") == source_uid
+        and expected_source_name in (endpoint.get("name"), endpoint.get("displayName"))
+    ]
+    if len(endpoint_matches) != 1:
+        raise ValueError(
+            "exact online MIDI source name and UID did not resolve uniquely"
+        )
+    set_sha256 = hashlib.sha256(set_path.read_bytes()).hexdigest()
+    route = _observe_selected_live_output_route()
+    return {
+        "status": "passed",
+        "exact_set_transport": {
+            "set_url": transport["set_url"],
+            "set_sha256": set_sha256,
+            "play": transport["transport"]["play"],
+        },
+        "settings": {
+            "window_identity": settings["identity"],
+            "input_count": expected_input_count,
+            "output_count": expected_output_count,
+            "named_input_route": input_route_name,
+            "output_sync_all_off": True,
+            "named_input_route_all_off": True,
+        },
+        "source_endpoint": {
+            "name": expected_source_name,
+            "unique_id": source_uid,
+            "offline": False,
+        },
+        "live_track_output_route": route,
+    }
 
 
 def assess_one_case_timing(
@@ -104,6 +244,42 @@ def assess_one_case_timing(
         and type(packet.get("observedMonotonicNanoseconds")) is int
         and play_press <= packet["observedMonotonicNanoseconds"] < stop_press
     ]
+    note_debt: dict[tuple[int, int], int] = {}
+    note_ons = 0
+    note_offs = 0
+    raw_note_events = []
+    for packet in observed_packets:
+        raw = packet.get("bytes") if isinstance(packet, dict) else None
+        if not isinstance(raw, list) or len(raw) != 3:
+            continue
+        status_byte, pitch, velocity = raw
+        if not (
+            all(type(value) is int and 0 <= value <= 255 for value in raw)
+            and status_byte < 0xF0
+            and status_byte & 0xF0 in (0x80, 0x90)
+            and pitch <= 127
+            and velocity <= 127
+        ):
+            continue
+        identity = (status_byte & 0x0F, pitch)
+        is_on = status_byte & 0xF0 == 0x90 and velocity != 0
+        if is_on:
+            note_debt[identity] = note_debt.get(identity, 0) + 1
+            note_ons += 1
+            kind = "note_on"
+        else:
+            note_debt[identity] = max(0, note_debt.get(identity, 0) - 1)
+            note_offs += 1
+            kind = "note_off"
+        raw_note_events.append(
+            {
+                "sequence": packet.get("sequence"),
+                "channel": identity[0] + 1,
+                "pitch": pitch,
+                "kind": kind,
+            }
+        )
+    raw_releases = note_ons > 0 and note_offs > 0 and not any(note_debt.values())
     target = transport.get("target")
     transport_state = transport.get("transport")
     before_stop = transport.get("transport_before_stop")
@@ -149,6 +325,7 @@ def assess_one_case_timing(
         and source_matches
         and packet_timestamps_valid
         and bool(play_packets)
+        and raw_releases
         and semantic
         and position_matches
         else "failed",
@@ -171,6 +348,25 @@ def assess_one_case_timing(
         "packet_timestamps_in_capture_window": packet_timestamps_valid,
         "packet_count": len(observed_packets),
         "packets_during_play": len(play_packets),
+        "ready_observed": True,
+        "play_overlap": {
+            "status": "observed" if play_packets else "missing",
+            "packet_count": len(play_packets),
+        },
+        "raw_releases": {
+            "note_on_count": note_ons,
+            "note_off_count": note_offs,
+            "zero_note_debt": not any(note_debt.values()),
+            "passed": raw_releases,
+            "events": raw_note_events,
+        },
+        "tail": {
+            "stop_off_observed_monotonic_ns": stop_off,
+            "capture_end_monotonic_ns": capture_end,
+            "duration_ns": tail_ns,
+            "minimum_ns": 1_000_000_000,
+            "passed": tail_met,
+        },
         "transport_semantics_match": semantic,
         "arrangement_start_matches": position_matches,
         "arrangement_position_observed_monotonic_ns": position_observed_at,
@@ -187,9 +383,13 @@ def _capture_profile(
     expected_output_count: int,
     capture_out: Path,
     transport_receipt: Path,
+    expected_source_name: str | None = None,
+    expected_input_count: int | None = None,
+    input_route_name: str | None = None,
     max_events: int = 256,
     max_bytes: int = 4096,
 ) -> dict:
+    attempt_id = str(uuid.uuid4())
     if profile_name not in PROFILES:
         raise ValueError(
             "capture-play profile must be one of the fixed approved profiles"
@@ -226,6 +426,55 @@ def _capture_profile(
         raise ValueError("source UID must be a signed 32-bit integer")
     if type(expected_output_count) is not int or not 1 <= expected_output_count <= 128:
         raise ValueError("expected output count must be between 1 and 128")
+    preflight = None
+    if profile_name == "one-case-preflight":
+        if (
+            type(expected_input_count) is not int
+            or not 1 <= expected_input_count <= 128
+        ):
+            preflight_error = "preflight profile requires expected MIDI input row count"
+        elif any(
+            not isinstance(value, str) or not value.strip()
+            for value in (expected_source_name, input_route_name)
+        ):
+            preflight_error = (
+                "preflight profile requires exact source and input route names"
+            )
+        else:
+            preflight_error = None
+        if preflight_error is not None:
+            return {
+                "format": "codex-devtools-capture-play-v1",
+                "status": "refused",
+                "attempt_id": attempt_id,
+                "phase": "pre-listener-preflight",
+                "error": preflight_error,
+                "capture": None,
+                "transport_outcome": {"status": "not_attempted"},
+                "preflight": {"status": "failed"},
+            }
+        try:
+            preflight = _preflight_capture_play(
+                pid=pid,
+                expected_bundle_id=expected_bundle_id,
+                set_path=set_path,
+                expected_input_count=expected_input_count,
+                expected_output_count=expected_output_count,
+                source_uid=source_uid,
+                expected_source_name=expected_source_name,
+                input_route_name=input_route_name,
+            )
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+            return {
+                "format": "codex-devtools-capture-play-v1",
+                "status": "refused",
+                "attempt_id": attempt_id,
+                "phase": "pre-listener-preflight",
+                "error": str(error),
+                "capture": None,
+                "transport_outcome": {"status": "not_attempted"},
+                "preflight": {"status": "failed"},
+            }
 
     source = Path(live_transport_control.__file__).with_name("live_transport.swift")
     outcome: dict = {
@@ -237,10 +486,11 @@ def _capture_profile(
         try:
             compilation = live_transport_control._compile_helper(source, helper)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            if profile_name == "one-case":
+            if profile_name in {"one-case", "one-case-preflight"}:
                 return {
                     "format": "codex-devtools-capture-play-v1",
                     "status": "failed",
+                    "attempt_id": attempt_id,
                     "profile": {
                         "name": profile_name,
                         **profile,
@@ -269,10 +519,11 @@ def _capture_profile(
                 "transport": None,
             }
         if compilation.returncode != 0:
-            if profile_name == "one-case":
+            if profile_name in {"one-case", "one-case-preflight"}:
                 return {
                     "format": "codex-devtools-capture-play-v1",
                     "status": "failed",
+                    "attempt_id": attempt_id,
                     "profile": {
                         "name": profile_name,
                         **profile,
@@ -322,9 +573,11 @@ def _capture_profile(
                     _margin_seconds=margin_seconds,
                     _require_arrangement_start=profile["require_arrangement_start"],
                     _stop_ack_allowance_seconds=stop_ack_allowance_seconds,
+                    _attempt_id=attempt_id,
                 )
                 outcome = {
                     "status": report.get("status", "failed"),
+                    "attempt_id": attempt_id,
                     "run_id": marker["run_id"],
                     "ready_monotonic_nanoseconds": marker[
                         "observed_monotonic_nanoseconds"
@@ -361,7 +614,7 @@ def _capture_profile(
         if capture.get("status") == "captured" and outcome.get("status") == "complete"
         else "failed"
     )
-    if profile_name == "one-case":
+    if profile_name in {"one-case", "one-case-preflight"}:
         ready = capture.get("ready")
         capture_id_matches = isinstance(ready, dict) and ready.get(
             "run_id"
@@ -392,9 +645,10 @@ def _capture_profile(
             or not artifacts_complete
         ):
             status = "failed"
-        return {
+        result = {
             "format": "codex-devtools-capture-play-v1",
             "status": status,
+            "attempt_id": attempt_id,
             "profile": {
                 "name": profile_name,
                 **profile,
@@ -408,9 +662,13 @@ def _capture_profile(
             "timing": timing,
             "artifacts": artifacts,
         }
+        if preflight is not None:
+            result["preflight"] = preflight
+        return result
     return {
         "format": "codex-devtools-row5-capture-play-v1",
         "status": status,
+        "attempt_id": attempt_id,
         "profile": {
             "play_seconds": play_seconds,
             "capture_seconds": capture_seconds,
@@ -431,3 +689,8 @@ def capture_stock_random(**kwargs: object) -> dict:
 def capture_one_case(**kwargs: object) -> dict:
     """Run the fixed short guarded capture profile."""
     return _capture_profile("one-case", **kwargs)
+
+
+def capture_one_case_preflight(**kwargs: object) -> dict:
+    """Opt in to pre-listener Set, MIDI Settings and route observation gates."""
+    return _capture_profile("one-case-preflight", **kwargs)

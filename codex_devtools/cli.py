@@ -257,12 +257,17 @@ def build_parser() -> argparse.ArgumentParser:
         "capture-play",
         help="capture one passive MIDI source and run one guarded fixed-profile Play",
     )
-    capture_play.add_argument("--profile", required=True, choices=("one-case",))
+    capture_play.add_argument(
+        "--profile", required=True, choices=("one-case", "one-case-preflight")
+    )
     capture_play.add_argument("--pid", required=True, type=int)
     capture_play.add_argument("--expected-bundle-id", required=True)
     capture_play.add_argument("--set", required=True, type=Path)
     capture_play.add_argument("--expected-output-count", required=True, type=int)
     capture_play.add_argument("--source-uid", required=True, type=int)
+    capture_play.add_argument("--expected-source-name")
+    capture_play.add_argument("--expected-input-count", type=int)
+    capture_play.add_argument("--input-route-name")
     capture_play.add_argument("--capture-out", required=True, type=Path)
     capture_play.add_argument("--transport-receipt", required=True, type=Path)
     capture_play.add_argument("--max-events", type=int, default=256)
@@ -1279,9 +1284,17 @@ def main(argv: list[str] | None = None) -> int:
                 _json_out(result)
                 return 0 if result["status"] == "captured_and_played" else 1
             if args.action == "capture-play":
-                from .row5_capture_play import capture_one_case
+                from .row5_capture_play import (
+                    capture_one_case,
+                    capture_one_case_preflight,
+                )
 
-                result = capture_one_case(
+                capture = (
+                    capture_one_case_preflight
+                    if args.profile == "one-case-preflight"
+                    else capture_one_case
+                )
+                result = capture(
                     pid=args.pid,
                     expected_bundle_id=args.expected_bundle_id,
                     set_path=args.set,
@@ -1291,6 +1304,9 @@ def main(argv: list[str] | None = None) -> int:
                     transport_receipt=args.transport_receipt,
                     max_events=args.max_events,
                     max_bytes=args.max_bytes,
+                    expected_source_name=args.expected_source_name,
+                    expected_input_count=args.expected_input_count,
+                    input_route_name=args.input_route_name,
                 )
                 _json_out(result)
                 return 0 if result["status"] == "captured_and_played" else 1

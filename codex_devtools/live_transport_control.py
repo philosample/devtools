@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from .live_midi_sync_control import (
@@ -63,7 +64,12 @@ def _set_file(path: Path) -> Path:
 
 
 def _initial_receipt(
-    action: str, pid: int, bundle_id: str, set_path: Path, play_for_seconds: int | None
+    action: str,
+    pid: int,
+    bundle_id: str,
+    set_path: Path,
+    play_for_seconds: int | None,
+    attempt_id: str | None = None,
 ) -> dict:
     if action == "focus-window":
         actions = {
@@ -83,6 +89,8 @@ def _initial_receipt(
     return {
         "format": FORMAT,
         "status": "stopped",
+        "receipt_state": "pending" if attempt_id else None,
+        "attempt_id": attempt_id,
         "phase": "preflight",
         "action": action,
         "read_only": action == "inspect",
@@ -856,6 +864,7 @@ def run_live_transport(
     _margin_seconds: int | None = None,
     _require_arrangement_start: bool = False,
     _stop_ack_allowance_seconds: int | None = None,
+    _attempt_id: str | None = None,
 ) -> dict:
     """Inspect by default; explicitly play briefly or stop one exact Set."""
     if platform.system() != "Darwin":
@@ -1014,8 +1023,22 @@ def run_live_transport(
             "prepared helper is valid only for Play and must be a regular file"
         )
 
+    attempt_id = _attempt_id
+    if execute and selected_action in {"play", "stop"}:
+        if attempt_id is None:
+            attempt_id = str(uuid.uuid4())
+        try:
+            if str(uuid.UUID(attempt_id)) != attempt_id:
+                raise ValueError
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError("transport attempt ID must be a canonical UUID") from error
     initial = _initial_receipt(
-        selected_action, pid, expected_bundle_id, source_set, play_for_seconds
+        selected_action,
+        pid,
+        expected_bundle_id,
+        source_set,
+        play_for_seconds,
+        attempt_id,
     )
     if selected_action in {"focus-window", "position-window"} and not execute:
         initial["read_only"] = True
@@ -1086,8 +1109,24 @@ def run_live_transport(
         receipt_path = _safe_new_path(receipt_path, "receipt")
         identity = _write_new_json(receipt_path, initial)
 
-    def save(report: dict) -> dict:
+    def save(report: dict, *, terminal: bool = True) -> dict:
         nonlocal identity
+        if attempt_id is not None:
+            report["attempt_id"] = attempt_id
+            if terminal:
+                unknown = report.get("manual_inspection_required") is True or any(
+                    isinstance(row, dict) and row.get("outcome") == "unknown"
+                    for row in (report.get("actions") or {}).values()
+                )
+                report["receipt_state"] = (
+                    "terminal_success"
+                    if report.get("status") == "complete"
+                    else "terminal_unknown"
+                    if unknown
+                    else "terminal_refusal"
+                )
+            else:
+                report["receipt_state"] = "pending"
         if receipt_path is not None and identity is not None:
             identity = _replace_owned_json(receipt_path, identity, report)
         return report
@@ -1134,7 +1173,7 @@ def run_live_transport(
             if selected_action == "play":
                 initial["phase"] = "output-isolation-preflight"
                 initial["error"] = "complete output Sync inspection has not passed"
-                save(initial)
+                save(initial, terminal=False)
                 try:
                     baseline = run_live_midi_sync(
                         pid,

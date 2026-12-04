@@ -84,6 +84,34 @@ python3 -m codex_devtools midi capture-play --profile one-case \
   --transport-receipt /private/tmp/one-case-transport.json
 ```
 
+The legacy `one-case` profile remains available with its existing caller
+contract. `one-case-preflight` is an explicit opt-in profile for additional
+pre-listener checks; it requires `--expected-source-name`,
+`--expected-input-count`, and `--input-route-name`. Before opening a listener,
+it verifies the exact Set is stopped, reads the complete all-off MIDI Output
+Sync inventory and named MIDI Input Track/Sync/Remote Control rows from the
+same Settings window, and resolves the online CoreMIDI source by both exact
+name and UID. A source endpoint identity does not identify the selected Live
+track's MIDI output route. The current DevTools APIs expose no supported
+read-only observer for that selected track route, so this opt-in profile
+records a pre-listener refusal until an operator-qualified observer is
+available; it does not compile the listener helper or invoke Play. The report
+names the missing observation. This refusal is not ordinary one-case caller
+acceptance and must not be represented as a completed capture.
+
+Each capture-play attempt has an `attempt_id`; the paired transport receipt
+uses that same ID. The one-case envelope reports fresh READY, packet overlap
+inside the actual Play-press/Stop-press interval, raw three-byte MIDI note-on
+and note-off balance, and the separate observed Stop-off-to-packet-collection
+tail. The transport helper records Play and Stop press timestamps at dispatch
+and the corresponding Live readback timestamps separately. READY, callback,
+capture-boundary, and transport timestamps use Swift's
+`DispatchTime.now().uptimeNanoseconds` source API; this is source-level clock
+basis evidence, not a claim that a native Live run has been accepted. Raw
+note-release balance only covers complete three-byte channel note messages in
+this captured window; it does not prove a note could not remain active outside
+the window.
+
 Each new run directory contains the original `.mmon`, `preflight.mmon`, parsed `events.json`/`events.csv`, and `receipt.json`. After MIDI Monitor closes the capture document, the CLI waits up to 30 seconds for a parseable save with a `streamSettings` mapping, a `portInputStream` list, all stream lists disconnected, and bytes unchanged for 0.5 seconds. A still-connected, malformed, unreadable, or changing document fails capture; it is never accepted as a completed capture. The receipt's capture hash is tied to the stable bytes that passed this validation, and a later file change causes failure. The receipt records configured and resolved source settings/IDs, requested interval, buffer size, elapsed time, app version when available, and SHA-256 hashes for the template, AppleScript adapter, native capture, preflight, and exports. Failure receipts hash any partial artifacts that were saved. Output directories and export files are created exclusively; existing paths are refused.
 
 `midi report` always prints the `.mmon` file hash, parser source hash, native document version and event count. Pass `--receipt` for a run-directory receipt to verify the exact capture bytes and path, event count, matching configured/resolved source identities, and either that the saved source settings still match them or that every validated stream list in the saved capture is empty. Receipt status `inconclusive` remains inspectable but causes report exit 1; receipt mismatches and malformed evidence exit 2. Reports without a receipt remain useful for historical captures but cannot prove the capture's source identity. `--expect` requires at least one explicit event-count rule; empty rules are rejected so a vacuous assertion cannot pass. Report exits 1 when an expectation fails. A full buffer produces an inconclusive capture result (exit 1); adapter or configuration failures exit 2. Partial evidence is retained on failure; the test document may remain open. A successful capture is not automatically a passing behavioral test. Use expectations requiring positive event counts when silence is not expected.

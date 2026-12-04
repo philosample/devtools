@@ -76,6 +76,295 @@ from codex_devtools.row5_capture_play import capture_stock_random
 
 
 class Row5CapturePlayTests(unittest.TestCase):
+    def test_transport_and_capture_sources_share_uptime_clock_and_real_boundaries(self):
+        root = Path(__file__).resolve().parents[1] / "codex_devtools"
+        transport = (root / "live_transport.swift").read_text(encoding="utf-8")
+        capture = (root / "midi_source_capture.swift").read_text(encoding="utf-8")
+        self.assertIn("DispatchTime.now().uptimeNanoseconds", transport)
+        self.assertIn("DispatchTime.now().uptimeNanoseconds", capture)
+        for field in (
+            'receipt["play_started_at_monotonic_ns"] = $0',
+            'receipt["play_on_observed_monotonic_ns"] = $0',
+            'receipt["stop_pressed_at_monotonic_ns"] = $0',
+            'receipt["stop_off_observed_monotonic_ns"] = $0',
+        ):
+            self.assertIn(field, transport)
+        self.assertIn(
+            "observedMonotonicNanoseconds: DispatchTime.now().uptimeNanoseconds",
+            capture,
+        )
+        self.assertIn(
+            '"observed_monotonic_nanoseconds": DispatchTime.now().uptimeNanoseconds',
+            capture,
+        )
+
+    def test_pre_listener_failure_refuses_without_starting_listener_or_play(self):
+        from codex_devtools.row5_capture_play import capture_one_case_preflight
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            settings = {"title": "Settings", "identity": "window-123"}
+            transport = {
+                "status": "observed",
+                "action": "inspect",
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+            sync = {
+                "status": "observed",
+                "read_only": True,
+                "expected_output_count": 18,
+                "settings_window": settings,
+                "outputs": [{"value": 0} for _ in range(18)],
+            }
+            inputs = {
+                "status": "observed",
+                "read_only": True,
+                "expected_input_count": 12,
+                "settings_window": settings,
+                "checkboxes": [
+                    {
+                        "description": f"IAC Driver Studio Capture: MIDI Input: {flag}",
+                        "value": 0,
+                    }
+                    for flag in ("Track", "Sync", "Remote Control")
+                ],
+            }
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    return_value=transport,
+                ) as inspect_transport,
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_sync",
+                    return_value=sync,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                    return_value=inputs,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.midi_endpoints",
+                    return_value=[
+                        {
+                            "direction": "source",
+                            "uniqueID": 7123,
+                            "offline": False,
+                            "name": "Mock IAC",
+                            "displayName": "Mock IAC",
+                        }
+                    ],
+                ),
+                patch("codex_devtools.row5_capture_play.capture_source") as capture,
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
+                ) as compile_helper,
+            ):
+                result = capture_one_case_preflight(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertIn("no supported read-only observer", result["error"])
+        self.assertRegex(result["attempt_id"], r"^[0-9a-f-]{36}$")
+        self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
+        capture.assert_not_called()
+        compile_helper.assert_not_called()
+        inspect_transport.assert_called_once_with(
+            PID,
+            expected_bundle_id=BUNDLE,
+            set_path=set_path,
+            action="inspect",
+        )
+
+    def test_preflight_reads_exact_stopped_set_settings_endpoint_and_route_observer(
+        self,
+    ):
+        from codex_devtools.row5_capture_play import _preflight_capture_play
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            set_path = Path(temporary) / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            calls = []
+            transport = {
+                "status": "observed",
+                "action": "inspect",
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+            settings = {"title": "Settings", "identity": "window-123"}
+            sync = {
+                "status": "observed",
+                "read_only": True,
+                "expected_output_count": 2,
+                "settings_window": settings,
+                "outputs": [{"value": 0}, {"value": 0}],
+            }
+            inputs = {
+                "status": "observed",
+                "read_only": True,
+                "expected_input_count": 1,
+                "settings_window": settings,
+                "checkboxes": [
+                    {
+                        "description": f"IAC Driver Studio Capture: MIDI Input: {flag}",
+                        "value": 0,
+                    }
+                    for flag in ("Track", "Sync", "Remote Control")
+                ],
+            }
+
+            def inspect(*_args, **kwargs):
+                calls.append("transport")
+                self.assertEqual(kwargs["action"], "inspect")
+                return transport
+
+            def inspect_sync(*_args, **_kwargs):
+                calls.append("sync")
+                return sync
+
+            def inspect_inputs(*_args, **_kwargs):
+                calls.append("inputs")
+                return inputs
+
+            def endpoints():
+                calls.append("endpoints")
+                return [
+                    {
+                        "direction": "source",
+                        "uniqueID": 7123,
+                        "offline": False,
+                        "name": "Mock IAC",
+                        "displayName": "Mock IAC",
+                    }
+                ]
+
+            def route_read(*_args, **_kwargs):
+                calls.append("selected-track-route")
+                return {"sha256": "a" * 64, "output_route": "Studio Capture Out"}
+
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    side_effect=inspect,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_sync",
+                    side_effect=inspect_sync,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                    side_effect=inspect_inputs,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.midi_endpoints",
+                    side_effect=endpoints,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play._observe_selected_live_output_route",
+                    side_effect=route_read,
+                ),
+            ):
+                result = _preflight_capture_play(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    expected_input_count=1,
+                    expected_output_count=2,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    input_route_name="IAC Driver Studio Capture",
+                )
+        self.assertEqual(
+            calls, ["transport", "sync", "inputs", "endpoints", "selected-track-route"]
+        )
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["source_endpoint"]["unique_id"], 7123)
+        self.assertEqual(
+            result["live_track_output_route"]["output_route"], "Studio Capture Out"
+        )
+
+    def test_preflight_rejects_wrong_set_or_live_settings_before_endpoint_resolution(
+        self,
+    ):
+        from codex_devtools.row5_capture_play import _preflight_capture_play
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            set_path = Path(temporary) / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            for mutated in (
+                {"set_url": "file:///wrong.als"},
+                {
+                    "transport": {
+                        "play": 1,
+                        "link": 0,
+                        "arrangement_record": 0,
+                        "session_record": 0,
+                    }
+                },
+            ):
+                transport = {
+                    "status": "observed",
+                    "action": "inspect",
+                    "set_url": set_path.as_uri(),
+                    "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                    "transport": {
+                        "play": 0,
+                        "link": 0,
+                        "arrangement_record": 0,
+                        "session_record": 0,
+                    },
+                    **mutated,
+                }
+                with (
+                    patch(
+                        "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                        return_value=transport,
+                    ),
+                    patch(
+                        "codex_devtools.row5_capture_play.midi_endpoints"
+                    ) as endpoints,
+                    self.assertRaisesRegex(ValueError, "exact Set transport"),
+                ):
+                    _preflight_capture_play(
+                        pid=PID,
+                        expected_bundle_id=BUNDLE,
+                        set_path=set_path,
+                        expected_input_count=1,
+                        expected_output_count=2,
+                        source_uid=7123,
+                        expected_source_name="Mock IAC",
+                        input_route_name="IAC Driver Studio Capture",
+                    )
+                endpoints.assert_not_called()
+
     def test_cli_routes_exact_inputs_to_composite_command(self):
         output = StringIO()
         with (
@@ -153,7 +442,7 @@ class Row5CapturePlayTests(unittest.TestCase):
         with redirect_stdout(help_output), self.assertRaises(SystemExit) as raised:
             main(["midi", "capture-play", "--help"])
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("--profile {one-case}", help_output.getvalue())
+        self.assertIn("--profile {one-case,one-case-preflight}", help_output.getvalue())
 
     def test_guarded_transport_accepts_16_and_rejects_17(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
@@ -584,7 +873,15 @@ class Row5CapturePlayTests(unittest.TestCase):
                     {
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 11 * billion + 5,
-                    }
+                        "sequence": 0,
+                        "bytes": [0x90, 60, 100],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 1,
+                        "bytes": [0x80, 60, 0],
+                    },
                 ],
             }
         }
@@ -629,6 +926,11 @@ class Row5CapturePlayTests(unittest.TestCase):
             assess_one_case_timing(ready, capture, transport, **args)["status"],
             "passed",
         )
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertTrue(timing["ready_observed"])
+        self.assertEqual(timing["play_overlap"]["status"], "observed")
+        self.assertTrue(timing["raw_releases"]["passed"])
+        self.assertEqual(timing["tail"]["duration_ns"], 26_999_999_980)
         transport.pop("stop_off_observed_monotonic_ns")
         self.assertEqual(
             assess_one_case_timing(ready, capture, transport, **args)["status"],
