@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:fs';
 import { basename, dirname, isAbsolute, normalize } from 'node:path';
 
@@ -9,12 +9,27 @@ const MAX_ACTIVE_CHECKPOINT_AGE_MS = 500;
 const MIN_CLICK_SAFETY_MARGIN_MS = 10;
 const PENDING_ACK_FORMAT = 'codex-devtools-live-transport-pending-ack-v1';
 const MAX_WAIT_MS = 240_000;
+const MAX_CHECKPOINT_BYTES = 65_536;
 
 function checkedReceiptPath(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || normalize(path) !== path ||
       basename(path) === '.' || dirname(path) === path) {
     throw new TypeError('active checkpoint path must be absolute and normalized');
   }
+}
+
+export function readCheckpointDescriptorBounded(descriptor) {
+  const bytes = Buffer.allocUnsafe(MAX_CHECKPOINT_BYTES + 1);
+  let length = 0;
+  while (length < bytes.length) {
+    const count = readSync(descriptor, bytes, length, bytes.length - length, null);
+    if (count === 0) break;
+    length += count;
+  }
+  if (length > MAX_CHECKPOINT_BYTES) {
+    throw new Error('checkpoint exceeds maximum size while it was read');
+  }
+  return bytes.subarray(0, length);
 }
 
 function stableOwnedJson(path) {
@@ -27,16 +42,19 @@ function stableOwnedJson(path) {
     before = fstatSync(descriptor);
     if (!before.isFile() || before.nlink !== 1 ||
         typeof process.getuid !== 'function' || before.uid !== process.getuid() ||
-        (before.mode & 0o077) !== 0 || before.size > 65_536) {
+        (before.mode & 0o077) !== 0 || before.size > MAX_CHECKPOINT_BYTES) {
       throw new Error('checkpoint file ownership, identity or mode is unsafe');
     }
-    raw = readFileSync(descriptor, 'utf8');
+    const bytes = readCheckpointDescriptorBounded(descriptor);
+    raw = bytes.toString('utf8');
     after = fstatSync(descriptor);
     const pathAfter = lstatSync(path);
     if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || pathAfter.nlink !== 1 ||
         before.dev !== after.dev || before.ino !== after.ino ||
         before.dev !== pathAfter.dev || before.ino !== pathAfter.ino ||
-        before.size !== after.size || before.mtimeMs !== after.mtimeMs || raw.length > 65_536) {
+        before.size !== after.size || before.size !== bytes.length ||
+        after.size !== pathAfter.size || before.mtimeMs !== after.mtimeMs ||
+        after.mtimeMs !== pathAfter.mtimeMs || bytes.length > MAX_CHECKPOINT_BYTES) {
       throw new Error('checkpoint changed while it was read');
     }
   } finally {

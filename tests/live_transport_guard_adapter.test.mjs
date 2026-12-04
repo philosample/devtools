@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DISPATCH_CLOCK_ID,
   capturePendingCheckpointIdentity,
+  readCheckpointDescriptorBounded,
   adaptE4StopReceipt,
   adaptE4ActiveCheckpoint,
   buildDispatchClockMap,
@@ -58,6 +59,31 @@ try {
   const symlinkPath = join(directory, 'pending-symlink.json');
   symlinkSync(receiptPath, symlinkPath);
   assert.throws(() => capturePendingCheckpointIdentity(symlinkPath, attemptId), /ELOOP|symbolic link|unsafe/);
+
+  const growingPath = join(directory, 'checkpoint-growing-during-read.json');
+  writeFileSync(growingPath, '{"receipt_state":"pending"}', { mode: 0o600 });
+  const growingDescriptor = openSync(growingPath, constants.O_RDONLY);
+  try {
+    const initial = fstatSync(growingDescriptor);
+    assert.ok(initial.size < 65_536);
+    appendFileSync(growingPath, 'x'.repeat(70_000));
+    const sentinelDescriptor = openSync(growingPath, constants.O_WRONLY);
+    try {
+      writeSync(sentinelDescriptor, Buffer.from('z'), 0, 1, 65_537);
+    } finally {
+      closeSync(sentinelDescriptor);
+    }
+    assert.throws(
+      () => readCheckpointDescriptorBounded(growingDescriptor),
+      /exceeds maximum size while it was read/,
+      'growth after the initial fstat is refused at the max+1 byte bound',
+    );
+    const next = Buffer.alloc(1);
+    assert.equal(readSync(growingDescriptor, next, 0, 1, null), 1);
+    assert.equal(next.toString(), 'z', 'the reader consumed exactly max+1 bytes');
+  } finally {
+    closeSync(growingDescriptor);
+  }
 
   const pendingPath = join(directory, 'pending-live.json');
   const pendingAckPath = join(directory, 'pending-live.ack.json');
