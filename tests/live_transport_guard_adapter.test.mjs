@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +55,9 @@ try {
   }), { mode: 0o600 });
   renameSync(forgedPath, receiptPath);
   assert.throws(() => readActiveCheckpoint(receiptPath, pendingIdentity), /observed pending attempt/);
+  const symlinkPath = join(directory, 'pending-symlink.json');
+  symlinkSync(receiptPath, symlinkPath);
+  assert.throws(() => capturePendingCheckpointIdentity(symlinkPath, attemptId), /ELOOP|symbolic link|unsafe/);
 
   const pendingPath = join(directory, 'pending-live.json');
   const pendingAckPath = join(directory, 'pending-live.ack.json');

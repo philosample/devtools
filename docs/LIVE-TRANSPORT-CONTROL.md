@@ -190,16 +190,25 @@ generation/date pins, and valid fresh pins. The Swift writer test exercises a
 separate child process through pending → atomic active → terminal; neither test
 qualifies the actual CUA runtime.
 
-For callers that coordinate an E1 action, pass `--pending-ack <new-path>` to
-explicit Play. Immediately before launching Swift, Python atomically publishes
-a final `receipt_state: "pending"`, `launch_ready: true` version of the receipt
+For callers that coordinate an E1 action, pass a caller-reserved canonical
+`--attempt-id <uuid>` and `--pending-ack <new-path>` to explicit Play. Python
+creates the first receipt inode with mode `0600`, then immediately before
+launching Swift atomically publishes a final
+`receipt_state: "pending"`, `launch_ready: true` version of the receipt
 and waits up to `--pending-ack-timeout-seconds` (0.05–30 seconds; default 10)
 for the matching acknowledgment. The E4 Node adapter's
 `waitForPendingAndAcknowledge(path, ackPath, attemptId)` observes that exact
 owned file, captures its device/inode and attempt, and creates an owner-only
 acknowledgment containing those pins. Python verifies the ack file's owner,
 mode, inode stability, attempt and pending-receipt device/inode before it may
-launch the native helper. A timeout or mismatch records terminal refusal with
+launch the native helper. It passes the acknowledged device/inode to Swift as
+`--expected-pending-device` / `--expected-pending-inode`; Swift opens the
+receipt with no-follow semantics, checks descriptor metadata and exact inode
+identity, reads the pending schema through that descriptor, then rechecks the
+same path identity immediately before atomic active publication. A different
+same-attempt pending inode is refused. Python and Node read handshake and
+checkpoint JSON through no-follow descriptors and verify descriptor/path
+identity after the read. A timeout or mismatch records terminal refusal with
 Play and Stop marked not attempted; no helper or Play action occurs. The ack
 path must be new, distinct from the receipt and share its directory.
 

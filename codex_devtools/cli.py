@@ -509,6 +509,10 @@ def build_parser() -> argparse.ArgumentParser:
     live_transport.add_argument("--expected-output-count", type=int)
     live_transport.add_argument("--receipt", type=Path)
     live_transport.add_argument(
+        "--attempt-id",
+        help="caller-reserved canonical UUID for one explicit Play/Stop attempt",
+    )
+    live_transport.add_argument(
         "--pending-ack",
         type=Path,
         help="require a caller acknowledgment of the launch-ready pending Play receipt before the native helper starts",
@@ -1185,6 +1189,7 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_path=args.receipt,
                 pending_ack_path=args.pending_ack,
                 pending_ack_timeout_seconds=args.pending_ack_timeout_seconds,
+                attempt_id=args.attempt_id,
                 execute=args.execute,
                 window_identity=args.window_identity,
                 expected_generation=args.expected_generation,

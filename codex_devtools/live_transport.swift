@@ -41,6 +41,8 @@ struct Options {
     var attemptID = ""
     var activeCheckpointPath = ""
     var setSHA256 = ""
+    var expectedPendingDevice: UInt64?
+    var expectedPendingInode: UInt64?
 }
 
 struct TransportFailure: Error {
@@ -95,7 +97,13 @@ func require(_ condition: @autoclosure () throws -> Bool, _ message: String) thr
     if try !condition() { throw TransportFailure(phase: phase, message: message) }
 }
 
-func publishActiveCheckpoint(path: String, attemptID: String, report: [String: Any]) throws {
+func publishActiveCheckpoint(
+    path: String,
+    attemptID: String,
+    expectedPendingDevice: UInt64?,
+    expectedPendingInode: UInt64?,
+    report: [String: Any]
+) throws {
     let url = URL(fileURLWithPath: path)
     guard url.path == path, url.path.hasPrefix("/"),
           UUID(uuidString: attemptID)?.uuidString.lowercased() == attemptID,
@@ -105,11 +113,40 @@ func publishActiveCheckpoint(path: String, attemptID: String, report: [String: A
           report["clock_id"] as? String == transportClockID else {
         throw TransportFailure(phase: "active-checkpoint", message: "active checkpoint identity is invalid")
     }
+    if (expectedPendingDevice == nil) != (expectedPendingInode == nil) {
+        throw TransportFailure(phase: "active-checkpoint", message: "expected pending receipt identity is incomplete")
+    }
+    let receiptFD = open(path, O_RDONLY | O_NOFOLLOW)
+    guard receiptFD >= 0 else {
+        throw TransportFailure(phase: "active-checkpoint", message: "reserved pending receipt cannot be opened without following links")
+    }
+    defer { close(receiptFD) }
     var reserved = stat()
-    guard lstat(path, &reserved) == 0, (reserved.st_mode & S_IFMT) == S_IFREG,
+    guard fstat(receiptFD, &reserved) == 0, (reserved.st_mode & S_IFMT) == S_IFREG,
           reserved.st_uid == getuid(), reserved.st_nlink == 1,
           (reserved.st_mode & 0o077) == 0,
-          let pendingData = try? Data(contentsOf: url), pendingData.count <= 65_536,
+          reserved.st_size >= 0, reserved.st_size <= 65_536,
+          expectedPendingDevice == nil || UInt64(reserved.st_dev) == expectedPendingDevice,
+          expectedPendingInode == nil || UInt64(reserved.st_ino) == expectedPendingInode else {
+        throw TransportFailure(phase: "active-checkpoint", message: "reserved pending receipt does not match the acknowledged inode")
+    }
+    var pendingData = Data()
+    var readBuffer = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let count = Darwin.read(receiptFD, &readBuffer, readBuffer.count)
+        if count == 0 { break }
+        guard count > 0, pendingData.count + count <= 65_536 else {
+            throw TransportFailure(phase: "active-checkpoint", message: "reserved pending receipt read failed or exceeded its bound")
+        }
+        pendingData.append(contentsOf: readBuffer.prefix(count))
+    }
+    var afterRead = stat()
+    var pathIdentity = stat()
+    guard fstat(receiptFD, &afterRead) == 0,
+          lstat(path, &pathIdentity) == 0,
+          afterRead.st_dev == reserved.st_dev, afterRead.st_ino == reserved.st_ino,
+          pathIdentity.st_dev == reserved.st_dev, pathIdentity.st_ino == reserved.st_ino,
+          pendingData.count == reserved.st_size,
           let pending = try? JSONSerialization.jsonObject(with: pendingData) as? [String: Any],
           pending["format"] as? String == receiptFormat,
           pending["attempt_id"] as? String == attemptID,
@@ -154,6 +191,8 @@ func publishActiveCheckpoint(path: String, attemptID: String, report: [String: A
     guard lstat(path, &current) == 0,
           current.st_dev == reserved.st_dev, current.st_ino == reserved.st_ino,
           current.st_uid == reserved.st_uid, current.st_nlink == 1,
+          expectedPendingDevice == nil || UInt64(current.st_dev) == expectedPendingDevice,
+          expectedPendingInode == nil || UInt64(current.st_ino) == expectedPendingInode,
           (current.st_mode & 0o077) == 0,
           rename(temporaryPath, path) == 0 else {
         throw TransportFailure(phase: "active-checkpoint", message: "reserved pending receipt changed before atomic publication")
@@ -201,6 +240,16 @@ func parseOptions() throws -> Options {
         case "--action": result.action = value
         case "--attempt-id": result.attemptID = value
         case "--active-checkpoint": result.activeCheckpointPath = value
+        case "--expected-pending-device":
+            guard let parsed = UInt64(value), parsed > 0 else {
+                throw TransportFailure(phase: "arguments", message: "expected pending device must be positive")
+            }
+            result.expectedPendingDevice = parsed
+        case "--expected-pending-inode":
+            guard let parsed = UInt64(value), parsed > 0 else {
+                throw TransportFailure(phase: "arguments", message: "expected pending inode must be positive")
+            }
+            result.expectedPendingInode = parsed
         case "--set-sha256": result.setSHA256 = value
         case "--play-for-seconds":
             guard let parsed = Int(value), (1...16).contains(parsed) else {
@@ -257,6 +306,10 @@ func parseOptions() throws -> Options {
     guard result.pid > 0, !result.bundleID.isEmpty, !result.setPath.isEmpty,
           ["inspect", "play", "stop", "focus-window", "position-window"].contains(result.action) else {
         throw TransportFailure(phase: "arguments", message: "PID, bundle ID, exact Set path and a supported action are required")
+    }
+    guard (result.expectedPendingDevice == nil) == (result.expectedPendingInode == nil),
+          result.expectedPendingDevice == nil || (result.action == "play" && result.execute) else {
+        throw TransportFailure(phase: "arguments", message: "expected pending device/inode are valid together only for explicit Play")
     }
     if result.action == "focus-window" || result.action == "position-window" {
         guard result.expectedGeneration != nil else { throw TransportFailure(phase: "arguments", message: "focus-window requires process generation") }
@@ -1927,8 +1980,7 @@ func run() throws -> [String: Any] {
             throw TransportFailure(phase: phase, message: "Play readback did not confirm on before the acknowledgement bound")
         }
         setAction("play", outcome: "known")
-        if let deadline,
-           let playPressed = receipt["play_started_at_monotonic_ns"] as? UInt64,
+        if let playPressed = receipt["play_started_at_monotonic_ns"] as? UInt64,
            let playObserved = receipt["play_on_observed_monotonic_ns"] as? UInt64,
            let launchDate = process.launchDate,
            deadline > DispatchTime.now().uptimeNanoseconds {
@@ -1961,6 +2013,8 @@ func run() throws -> [String: Any] {
                 try publishActiveCheckpoint(
                     path: options.activeCheckpointPath,
                     attemptID: options.attemptID,
+                    expectedPendingDevice: options.expectedPendingDevice,
+                    expectedPendingInode: options.expectedPendingInode,
                     report: checkpoint
                 )
                 receipt["active_checkpoint_published"] = true

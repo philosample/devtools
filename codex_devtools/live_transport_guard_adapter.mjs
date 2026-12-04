@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { constants } from 'node:fs';
 import { basename, dirname, isAbsolute, normalize } from 'node:path';
 
 export const DISPATCH_CLOCK_ID = 'devtools.macos.dispatch-time.uptime-ns/v1';
@@ -17,18 +18,29 @@ function checkedReceiptPath(path) {
 }
 
 function stableOwnedJson(path) {
-  const before = lstatSync(path);
-  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 ||
-      typeof process.getuid !== 'function' || before.uid !== process.getuid() ||
-      (before.mode & 0o077) !== 0 || before.size > 65_536) {
-    throw new Error('checkpoint file ownership, identity or mode is unsafe');
-  }
-  const raw = readFileSync(path, 'utf8');
-  const after = lstatSync(path);
-  if (after.isSymbolicLink() || !after.isFile() || after.nlink !== 1 ||
-      before.dev !== after.dev || before.ino !== after.ino ||
-      before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
-    throw new Error('checkpoint changed while it was read');
+  let descriptor;
+  let before;
+  let after;
+  let raw;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    before = fstatSync(descriptor);
+    if (!before.isFile() || before.nlink !== 1 ||
+        typeof process.getuid !== 'function' || before.uid !== process.getuid() ||
+        (before.mode & 0o077) !== 0 || before.size > 65_536) {
+      throw new Error('checkpoint file ownership, identity or mode is unsafe');
+    }
+    raw = readFileSync(descriptor, 'utf8');
+    after = fstatSync(descriptor);
+    const pathAfter = lstatSync(path);
+    if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || pathAfter.nlink !== 1 ||
+        before.dev !== after.dev || before.ino !== after.ino ||
+        before.dev !== pathAfter.dev || before.ino !== pathAfter.ino ||
+        before.size !== after.size || before.mtimeMs !== after.mtimeMs || raw.length > 65_536) {
+      throw new Error('checkpoint changed while it was read');
+    }
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
   }
   let checkpoint;
   try { checkpoint = JSON.parse(raw); }

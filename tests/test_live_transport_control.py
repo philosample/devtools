@@ -201,6 +201,17 @@ class LiveTransportControlTests(unittest.TestCase):
                     attempt_id=attempt_id,
                     timeout_seconds=0.05,
                 )
+            alias = root / "ack-alias.json"
+            alias.symlink_to(ack)
+            with self.assertRaisesRegex(
+                ValueError, "pending acknowledgment is unreadable"
+            ):
+                _wait_for_pending_ack(
+                    alias,
+                    receipt_identity=(1, 3),
+                    attempt_id=attempt_id,
+                    timeout_seconds=0.05,
+                )
             ack.write_text(
                 json.dumps({**payload, "pending_inode": 3}), encoding="utf-8"
             )
@@ -385,7 +396,10 @@ class LiveTransportControlTests(unittest.TestCase):
             + "let report: [String: Any] = ["
             + '"format": activeCheckpointFormat, "attempt_id": attemptID, '
             + '"receipt_state": "active", "clock_id": transportClockID]\n'
-            + "try publishActiveCheckpoint(path: path, attemptID: attemptID, report: report)\n"
+            + "let expectedDevice = UInt64(CommandLine.arguments[3])!\n"
+            + "let expectedInode = UInt64(CommandLine.arguments[4])!\n"
+            + "try publishActiveCheckpoint(path: path, attemptID: attemptID, "
+            + "expectedPendingDevice: expectedDevice, expectedPendingInode: expectedInode, report: report)\n"
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)
@@ -419,6 +433,8 @@ class LiveTransportControlTests(unittest.TestCase):
                     str(binary),
                     str(receipt_path),
                     "d2044274-a741-4df0-94ed-7aa6490a66ef",
+                    str(original.st_dev),
+                    str(original.st_ino),
                 ],
                 check=False,
                 capture_output=True,
@@ -430,8 +446,37 @@ class LiveTransportControlTests(unittest.TestCase):
                 receipt_path.read_text(encoding="utf-8"), json.dumps(pending)
             )
             self.assertEqual(receipt_path.stat().st_ino, original.st_ino)
+            substituted = root / "substituted.json"
+            substituted.write_text(json.dumps(pending), encoding="utf-8")
+            os.chmod(substituted, 0o600)
+            substituted.replace(receipt_path)
+            substituted_stat = receipt_path.stat()
+            rejected_substitute = subprocess.run(
+                [
+                    str(binary),
+                    str(receipt_path),
+                    attempt_id,
+                    str(original.st_dev),
+                    str(original.st_ino),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(rejected_substitute.returncode, 0)
+            self.assertEqual(
+                json.loads(receipt_path.read_text(encoding="utf-8")), pending
+            )
+            self.assertEqual(receipt_path.stat().st_ino, substituted_stat.st_ino)
             published = subprocess.run(
-                [str(binary), str(receipt_path), attempt_id],
+                [
+                    str(binary),
+                    str(receipt_path),
+                    attempt_id,
+                    str(substituted_stat.st_dev),
+                    str(substituted_stat.st_ino),
+                ],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -1919,6 +1964,8 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
                     "/private/tmp/play.ack.json",
                     "--pending-ack-timeout-seconds",
                     "2.5",
+                    "--attempt-id",
+                    "f2044274-a741-4df0-94ed-7aa6490a66ef",
                 ]
             )
         self.assertEqual(code, 1)
@@ -1926,7 +1973,33 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
             run.call_args.kwargs["pending_ack_path"], Path("/private/tmp/play.ack.json")
         )
         self.assertEqual(run.call_args.kwargs["pending_ack_timeout_seconds"], 2.5)
+        self.assertEqual(
+            run.call_args.kwargs["attempt_id"],
+            "f2044274-a741-4df0-94ed-7aa6490a66ef",
+        )
         self.assertTrue(run.call_args.kwargs["execute"])
+
+    def test_native_helper_command_receives_acknowledged_pending_inode(self):
+        command = _native_command(
+            Path("/tmp/live_transport"),
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=Path("/private/tmp/recall.als"),
+            action="play",
+            play_for_seconds=1,
+            expected_count=21,
+            baseline_path=None,
+            baseline_hash=None,
+            attempt_id="f2044274-a741-4df0-94ed-7aa6490a66ef",
+            active_checkpoint_path=Path("/private/tmp/receipt.json"),
+            set_sha256="a" * 64,
+            expected_pending_device=7,
+            expected_pending_inode=19,
+        )
+        self.assertIn("--expected-pending-device", command)
+        self.assertEqual(command[command.index("--expected-pending-device") + 1], "7")
+        self.assertIn("--expected-pending-inode", command)
+        self.assertEqual(command[command.index("--expected-pending-inode") + 1], "19")
 
     def test_cli_routes_read_only_focus_window_preflight_to_transport_handler(self):
         output = io.StringIO()
