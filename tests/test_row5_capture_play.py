@@ -371,11 +371,142 @@ class Row5CapturePlayTests(unittest.TestCase):
             set_path=set_path,
             source_uid=7123,
         )
+        self.assertEqual(timing["status"], "passed")
+        self.assertTrue(timing["note_event_order_assessable"])
+        self.assertTrue(timing["raw_releases"]["passed"])
+        self.assertTrue(timing["play_note_release"]["passed"])
+        self.assertEqual(timing["play_note_release"]["matched_release_count"], 36)
+
+    def test_long_strictly_ordered_note_trace_does_not_consume_tie_budget(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        for packet_count in (4096, 4097):
+            with self.subTest(packet_count=packet_count):
+                capture = {
+                    "native": {
+                        "clock_id": MONOTONIC_CLOCK_ID,
+                        "startedMonotonicNanoseconds": 9 * billion,
+                        "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                        "packets": [
+                            {
+                                "sourceUniqueID": 7123,
+                                "sequence": sequence,
+                                "coreMIDITimestamp": sequence + 1,
+                                "observedMonotonicNanoseconds": 12 * billion,
+                                "bytes": [
+                                    0x90,
+                                    60 + sequence % 12,
+                                    100,
+                                    0x80,
+                                    60 + sequence % 12,
+                                    0,
+                                ],
+                            }
+                            for sequence in range(packet_count)
+                        ],
+                    }
+                }
+                timing = assess_one_case_timing(
+                    ready,
+                    capture,
+                    transport,
+                    pid=PID,
+                    bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                )
+                self.assertEqual(timing["status"], "passed")
+                self.assertEqual(timing["packet_count"], packet_count)
+                self.assertTrue(timing["note_event_order_assessable"])
+                self.assertEqual(timing["raw_releases"]["note_on_count"], packet_count)
+                self.assertEqual(
+                    timing["play_note_release"]["matched_release_count"],
+                    packet_count,
+                )
+
+    def test_overlapping_equal_tick_work_still_fails_closed_at_global_budget(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": sequence,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "bytes": ([0x90, 60, 100] if sequence < 7 else [0x80, 60, 0]),
+                    }
+                    for sequence in range(13)
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
         self.assertEqual(timing["status"], "failed")
         self.assertFalse(timing["note_event_order_assessable"])
         self.assertIn(
-            "evaluation bound", timing["note_event_order_errors"][0]["reason"]
+            "global order bound", timing["note_event_order_errors"][0]["reason"]
         )
+        self.assertIsNone(timing["play_note_release"]["matched_release_count"])
 
     def test_equal_tick_order_checks_play_boundary_classification(self):
         from codex_devtools.row5_capture_play import assess_one_case_timing

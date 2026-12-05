@@ -590,25 +590,47 @@ def _all_packet_orders_have_same_debt_result(
     capture_end: int,
 ) -> tuple[bool, str]:
     """Exhaust equal-tick packet orders and require one final debt result."""
-    max_evaluations = 4096
+    max_ambiguous_evaluations = 4096
     max_states = 4096
-    # This counter covers every timestamp group and reachable state for one
-    # complete assessment, so complexity cannot grow with group count.
+    max_state_transitions = 1_000_000
+    # The ambiguity budget is global to this full assessment. Deterministic
+    # singleton/disjoint groups are applied once per reachable state instead.
 
     def freeze(debt: dict[tuple[int, int], int]) -> tuple:
         return tuple(sorted((key, value) for key, value in debt.items() if value))
 
     states = {((), (), 0)}
-    evaluations = 0
+    ambiguous_evaluations = 0
+    state_transitions = 0
     for packet_group in timestamp_groups:
+        seen_identities = set()
+        pairwise_disjoint = True
+        for packet_index in packet_group:
+            packet_identities = {event[2] for event in events_by_packet[packet_index]}
+            if seen_identities.intersection(packet_identities):
+                pairwise_disjoint = False
+                break
+            seen_identities.update(packet_identities)
+        ambiguous_group = len(packet_group) > 1 and not pairwise_disjoint
         next_states = set()
         for raw_state, play_state, release_count in states:
-            for packet_order in permutations(packet_group):
-                evaluations += 1
-                if evaluations > max_evaluations:
+            for packet_order in (
+                permutations(packet_group)
+                if ambiguous_group
+                else (tuple(packet_group),)
+            ):
+                if ambiguous_group:
+                    ambiguous_evaluations += 1
+                state_transitions += 1
+                if ambiguous_evaluations > max_ambiguous_evaluations:
                     return (
                         False,
-                        "equal-timestamp order space exceeds the exhaustive evaluation bound",
+                        "overlapping-key equal-timestamp exploration exceeds the global order bound",
+                    )
+                if state_transitions > max_state_transitions:
+                    return (
+                        False,
+                        "reachable debt-state propagation exceeds the global work bound",
                     )
                 raw_debt = dict(raw_state)
                 play_debt = dict(play_state)
