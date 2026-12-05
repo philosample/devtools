@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from codex_devtools.live_track_route import observe_live_track_output_route
+from codex_devtools.live_transport_control import CLOCK_ID, FORMAT
 
 PID = 384
 BUNDLE = "com.ableton.live"
@@ -95,7 +96,10 @@ def _snapshot(
 
 def _transport(set_path: Path) -> dict:
     return {
+        "format": FORMAT,
+        "clock_id": CLOCK_ID,
         "status": "observed",
+        "phase": "complete",
         "action": "inspect",
         "read_only": True,
         "target": {"pid": PID, "bundle_identifier": BUNDLE},
@@ -107,6 +111,8 @@ def _transport(set_path: Path) -> dict:
             "arrangement_record": 0,
             "session_record": 0,
         },
+        "actions": {},
+        "manual_inspection_required": False,
     }
 
 
@@ -153,6 +159,59 @@ class LiveTrackRouteTests(unittest.TestCase):
         )
         self.assertIs(result["stable_across_two_snapshots"], True)
         self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(read_snapshot.call_count, 2)
+
+    def test_first_and_second_route_reads_use_public_inspect_default(self):
+        import json
+        import subprocess
+
+        with TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline transport validation fixture")
+            native_actions = []
+
+            def run_native(command, **_kwargs):
+                action_index = command.index("--action")
+                action = command[action_index + 1]
+                native_actions.append(action)
+                self.assertEqual(action, "inspect")
+                self.assertNotIn("--execute", command)
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(_transport(set_path)), ""
+                )
+
+            with (
+                patch(
+                    "codex_devtools.live_transport_control.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.live_transport_control._cached_inspection_helper",
+                    return_value=root / "fake-live-transport",
+                ) as cached_helper,
+                patch(
+                    "codex_devtools.live_transport_control.subprocess.run",
+                    side_effect=run_native,
+                ) as native_run,
+                patch(
+                    "codex_devtools.live_track_route.ax_snapshot.snapshot",
+                    side_effect=[_snapshot(set_path), _snapshot(set_path)],
+                ) as read_snapshot,
+            ):
+                result = observe_live_track_output_route(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    expected_track_name=TRACK,
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                )
+
+        self.assertEqual(result["status"], "observed")
+        self.assertEqual(native_actions, ["inspect", "inspect"])
+        self.assertEqual(native_run.call_count, 2)
+        self.assertEqual(cached_helper.call_count, 2)
         self.assertEqual(read_snapshot.call_count, 2)
 
     def test_refuses_other_track_and_wrong_expected_route(self):

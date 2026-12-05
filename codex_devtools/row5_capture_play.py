@@ -63,7 +63,7 @@ def _preflight_capture_play(
 ) -> dict:
     """Read exact host, settings and endpoint state before opening a listener."""
     transport = live_transport_control.run_live_transport(
-        pid, expected_bundle_id=expected_bundle_id, set_path=set_path, action="inspect"
+        pid, expected_bundle_id=expected_bundle_id, set_path=set_path
     )
     if (
         transport.get("status") != "observed"

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codex_devtools.cli import main
-from codex_devtools.live_transport_control import FORMAT, run_live_transport
+from codex_devtools.live_transport_control import CLOCK_ID, FORMAT, run_live_transport
 from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
 
 PID = 384
@@ -204,7 +204,10 @@ def row5_fixture_pin(set_path, snapshots):
 
 def row5_transport_inspection(set_path):
     return {
+        "format": FORMAT,
+        "clock_id": CLOCK_ID,
         "status": "observed",
+        "phase": "complete",
         "action": "inspect",
         "read_only": True,
         "target": {"pid": PID, "bundle_identifier": BUNDLE},
@@ -216,6 +219,8 @@ def row5_transport_inspection(set_path):
             "arrangement_record": 0,
             "session_record": 0,
         },
+        "actions": {},
+        "manual_inspection_required": False,
     }
 
 
@@ -867,8 +872,166 @@ class Row5CapturePlayTests(unittest.TestCase):
             PID,
             expected_bundle_id=BUNDLE,
             set_path=set_path,
-            action="inspect",
         )
+
+    def test_row5_and_one_case_callers_use_public_inspect_default(self):
+        from codex_devtools.row5_capture_play import capture_one_case_preflight
+
+        callers = (
+            ("ordinary Row5", capture_stock_random),
+            ("one-case-preflight", capture_one_case_preflight),
+        )
+        for name, caller in callers:
+            for route_case, observed_channel in (
+                ("matching route", "Ch. 10"),
+                ("wrong route", "Ch. 11"),
+            ):
+                with (
+                    self.subTest(caller=name, route=route_case),
+                    tempfile.TemporaryDirectory(dir="/private/tmp") as temporary,
+                ):
+                    root = Path(temporary)
+                    set_path = root / "case.als"
+                    set_path.write_bytes(b"offline transport validation fixture")
+                    settings = {"title": "Settings", "identity": "settings-window"}
+                    sync = {
+                        "status": "observed",
+                        "read_only": True,
+                        "expected_output_count": 18,
+                        "settings_window": settings,
+                        "outputs": [{"value": 0} for _ in range(18)],
+                    }
+                    inputs = {
+                        "status": "observed",
+                        "read_only": True,
+                        "expected_input_count": 12,
+                        "settings_window": settings,
+                        "checkboxes": [
+                            {
+                                "description": f"Mock Input: MIDI Input: {flag}",
+                                "value": 0,
+                            }
+                            for flag in ("Track", "Sync", "Remote Control")
+                        ],
+                    }
+                    snapshots = [
+                        row5_route_snapshot(
+                            set_path,
+                            output_channel=observed_channel,
+                        )
+                        for _ in range(4)
+                    ]
+                    native_actions = []
+
+                    def run_native(
+                        command,
+                        *,
+                        _native_actions=native_actions,
+                        _set_path=set_path,
+                        **_kwargs,
+                    ):
+                        action_index = command.index("--action")
+                        action = command[action_index + 1]
+                        _native_actions.append(action)
+                        self.assertEqual(action, "inspect")
+                        self.assertNotIn("--execute", command)
+                        return subprocess.CompletedProcess(
+                            command,
+                            0,
+                            json.dumps(row5_transport_inspection(_set_path)),
+                            "",
+                        )
+
+                    def compile_helper(_source, helper):
+                        helper.write_bytes(b"offline prepared helper")
+                        return subprocess.CompletedProcess(["swiftc"], 0, "", "")
+
+                    def failed_listener(*_args, **_kwargs):
+                        return {
+                            "status": "failed",
+                            "ready_validated": False,
+                            "error": "synthetic listener refusal",
+                        }
+
+                    with (
+                        patch(
+                            "codex_devtools.live_transport_control.platform.system",
+                            return_value="Darwin",
+                        ),
+                        patch(
+                            "codex_devtools.live_transport_control._cached_inspection_helper",
+                            return_value=root / "fake-live-transport",
+                        ) as cached_helper,
+                        patch(
+                            "codex_devtools.live_transport_control.subprocess.run",
+                            side_effect=run_native,
+                        ) as native_run,
+                        patch(
+                            "codex_devtools.live_transport_control._compile_helper",
+                            side_effect=compile_helper,
+                        ) as play_compile,
+                        patch(
+                            "codex_devtools.row5_capture_play.run_live_midi_sync",
+                            return_value=sync,
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                            return_value=inputs,
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.midi_endpoints",
+                            return_value=[
+                                {
+                                    "direction": "source",
+                                    "uniqueID": 7123,
+                                    "offline": False,
+                                    "name": "Mock Capture",
+                                    "displayName": "Mock Capture",
+                                }
+                            ],
+                        ),
+                        patch(
+                            "codex_devtools.live_track_route.ax_snapshot.snapshot",
+                            side_effect=snapshots,
+                        ) as ax_read,
+                        patch(
+                            "codex_devtools.row5_capture_play.capture_source",
+                            side_effect=failed_listener,
+                        ) as listener,
+                    ):
+                        result = caller(
+                            pid=PID,
+                            expected_bundle_id=BUNDLE,
+                            set_path=set_path,
+                            source_uid=7123,
+                            expected_source_name="Mock Capture",
+                            expected_input_count=12,
+                            input_route_name="Mock Input",
+                            expected_track_name="fixture:row5-full-preflight:seed-anchor",
+                            expected_output_type="IAC Driver (Studio Capture)",
+                            expected_output_channel="Ch. 10",
+                            expected_output_count=18,
+                            capture_out=root / "capture.json",
+                            transport_receipt=root / "transport.json",
+                        )
+
+                    expected_status = (
+                        "failed" if observed_channel == "Ch. 10" else "refused"
+                    )
+                    self.assertEqual(result["status"], expected_status)
+                    expected_inspections = 6 if expected_status == "failed" else 3
+                    expected_snapshots = 4 if expected_status == "failed" else 2
+                    self.assertEqual(native_actions, ["inspect"] * expected_inspections)
+                    self.assertEqual(native_run.call_count, expected_inspections)
+                    self.assertEqual(cached_helper.call_count, expected_inspections)
+                    self.assertEqual(ax_read.call_count, expected_snapshots)
+                    if expected_status == "failed":
+                        play_compile.assert_called_once()
+                        listener.assert_called_once()
+                    else:
+                        self.assertIn("does not match", result["error"])
+                        play_compile.assert_not_called()
+                        listener.assert_not_called()
 
     def test_ordinary_row5_wrong_set_pane_route_and_bounded_reads_refuse_before_io(
         self,
@@ -1011,10 +1174,8 @@ class Row5CapturePlayTests(unittest.TestCase):
                 self.assertEqual(result["phase"], "pre-listener-preflight")
                 self.assertEqual(result["capture"], None)
                 self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
-                self.assertEqual(
-                    [call.kwargs["action"] for call in transport_calls.call_args_list],
-                    ["inspect"],
-                )
+                transport_calls.assert_called_once()
+                self.assertNotIn("action", transport_calls.call_args.kwargs)
                 compile_helper.assert_not_called()
                 capture.assert_not_called()
 
@@ -1111,7 +1272,7 @@ class Row5CapturePlayTests(unittest.TestCase):
 
             def inspect(*_args, **kwargs):
                 calls.append("transport")
-                self.assertEqual(kwargs["action"], "inspect")
+                self.assertNotIn("action", kwargs)
                 return transport
 
             def inspect_sync(*_args, **_kwargs):
@@ -1661,14 +1822,15 @@ class Row5CapturePlayTests(unittest.TestCase):
                     def run_transport(
                         _pid,
                         *,
-                        action,
+                        action=None,
                         _set_path=set_path,
                         _transport_actions=transport_actions,
                         _events=events,
                         **_kwargs,
                     ):
-                        _transport_actions.append(action)
-                        if action == "inspect":
+                        selected_action = action or "inspect"
+                        _transport_actions.append(selected_action)
+                        if selected_action == "inspect":
                             return row5_transport_inspection(_set_path)
                         _events.append("play")
                         self.assertEqual(action, "play")

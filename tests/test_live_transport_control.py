@@ -181,6 +181,47 @@ def transport_report(path, action, *, seconds=None, status="complete"):
 
 
 class LiveTransportControlTests(unittest.TestCase):
+    def test_explicit_read_or_mutate_action_still_requires_execute(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            cases = (
+                ("inspect", {}),
+                (
+                    "play",
+                    {
+                        "play_for_seconds": 1,
+                        "expected_count": 1,
+                        "receipt_path": root / "play.json",
+                    },
+                ),
+            )
+            for action, options in cases:
+                with self.subTest(action=action):
+                    with (
+                        patch(
+                            "codex_devtools.live_transport_control.platform.system",
+                            return_value="Darwin",
+                        ),
+                        patch(
+                            "codex_devtools.live_transport_control._cached_inspection_helper"
+                        ) as cache_helper,
+                        patch(
+                            "codex_devtools.live_transport_control.subprocess.run"
+                        ) as native_run,
+                        self.assertRaisesRegex(ValueError, "explicit --execute"),
+                    ):
+                        run_live_transport(
+                            PID,
+                            expected_bundle_id=BUNDLE,
+                            set_path=set_path,
+                            action=action,
+                            **options,
+                        )
+                    cache_helper.assert_not_called()
+                    native_run.assert_not_called()
+
     def test_pending_ack_requires_exact_launch_ready_attempt_and_inode(self):
         attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
