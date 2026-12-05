@@ -271,35 +271,89 @@ def assess_one_case_timing(
     play_note_releases = 0
     raw_note_events = []
     parsed_note_events = []
+    packet_messages_assessable = True
+    packet_message_errors = []
     for packet_index, packet in enumerate(observed_packets):
         raw = packet.get("bytes") if isinstance(packet, dict) else None
-        if not isinstance(raw, list) or len(raw) != 3:
-            continue
-        status_byte, pitch, velocity = raw
-        if not (
-            all(type(value) is int and 0 <= value <= 255 for value in raw)
-            and status_byte < 0xF0
-            and status_byte & 0xF0 in (0x80, 0x90)
-            and pitch <= 127
-            and velocity <= 127
+        if (
+            not isinstance(raw, list)
+            or not raw
+            or any(type(value) is not int or not 0 <= value <= 255 for value in raw)
         ):
+            packet_messages_assessable = False
+            packet_message_errors.append(
+                {
+                    "sequence": packet.get("sequence")
+                    if isinstance(packet, dict)
+                    else None,
+                    "reason": "raw packet bytes are missing or invalid",
+                }
+            )
             continue
-        identity = (status_byte & 0x0F, pitch)
-        is_on = status_byte & 0xF0 == 0x90 and velocity != 0
         timestamp = packet.get("observedMonotonicNanoseconds")
         sequence = packet.get("sequence")
-        parsed_note_events.append(
-            (
-                timestamp if type(timestamp) is int else -1,
-                sequence if type(sequence) is int else packet_index,
-                packet_index,
-                identity,
-                is_on,
-                timestamp,
-                packet,
-            )
-        )
-    for _, _, _, identity, is_on, timestamp, packet in sorted(parsed_note_events):
+        byte_offset = 0
+        while byte_offset < len(raw):
+            status_byte = raw[byte_offset]
+            if not 0x80 <= status_byte <= 0xEF:
+                packet_messages_assessable = False
+                packet_message_errors.append(
+                    {
+                        "sequence": sequence,
+                        "byte_offset": byte_offset,
+                        "reason": "system, running-status, or data byte is unsupported",
+                    }
+                )
+                break
+            message_length = 2 if status_byte & 0xF0 in (0xC0, 0xD0) else 3
+            message_end = byte_offset + message_length
+            if message_end > len(raw):
+                packet_messages_assessable = False
+                packet_message_errors.append(
+                    {
+                        "sequence": sequence,
+                        "byte_offset": byte_offset,
+                        "reason": "truncated channel-voice message",
+                    }
+                )
+                break
+            data = raw[byte_offset + 1 : message_end]
+            if any(value > 0x7F for value in data):
+                packet_messages_assessable = False
+                packet_message_errors.append(
+                    {
+                        "sequence": sequence,
+                        "byte_offset": byte_offset,
+                        "reason": "channel-voice data byte is outside the 7-bit range",
+                    }
+                )
+                break
+            status = status_byte & 0xF0
+            if status in (0x80, 0x90):
+                pitch, velocity = data
+                identity = (status_byte & 0x0F, pitch)
+                is_on = status == 0x90 and velocity != 0
+                parsed_note_events.append(
+                    (
+                        packet_index,
+                        byte_offset,
+                        identity,
+                        is_on,
+                        timestamp,
+                        sequence,
+                        packet.get("sourceUniqueID"),
+                    )
+                )
+            byte_offset = message_end
+    for (
+        _,
+        byte_offset,
+        identity,
+        is_on,
+        timestamp,
+        sequence,
+        event_source_uid,
+    ) in parsed_note_events:
         if is_on:
             note_debt[identity] = note_debt.get(identity, 0) + 1
             note_ons += 1
@@ -318,15 +372,24 @@ def assess_one_case_timing(
                     play_note_releases += 1
         raw_note_events.append(
             {
-                "sequence": packet.get("sequence"),
+                "sequence": sequence,
+                "byte_offset": byte_offset,
+                "source_unique_id": event_source_uid,
+                "observed_monotonic_nanoseconds": timestamp,
                 "channel": identity[0] + 1,
-                "pitch": pitch,
+                "pitch": identity[1],
                 "kind": kind,
             }
         )
-    raw_releases = note_ons > 0 and note_offs > 0 and not any(note_debt.values())
+    raw_releases = (
+        packet_messages_assessable
+        and note_ons > 0
+        and note_offs > 0
+        and not any(note_debt.values())
+    )
     play_note_release = (
-        play_note_ons > 0
+        packet_messages_assessable
+        and play_note_ons > 0
         and play_note_releases > 0
         and not any(play_note_debt.values())
     )
@@ -406,6 +469,8 @@ def assess_one_case_timing(
         "source_uid_matches": source_matches,
         "packet_timestamps_in_capture_window": packet_timestamps_valid,
         "packet_count": len(observed_packets),
+        "packet_messages_assessable": packet_messages_assessable,
+        "packet_message_errors": packet_message_errors,
         "packets_during_play": len(play_packets),
         "ready_observed": True,
         "play_overlap": {

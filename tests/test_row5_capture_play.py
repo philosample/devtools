@@ -78,6 +78,130 @@ from codex_devtools.row5_capture_play import capture_stock_random
 
 
 class Row5CapturePlayTests(unittest.TestCase):
+    def test_timing_decodes_coalesced_messages_and_refuses_unassessable_bytes(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 5,
+                        "bytes": [
+                            0x90,
+                            60,
+                            100,
+                            0x80,
+                            60,
+                            0,
+                            0x90,
+                            67,
+                            100,
+                            0x90,
+                            67,
+                            0,
+                            0xB0,
+                            1,
+                            64,
+                        ],
+                    }
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        args = {
+            "pid": PID,
+            "bundle_id": BUNDLE,
+            "set_path": set_path,
+            "source_uid": 7123,
+        }
+
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["status"], "passed")
+        self.assertTrue(timing["packet_messages_assessable"])
+        self.assertEqual(timing["raw_releases"]["note_on_count"], 2)
+        self.assertEqual(timing["raw_releases"]["note_off_count"], 2)
+        self.assertEqual(
+            [event["pitch"] for event in timing["raw_releases"]["events"]],
+            [60, 60, 67, 67],
+        )
+        self.assertEqual(
+            [event["kind"] for event in timing["raw_releases"]["events"]],
+            ["note_on", "note_off", "note_on", "note_off"],
+        )
+        self.assertEqual(
+            [event["byte_offset"] for event in timing["raw_releases"]["events"]],
+            [0, 3, 6, 9],
+        )
+        self.assertTrue(
+            all(
+                event["sequence"] == 5
+                and event["source_unique_id"] == 7123
+                and event["observed_monotonic_nanoseconds"] == 12 * billion
+                for event in timing["raw_releases"]["events"]
+            )
+        )
+
+        # A coalesced payload containing extra unmatched notes must not be
+        # discarded as if no note activity occurred.
+        capture["native"]["packets"] = [
+            {
+                "sourceUniqueID": 7123,
+                "observedMonotonicNanoseconds": 12 * billion,
+                "sequence": 5,
+                "bytes": [0x90, 64, 100, 0x90, 67, 100],
+            }
+        ]
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["status"], "failed")
+        self.assertFalse(timing["raw_releases"]["zero_note_debt"])
+        self.assertEqual(
+            [event["pitch"] for event in timing["raw_releases"]["events"]],
+            [64, 67],
+        )
+
+        for malformed in ([0x90, 60], [0x90, 60, 100, 0x80], [0xF0, 1, 0xF7]):
+            with self.subTest(malformed=malformed):
+                capture["native"]["packets"] = [
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 5,
+                        "bytes": malformed,
+                    }
+                ]
+                timing = assess_one_case_timing(ready, capture, transport, **args)
+                self.assertEqual(timing["status"], "failed")
+                self.assertFalse(timing["packet_messages_assessable"])
+                self.assertFalse(timing["play_note_release"]["passed"])
+                self.assertTrue(timing["packet_message_errors"])
+
     def test_transport_and_capture_sources_share_uptime_clock_and_real_boundaries(self):
         root = Path(__file__).resolve().parents[1] / "codex_devtools"
         transport = (root / "live_transport.swift").read_text(encoding="utf-8")
