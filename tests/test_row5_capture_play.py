@@ -1108,6 +1108,97 @@ class Row5CapturePlayTests(unittest.TestCase):
             ]
         )
 
+    def test_timing_requires_note_on_during_play_and_matching_release(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 10_500_000_000,
+                        "sequence": 0,
+                        "bytes": [0x99, 60, 100],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 1,
+                        "bytes": [0xB9, 1, 64],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 14 * billion,
+                        "sequence": 2,
+                        "bytes": [0x89, 60, 0],
+                    },
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        args = {
+            "pid": PID,
+            "bundle_id": BUNDLE,
+            "set_path": set_path,
+            "source_uid": 7123,
+        }
+
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["raw_releases"]["passed"], True)
+        self.assertEqual(timing["play_overlap"]["status"], "missing")
+        self.assertEqual(timing["play_note_release"]["passed"], False)
+        self.assertEqual(timing["status"], "failed")
+
+        capture["native"]["packets"] = [
+            {
+                "sourceUniqueID": 7123,
+                "observedMonotonicNanoseconds": 12 * billion,
+                "sequence": 0,
+                "bytes": [0x99, 60, 100],
+            },
+            {
+                "sourceUniqueID": 7123,
+                "observedMonotonicNanoseconds": 14 * billion,
+                "sequence": 1,
+                "bytes": [0x99, 60, 0],
+            },
+        ]
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["status"], "passed")
+        self.assertEqual(timing["play_note_release"]["matched_release_count"], 1)
+
+        for mismatched_release in ([0x88, 60, 0], [0x99, 61, 0]):
+            with self.subTest(mismatched_release=mismatched_release):
+                capture["native"]["packets"][1]["bytes"] = mismatched_release
+                timing = assess_one_case_timing(ready, capture, transport, **args)
+                self.assertEqual(timing["play_note_release"]["passed"], False)
+                self.assertEqual(timing["status"], "failed")
+
     def test_production_swift_deadline_accepts_on_time_and_refuses_expired_start(self):
         swiftc = shutil.which("swiftc")
         if swiftc is None:

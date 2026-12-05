@@ -264,10 +264,14 @@ def assess_one_case_timing(
         and play_press <= packet["observedMonotonicNanoseconds"] < stop_press
     ]
     note_debt: dict[tuple[int, int], int] = {}
+    play_note_debt: dict[tuple[int, int], int] = {}
     note_ons = 0
     note_offs = 0
+    play_note_ons = 0
+    play_note_releases = 0
     raw_note_events = []
-    for packet in observed_packets:
+    parsed_note_events = []
+    for packet_index, packet in enumerate(observed_packets):
         raw = packet.get("bytes") if isinstance(packet, dict) else None
         if not isinstance(raw, list) or len(raw) != 3:
             continue
@@ -282,14 +286,36 @@ def assess_one_case_timing(
             continue
         identity = (status_byte & 0x0F, pitch)
         is_on = status_byte & 0xF0 == 0x90 and velocity != 0
+        timestamp = packet.get("observedMonotonicNanoseconds")
+        sequence = packet.get("sequence")
+        parsed_note_events.append(
+            (
+                timestamp if type(timestamp) is int else -1,
+                sequence if type(sequence) is int else packet_index,
+                packet_index,
+                identity,
+                is_on,
+                timestamp,
+                packet,
+            )
+        )
+    for _, _, _, identity, is_on, timestamp, packet in sorted(parsed_note_events):
         if is_on:
             note_debt[identity] = note_debt.get(identity, 0) + 1
             note_ons += 1
             kind = "note_on"
+            if type(timestamp) is int and play_press <= timestamp < stop_press:
+                play_note_debt[identity] = play_note_debt.get(identity, 0) + 1
+                play_note_ons += 1
         else:
             note_debt[identity] = max(0, note_debt.get(identity, 0) - 1)
             note_offs += 1
             kind = "note_off"
+            if type(timestamp) is int and timestamp <= capture_end:
+                pending_play_notes = play_note_debt.get(identity, 0)
+                if pending_play_notes:
+                    play_note_debt[identity] = pending_play_notes - 1
+                    play_note_releases += 1
         raw_note_events.append(
             {
                 "sequence": packet.get("sequence"),
@@ -299,6 +325,11 @@ def assess_one_case_timing(
             }
         )
     raw_releases = note_ons > 0 and note_offs > 0 and not any(note_debt.values())
+    play_note_release = (
+        play_note_ons > 0
+        and play_note_releases > 0
+        and not any(play_note_debt.values())
+    )
     same_clock = (
         ready.get("clock_id") == MONOTONIC_CLOCK_ID
         and isinstance(native, dict)
@@ -351,6 +382,7 @@ def assess_one_case_timing(
         and packet_timestamps_valid
         and bool(play_packets)
         and raw_releases
+        and play_note_release
         and same_clock
         and semantic
         and position_matches
@@ -377,8 +409,15 @@ def assess_one_case_timing(
         "packets_during_play": len(play_packets),
         "ready_observed": True,
         "play_overlap": {
-            "status": "observed" if play_packets else "missing",
+            "status": "observed" if play_note_ons else "missing",
             "packet_count": len(play_packets),
+            "positive_note_on_count": play_note_ons,
+        },
+        "play_note_release": {
+            "positive_note_on_count": play_note_ons,
+            "matched_release_count": play_note_releases,
+            "all_play_note_debt_released": not any(play_note_debt.values()),
+            "passed": play_note_release,
         },
         "raw_releases": {
             "note_on_count": note_ons,
