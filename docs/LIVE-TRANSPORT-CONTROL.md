@@ -35,6 +35,24 @@ each `inspect` still starts a fresh native process and validates its current
 PID, bundle, exact Set URL, and receipt. Play, Stop, focus-window, and
 position-window continue compiling into a fresh temporary directory each time.
 
+After matching the exact Set window by `AXDocument`, transport-control identity
+uses a separate breadth-first bound of 2,048 visited AX rows and depth 32. The
+element count is after CFHash deduplication, matching the existing snapshot row
+count convention; raw child references are also checked against the pending
+queue budget before they are added. The matcher requires one complete
+role/description/identifier match for each transport control, refuses duplicate
+or unreadable candidates, and skips description reads only for known title-bar
+button subroles that do not expose descriptions or identifiers.
+The Settings and Arrangement scans retain the shared 1,500-element, depth-12
+bound. The larger identity bound is limited to that one exact Set window; it
+does not turn an over-limit or incomplete tree into a partial observation. A
+complete exact-title snapshot of one grouped Live Set recorded 1,810 rows at
+observed depth 7 under a depth-32 limit, which motivates this bounded ceiling.
+This is evidence for that snapshot only; the native helper does not consume the
+snapshot's rows. Other Sets may expose larger trees and will still be refused
+at either bound. Each AX message retains its two-second timeout, and the Python
+caller retains its 240-second native-helper timeout.
+
 Play requires exactly the independently supplied number of output
 Sync controls to be readable and all off in that inspection. The helper checks
 the fresh baseline age and re-reads the complete, bounded Settings tree before

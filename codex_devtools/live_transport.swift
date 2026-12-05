@@ -9,6 +9,11 @@ import Foundation
 let maxWindows = 64
 let maxElements = 1500
 let maxDepth = 12
+// The exact Set window transport scan is separate from Settings and Arrangement
+// scans. One complete grouped Set snapshot recorded 1,810 visited rows after
+// the same CFHash dedup used by this traversal; keep this ceiling explicit.
+let maxTransportIdentityElements = 2048
+let maxTransportIdentityDepth = 32
 let outputSuffix = ": MIDI Output: Sync"
 let receiptFormat = "codex-devtools-live-transport-receipt-v1"
 let transportClockID = "devtools.macos.dispatch-time.uptime-ns/v1"
@@ -406,6 +411,17 @@ func optionalString(_ element: AXUIElement, _ attribute: String) -> String? {
     (try? axValue(element, attribute)) as? String
 }
 
+func optionalStringForIdentity(_ element: AXUIElement, _ attribute: String) throws -> String? {
+    guard let raw = try axValue(element, attribute) else { return nil }
+    guard let value = raw as? String else {
+        throw TransportFailure(
+            phase: phase,
+            message: "AX identity attribute is not a string: \(attribute)"
+        )
+    }
+    return value
+}
+
 func children(_ element: AXUIElement) throws -> [AXUIElement] {
     guard let raw = try axValue(element, kAXChildrenAttribute as String) else { return [] }
     guard let result = raw as? [AXUIElement] else {
@@ -414,7 +430,14 @@ func children(_ element: AXUIElement) throws -> [AXUIElement] {
     return result
 }
 
-func elementTree(_ roots: [AXUIElement]) throws -> [AXUIElement] {
+func elementTree(
+    _ roots: [AXUIElement],
+    maximumElements: Int = maxElements,
+    maximumDepth: Int = maxDepth
+) throws -> [AXUIElement] {
+    guard maximumElements > 0, maximumDepth >= 0 else {
+        throw TransportFailure(phase: phase, message: "AX tree bounds are invalid")
+    }
     var queue = roots.map { ($0, 0) }
     var output: [AXUIElement] = []
     var seen = Set<CFHashCode>()
@@ -422,10 +445,10 @@ func elementTree(_ roots: [AXUIElement]) throws -> [AXUIElement] {
         let (element, depth) = queue.removeFirst()
         guard seen.insert(CFHash(element)).inserted else { continue }
         output.append(element)
-        try require(output.count <= maxElements, "AX tree exceeds element bound")
+        try require(output.count <= maximumElements, "AX tree exceeds element bound")
         let nested = try children(element)
-        if depth < maxDepth {
-            if output.count + queue.count + nested.count > maxElements {
+        if depth < maximumDepth {
+            if output.count + queue.count + nested.count > maximumElements {
                 throw TransportFailure(phase: phase, message: "AX tree would exceed element bound")
             }
             queue.append(contentsOf: nested.map { ($0, depth + 1) })
@@ -507,16 +530,64 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
         "Arrangement Record": "Transport.GlobalRecord",
         "Session Record": "Transport.SessionRecord",
     ]
-    let tree = try elementTree([window])
+    let tree = try elementTree(
+        [window],
+        maximumElements: maxTransportIdentityElements,
+        maximumDepth: maxTransportIdentityDepth
+    )
+    let namesByIdentifier = Dictionary(
+        uniqueKeysWithValues: identifiers.map { ($0.value, $0.key) }
+    )
     var found: [String: Control] = [:]
     for element in tree {
-        let desc = optionalString(element, kAXDescriptionAttribute as String) ?? ""
-        guard let expectedID = identifiers[desc] else { continue }
-        let expectedRole = desc == "Stop" ? (kAXButtonRole as String) : (kAXCheckBoxRole as String)
-        guard try role(element) == expectedRole,
-              optionalString(element, "AXIdentifier") == expectedID else {
-            throw TransportFailure(phase: phase, message: "transport control role or identity mismatch: \(desc)")
+        let elementRole = try role(element)
+        guard elementRole == (kAXButtonRole as String) || elementRole == (kAXCheckBoxRole as String) else {
+            continue
         }
+        let identifier = try optionalStringForIdentity(element, "AXIdentifier")
+        let desc: String?
+        if identifier == nil {
+            let subrole = optionalString(element, kAXSubroleAttribute as String)
+            let isUnidentifiedTitleBarButton = elementRole == (kAXButtonRole as String)
+                && ["AXCloseButton", "AXMinimizeButton", "AXFullScreenButton"].contains(subrole)
+            if isUnidentifiedTitleBarButton {
+                // Live's title-bar buttons expose neither ID nor description.
+                desc = optionalString(element, kAXDescriptionAttribute as String)
+            } else {
+                desc = try optionalStringForIdentity(element, kAXDescriptionAttribute as String)
+            }
+        } else {
+            desc = try optionalStringForIdentity(element, kAXDescriptionAttribute as String)
+        }
+        let expectedName = identifier.flatMap { namesByIdentifier[$0] }
+        if let desc {
+            if let expectedID = identifiers[desc] {
+                let expectedRole = desc == "Stop"
+                    ? (kAXButtonRole as String)
+                    : (kAXCheckBoxRole as String)
+                guard identifier == expectedID, elementRole == expectedRole else {
+                    throw TransportFailure(
+                        phase: phase,
+                        message: "transport control role or identity mismatch: \(desc)"
+                    )
+                }
+            } else if let expectedName {
+                throw TransportFailure(
+                    phase: phase,
+                    message: "transport control role or identity mismatch: \(expectedName)"
+                )
+            } else {
+                continue
+            }
+        } else if let expectedName {
+            throw TransportFailure(
+                phase: phase,
+                message: "transport control role or identity mismatch: \(expectedName)"
+            )
+        } else {
+            continue
+        }
+        guard let desc else { throw TransportFailure(phase: phase, message: "transport control identity is incomplete") }
         guard found[desc] == nil else {
             throw TransportFailure(phase: phase, message: "duplicate exact transport control: \(desc)")
         }

@@ -1,4 +1,6 @@
 import hashlib
+import json
+import subprocess
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -213,6 +215,107 @@ class LiveTrackRouteTests(unittest.TestCase):
         self.assertEqual(native_run.call_count, 2)
         self.assertEqual(cached_helper.call_count, 2)
         self.assertEqual(read_snapshot.call_count, 2)
+
+    def test_ordinary_caller_accepts_complete_1810_element_grouped_snapshot(self):
+        with TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline large route fixture")
+            snapshots = [_snapshot(set_path), _snapshot(set_path)]
+            for snapshot in snapshots:
+                elements = snapshot["trees"][0]["elements"]
+                elements.insert(
+                    0,
+                    {
+                        "index": 0,
+                        "depth": 0,
+                        "role": "AXWindow",
+                        "title": SET_TITLE,
+                        "identifier": "Live.SetWindow",
+                    },
+                )
+                for element in elements[1:]:
+                    if element.get("identifier", "").endswith(".Mixer"):
+                        element["parent_index"] = 0
+                        element["depth"] = 1
+                    elif element.get("identifier", "").endswith(
+                        (".OutputType", ".OutputChannel")
+                    ):
+                        element["depth"] = 2
+                parents = [0]
+                next_index = 1000
+                for depth, count in enumerate((4, 16, 64, 256, 512, 512, 439), start=1):
+                    level = []
+                    for row in range(count):
+                        index = next_index
+                        next_index += 1
+                        parent_index = parents[row % len(parents)]
+                        elements.append(
+                            {
+                                "index": index,
+                                "parent_index": parent_index,
+                                "depth": depth,
+                                "role": "AXGroup",
+                                "identifier": f"Live.Group[{index}]",
+                            }
+                        )
+                        level.append(index)
+                    parents = level
+                self.assertEqual(len(elements), 1810)
+                snapshot["bounds"].update(
+                    {"max_elements": 2048, "max_depth": 32, "truncated": False}
+                )
+            native_actions = []
+
+            def run_native(command, **_kwargs):
+                action_index = command.index("--action")
+                action = command[action_index + 1]
+                native_actions.append(action)
+                self.assertEqual(action, "inspect")
+                self.assertNotIn("--execute", command)
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(_transport(set_path)), ""
+                )
+
+            with (
+                patch(
+                    "codex_devtools.live_transport_control.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.live_transport_control._cached_inspection_helper",
+                    return_value=root / "fake-live-transport",
+                ) as cached_helper,
+                patch(
+                    "codex_devtools.live_transport_control.subprocess.run",
+                    side_effect=run_native,
+                ) as native_run,
+                patch(
+                    "codex_devtools.live_track_route.ax_snapshot.snapshot",
+                    side_effect=snapshots,
+                ) as read_snapshot,
+            ):
+                result = observe_live_track_output_route(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    expected_track_name=TRACK,
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                )
+
+        self.assertEqual(result["output_type"], "IAC Driver (Studio Capture)")
+        self.assertEqual(result["output_channel"], "Ch. 10")
+        self.assertEqual(native_actions, ["inspect", "inspect"])
+        self.assertEqual(native_run.call_count, 2)
+        self.assertEqual(cached_helper.call_count, 2)
+        self.assertEqual(read_snapshot.call_count, 2)
+        self.assertTrue(
+            all(
+                call.kwargs["max_elements"] == 2048
+                for call in read_snapshot.call_args_list
+            )
+        )
 
     def test_refuses_other_track_and_wrong_expected_route(self):
         with TemporaryDirectory(dir="/private/tmp") as temporary:
