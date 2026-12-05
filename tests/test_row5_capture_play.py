@@ -95,6 +95,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "packets": [
                     {
                         "sourceUniqueID": 7123,
+                        "coreMIDITimestamp": 500,
                         "observedMonotonicNanoseconds": 12 * billion,
                         "sequence": 5,
                         "bytes": [
@@ -164,6 +165,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 event["sequence"] == 5
                 and event["source_unique_id"] == 7123
                 and event["observed_monotonic_nanoseconds"] == 12 * billion
+                and event["core_midi_timestamp"] == 500
                 for event in timing["raw_releases"]["events"]
             )
         )
@@ -173,6 +175,7 @@ class Row5CapturePlayTests(unittest.TestCase):
         capture["native"]["packets"] = [
             {
                 "sourceUniqueID": 7123,
+                "coreMIDITimestamp": 501,
                 "observedMonotonicNanoseconds": 12 * billion,
                 "sequence": 5,
                 "bytes": [0x90, 64, 100, 0x90, 67, 100],
@@ -191,6 +194,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 capture["native"]["packets"] = [
                     {
                         "sourceUniqueID": 7123,
+                        "coreMIDITimestamp": 502,
                         "observedMonotonicNanoseconds": 12 * billion,
                         "sequence": 5,
                         "bytes": malformed,
@@ -201,6 +205,80 @@ class Row5CapturePlayTests(unittest.TestCase):
                 self.assertFalse(timing["packet_messages_assessable"])
                 self.assertFalse(timing["play_note_release"]["passed"])
                 self.assertTrue(timing["packet_message_errors"])
+
+    def test_timing_refuses_cross_packet_note_order_without_strict_coremidi_time(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        args = {
+            "pid": PID,
+            "bundle_id": BUNDLE,
+            "set_path": set_path,
+            "source_uid": 7123,
+        }
+
+        def assess(core_timestamps):
+            packets = [
+                {
+                    "sourceUniqueID": 7123,
+                    "observedMonotonicNanoseconds": 12 * billion,
+                    "sequence": index,
+                    "bytes": raw,
+                }
+                for index, raw in enumerate(([0x90, 60, 100], [0x80, 60, 0]))
+            ]
+            for packet, timestamp in zip(packets, core_timestamps, strict=True):
+                if timestamp is not None:
+                    packet["coreMIDITimestamp"] = timestamp
+            capture = {
+                "native": {
+                    "clock_id": MONOTONIC_CLOCK_ID,
+                    "startedMonotonicNanoseconds": 9 * billion,
+                    "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                    "packets": packets,
+                }
+            }
+            return assess_one_case_timing(ready, capture, transport, **args)
+
+        for case, timestamps in (
+            ("inverted", (200, 100)),
+            ("equal-across-packets", (200, 200)),
+            ("zero-sentinel", (0, 100)),
+            ("missing", (100, None)),
+        ):
+            with self.subTest(case=case):
+                timing = assess(timestamps)
+                self.assertEqual(timing["status"], "failed")
+                self.assertFalse(timing["note_event_order_assessable"])
+                self.assertTrue(timing["note_event_order_errors"])
+                self.assertFalse(timing["raw_releases"]["passed"])
+                self.assertFalse(timing["raw_releases"]["zero_note_debt"])
+                self.assertFalse(timing["play_note_release"]["passed"])
+                self.assertFalse(
+                    timing["play_note_release"]["all_play_note_debt_released"]
+                )
 
     def test_transport_and_capture_sources_share_uptime_clock_and_real_boundaries(self):
         root = Path(__file__).resolve().parents[1] / "codex_devtools"
@@ -1150,12 +1228,14 @@ class Row5CapturePlayTests(unittest.TestCase):
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 11 * billion + 5,
                         "sequence": 0,
+                        "coreMIDITimestamp": 100,
                         "bytes": [0x90, 60, 100],
                     },
                     {
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 12 * billion,
                         "sequence": 1,
+                        "coreMIDITimestamp": 200,
                         "bytes": [0x80, 60, 0],
                     },
                 ],
@@ -1251,18 +1331,21 @@ class Row5CapturePlayTests(unittest.TestCase):
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 10_500_000_000,
                         "sequence": 0,
+                        "coreMIDITimestamp": 100,
                         "bytes": [0x99, 60, 100],
                     },
                     {
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 12 * billion,
                         "sequence": 1,
+                        "coreMIDITimestamp": 150,
                         "bytes": [0xB9, 1, 64],
                     },
                     {
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 14 * billion,
                         "sequence": 2,
+                        "coreMIDITimestamp": 200,
                         "bytes": [0x89, 60, 0],
                     },
                 ],
@@ -1303,12 +1386,14 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "sourceUniqueID": 7123,
                 "observedMonotonicNanoseconds": 12 * billion,
                 "sequence": 0,
+                "coreMIDITimestamp": 300,
                 "bytes": [0x99, 60, 100],
             },
             {
                 "sourceUniqueID": 7123,
                 "observedMonotonicNanoseconds": 14 * billion,
                 "sequence": 1,
+                "coreMIDITimestamp": 400,
                 "bytes": [0x99, 60, 0],
             },
         ]

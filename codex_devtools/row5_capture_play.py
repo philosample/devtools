@@ -273,6 +273,9 @@ def assess_one_case_timing(
     parsed_note_events = []
     packet_messages_assessable = True
     packet_message_errors = []
+    note_event_order_assessable = True
+    note_event_order_errors = []
+    previous_note_packet_core_timestamp = None
     for packet_index, packet in enumerate(observed_packets):
         raw = packet.get("bytes") if isinstance(packet, dict) else None
         if (
@@ -291,8 +294,10 @@ def assess_one_case_timing(
             )
             continue
         timestamp = packet.get("observedMonotonicNanoseconds")
+        core_timestamp = packet.get("coreMIDITimestamp")
         sequence = packet.get("sequence")
         byte_offset = 0
+        packet_has_note_events = False
         while byte_offset < len(raw):
             status_byte = raw[byte_offset]
             if not 0x80 <= status_byte <= 0xEF:
@@ -330,6 +335,7 @@ def assess_one_case_timing(
                 break
             status = status_byte & 0xF0
             if status in (0x80, 0x90):
+                packet_has_note_events = True
                 pitch, velocity = data
                 identity = (status_byte & 0x0F, pitch)
                 is_on = status == 0x90 and velocity != 0
@@ -340,17 +346,48 @@ def assess_one_case_timing(
                         identity,
                         is_on,
                         timestamp,
+                        core_timestamp,
                         sequence,
                         packet.get("sourceUniqueID"),
                     )
                 )
             byte_offset = message_end
+        if packet_has_note_events:
+            # Compare only CoreMIDI host ticks here. Do not compare them with
+            # the separately sampled monotonic-nanosecond callback times.
+            # Zero means "now", not an ordered numeric event timestamp.
+            if type(core_timestamp) is not int or core_timestamp <= 0:
+                note_event_order_assessable = False
+                note_event_order_errors.append(
+                    {
+                        "sequence": sequence,
+                        "core_midi_timestamp": core_timestamp,
+                        "reason": "note packet has zero or unavailable CoreMIDI event time",
+                    }
+                )
+                previous_note_packet_core_timestamp = None
+            elif previous_note_packet_core_timestamp is None:
+                previous_note_packet_core_timestamp = core_timestamp
+            elif core_timestamp <= previous_note_packet_core_timestamp:
+                note_event_order_assessable = False
+                note_event_order_errors.append(
+                    {
+                        "sequence": sequence,
+                        "core_midi_timestamp": core_timestamp,
+                        "previous_core_midi_timestamp": previous_note_packet_core_timestamp,
+                        "reason": "distinct note packets do not have strictly increasing CoreMIDI event times",
+                    }
+                )
+                previous_note_packet_core_timestamp = core_timestamp
+            else:
+                previous_note_packet_core_timestamp = core_timestamp
     for (
         _,
         byte_offset,
         identity,
         is_on,
         timestamp,
+        core_timestamp,
         sequence,
         event_source_uid,
     ) in parsed_note_events:
@@ -376,6 +413,7 @@ def assess_one_case_timing(
                 "byte_offset": byte_offset,
                 "source_unique_id": event_source_uid,
                 "observed_monotonic_nanoseconds": timestamp,
+                "core_midi_timestamp": core_timestamp,
                 "channel": identity[0] + 1,
                 "pitch": identity[1],
                 "kind": kind,
@@ -383,12 +421,14 @@ def assess_one_case_timing(
         )
     raw_releases = (
         packet_messages_assessable
+        and note_event_order_assessable
         and note_ons > 0
         and note_offs > 0
         and not any(note_debt.values())
     )
     play_note_release = (
         packet_messages_assessable
+        and note_event_order_assessable
         and play_note_ons > 0
         and play_note_releases > 0
         and not any(play_note_debt.values())
@@ -471,6 +511,8 @@ def assess_one_case_timing(
         "packet_count": len(observed_packets),
         "packet_messages_assessable": packet_messages_assessable,
         "packet_message_errors": packet_message_errors,
+        "note_event_order_assessable": note_event_order_assessable,
+        "note_event_order_errors": note_event_order_errors,
         "packets_during_play": len(play_packets),
         "ready_observed": True,
         "play_overlap": {
@@ -481,13 +523,15 @@ def assess_one_case_timing(
         "play_note_release": {
             "positive_note_on_count": play_note_ons,
             "matched_release_count": play_note_releases,
-            "all_play_note_debt_released": not any(play_note_debt.values()),
+            "all_play_note_debt_released": note_event_order_assessable
+            and not any(play_note_debt.values()),
             "passed": play_note_release,
         },
         "raw_releases": {
             "note_on_count": note_ons,
             "note_off_count": note_offs,
-            "zero_note_debt": not any(note_debt.values()),
+            "zero_note_debt": note_event_order_assessable
+            and not any(note_debt.values()),
             "passed": raw_releases,
             "events": raw_note_events,
         },
