@@ -729,7 +729,8 @@ def _capture_profile(
     if type(expected_output_count) is not int or not 1 <= expected_output_count <= 128:
         raise ValueError("expected output count must be between 1 and 128")
     preflight = None
-    if profile_name == "one-case-preflight":
+    requires_preflight = profile_name in {"row5-stock-random", "one-case-preflight"}
+    if requires_preflight:
         if (
             type(expected_input_count) is not int
             or not 1 <= expected_input_count <= 128
@@ -750,10 +751,15 @@ def _capture_profile(
             preflight_error = None
         if preflight_error is not None:
             return {
-                "format": "codex-devtools-capture-play-v1",
+                "format": (
+                    "codex-devtools-row5-capture-play-v1"
+                    if profile_name == "row5-stock-random"
+                    else "codex-devtools-capture-play-v1"
+                ),
                 "status": "refused",
                 "attempt_id": attempt_id,
                 "phase": "pre-listener-preflight",
+                "profile": {"name": profile_name, **profile},
                 "error": preflight_error,
                 "capture": None,
                 "transport_outcome": {"status": "not_attempted"},
@@ -775,10 +781,15 @@ def _capture_profile(
             )
         except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
             return {
-                "format": "codex-devtools-capture-play-v1",
+                "format": (
+                    "codex-devtools-row5-capture-play-v1"
+                    if profile_name == "row5-stock-random"
+                    else "codex-devtools-capture-play-v1"
+                ),
                 "status": "refused",
                 "attempt_id": attempt_id,
                 "phase": "pre-listener-preflight",
+                "profile": {"name": profile_name, **profile},
                 "error": str(error),
                 "capture": None,
                 "transport_outcome": {"status": "not_attempted"},
@@ -863,7 +874,7 @@ def _capture_profile(
                 "transport": None,
             }
 
-        if profile_name == "one-case-preflight":
+        if requires_preflight:
             try:
                 preflight = _preflight_capture_play(
                     pid=pid,
@@ -885,10 +896,15 @@ def _capture_profile(
                 subprocess.SubprocessError,
             ) as error:
                 return {
-                    "format": "codex-devtools-capture-play-v1",
+                    "format": (
+                        "codex-devtools-row5-capture-play-v1"
+                        if profile_name == "row5-stock-random"
+                        else "codex-devtools-capture-play-v1"
+                    ),
                     "status": "refused",
                     "attempt_id": attempt_id,
                     "phase": "pre-listener-preflight",
+                    "profile": {"name": profile_name, **profile},
                     "error": str(error),
                     "capture": None,
                     "transport_outcome": {"status": "not_attempted"},
@@ -1006,7 +1022,7 @@ def _capture_profile(
         if preflight is not None:
             result["preflight"] = preflight
         return result
-    return {
+    result = {
         "format": "codex-devtools-row5-capture-play-v1",
         "status": status,
         "attempt_id": attempt_id,
@@ -1020,6 +1036,9 @@ def _capture_profile(
         "capture": capture,
         "transport_outcome": outcome,
     }
+    if preflight is not None:
+        result["preflight"] = preflight
+    return result
 
 
 def capture_stock_random(**kwargs: object) -> dict:

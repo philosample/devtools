@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -71,6 +72,150 @@ def complete_play_report(set_path):
             "stop": {"attempted": True, "outcome": "known"},
         },
         "manual_inspection_required": False,
+    }
+
+
+def row5_route_snapshot(set_path, *, output_channel="Ch. 10"):
+    observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    elements = []
+    for view_index, view in enumerate(("SessionView", "ArrangementView")):
+        group_index = 10 + view_index * 10
+        group_id = f"{view}.Track[0].Mixer"
+        elements.extend(
+            [
+                {
+                    "index": group_index,
+                    "role": "AXGroup",
+                    "title": "fixture:row5-full-preflight:seed-anchor",
+                    "identifier": group_id,
+                },
+                {
+                    "index": group_index + 1,
+                    "parent_index": group_index,
+                    "role": "AXPopUpButton",
+                    "identifier": f"{group_id}.OutputType",
+                    "value": "IAC Driver (Studio Capture)",
+                },
+                {
+                    "index": group_index + 2,
+                    "parent_index": group_index,
+                    "role": "AXPopUpButton",
+                    "identifier": f"{group_id}.OutputChannel",
+                    "value": output_channel,
+                },
+            ]
+        )
+    return {
+        "format": "codex-devtools-ax-snapshot-v1",
+        "status": "observed",
+        "read_only": True,
+        "observed_at_utc": observed_at,
+        "target": {
+            "pid": PID,
+            "bundle_identifier": BUNDLE,
+            "launch_date": "2026-12-03T23:35:52.182Z",
+        },
+        "bounds": {
+            "truncated": False,
+            "windows_truncated": False,
+            "window_title_filter": set_path.stem,
+        },
+        "windows": [
+            {
+                "index": 3,
+                "title": set_path.stem,
+                "document": set_path.as_uri(),
+                "identity": "synthetic-row5-set-window-1",
+            }
+        ],
+        "trees": [{"window_index": 3, "elements": elements}],
+    }
+
+
+def row5_fixture_pin(set_path, snapshots):
+    normalized_snapshots = json.loads(json.dumps(snapshots))
+    for snapshot in normalized_snapshots:
+        snapshot["observed_at_utc"] = "<fresh-synthetic-time>"
+        snapshot["bounds"]["window_title_filter"] = "<set-stem>"
+        snapshot["windows"][0]["title"] = "<set-stem>"
+        snapshot["windows"][0]["document"] = "<set-uri>"
+    fixture = {
+        "set_bytes_sha256": hashlib.sha256(set_path.read_bytes()).hexdigest(),
+        "transport": {
+            "status": "observed",
+            "action": "inspect",
+            "read_only": True,
+            "set_url": "<set-uri>",
+            "target": {"pid": PID, "bundle_identifier": BUNDLE},
+            "transport": {
+                "play": 0,
+                "link": 0,
+                "arrangement_record": 0,
+                "session_record": 0,
+            },
+        },
+        "settings": {
+            "window": {"title": "Settings", "identity": "synthetic-settings-1"},
+            "expected_output_count": 18,
+            "output_sync_values": [0] * 18,
+            "expected_input_count": 12,
+            "input_route_name": "Mock Row5 Input",
+            "input_flags": {"Track": 0, "Sync": 0, "Remote Control": 0},
+        },
+        "source": {
+            "direction": "source",
+            "uniqueID": 7123,
+            "offline": False,
+            "name": "Mock Row5 Capture",
+            "displayName": "Mock Row5 Capture",
+        },
+        "track_name": "fixture:row5-full-preflight:seed-anchor",
+        "expected_source_name": "Mock Row5 Capture",
+        "source_unique_id": 7123,
+        "expected_route": {
+            "output_type": "IAC Driver (Studio Capture)",
+            "output_channel": "Ch. 10",
+        },
+        "ready": {
+            "event": "READY",
+            "schema": READY_SCHEMA,
+            "run_id": "f2044274-a741-4df0-94ed-7aa6490a66ef",
+            "source_uid": 7123,
+            "process_id": PID,
+            "connected": True,
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 9_000_000_000,
+        },
+        "listener_result": {"status": "captured"},
+        "play_result": {
+            "status": "complete",
+            "play_seconds": 16,
+            "capture_seconds": 28,
+            "tail_seconds": 5,
+            "margin_seconds": 3,
+            "actions": {"play": "known", "stop": "known"},
+        },
+        "ax_snapshots": normalized_snapshots,
+    }
+    return hashlib.sha256(
+        json.dumps(fixture, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def row5_transport_inspection(set_path):
+    return {
+        "status": "observed",
+        "action": "inspect",
+        "read_only": True,
+        "target": {"pid": PID, "bundle_identifier": BUNDLE},
+        "set_url": set_path.as_uri(),
+        "set_window_title": set_path.stem,
+        "transport": {
+            "play": 0,
+            "link": 0,
+            "arrangement_record": 0,
+            "session_record": 0,
+        },
     }
 
 
@@ -617,7 +762,7 @@ class Row5CapturePlayTests(unittest.TestCase):
         )
 
     def test_pre_listener_failure_refuses_without_starting_listener_or_play(self):
-        from codex_devtools.row5_capture_play import capture_one_case_preflight
+        from codex_devtools.row5_capture_play import capture_stock_random
 
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)
@@ -695,7 +840,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                     "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
                 ) as compile_helper,
             ):
-                result = capture_one_case_preflight(
+                result = capture_stock_random(
                     pid=PID,
                     expected_bundle_id=BUNDLE,
                     set_path=set_path,
@@ -725,8 +870,156 @@ class Row5CapturePlayTests(unittest.TestCase):
             action="inspect",
         )
 
+    def test_ordinary_row5_wrong_set_pane_route_and_bounded_reads_refuse_before_io(
+        self,
+    ):
+        scenarios = (
+            "wrong Set",
+            "absent MIDI Settings pane",
+            "wrong named route",
+            "bounded Settings read failure",
+            "stale route read",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+                    root = Path(temporary)
+                    set_path = root / "case.als"
+                    set_path.write_bytes(b"offline Set fixture")
+                    settings = {"title": "Settings", "identity": "window-123"}
+                    transport = {
+                        "status": "observed",
+                        "action": "inspect",
+                        "read_only": True,
+                        "set_url": (
+                            "file:///wrong.als"
+                            if scenario == "wrong Set"
+                            else set_path.as_uri()
+                        ),
+                        "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                        "transport": {
+                            "play": 0,
+                            "link": 0,
+                            "arrangement_record": 0,
+                            "session_record": 0,
+                        },
+                    }
+                    sync = {
+                        "status": "observed",
+                        "read_only": True,
+                        "expected_output_count": 18,
+                        "settings_window": (
+                            None
+                            if scenario == "absent MIDI Settings pane"
+                            else settings
+                        ),
+                        "outputs": [{"value": 0} for _ in range(18)],
+                    }
+                    inputs = {
+                        "status": "observed",
+                        "read_only": True,
+                        "expected_input_count": 12,
+                        "settings_window": settings,
+                        "checkboxes": [
+                            {
+                                "description": f"IAC Driver Studio Capture: MIDI Input: {flag}",
+                                "value": 0,
+                            }
+                            for flag in ("Track", "Sync", "Remote Control")
+                        ],
+                    }
+                    route = {
+                        "status": "observed",
+                        "read_only": True,
+                        "set_url": set_path.as_uri(),
+                        "set_sha256": hashlib.sha256(set_path.read_bytes()).hexdigest(),
+                        "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                        "track_name": "fixture:refocus-01a20a4f:seed-anchor",
+                        "output_type": "IAC Driver (Studio Capture)",
+                        "output_channel": (
+                            "Ch. 11" if scenario == "wrong named route" else "Ch. 10"
+                        ),
+                    }
+                    sync_error = (
+                        subprocess.TimeoutExpired("ax snapshot", 2)
+                        if scenario == "bounded Settings read failure"
+                        else None
+                    )
+                    route_error = (
+                        ValueError("Live route AX snapshot is stale")
+                        if scenario == "stale route read"
+                        else None
+                    )
+                    with (
+                        patch(
+                            "codex_devtools.row5_capture_play.platform.system",
+                            return_value="Darwin",
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                            return_value=transport,
+                        ) as transport_calls,
+                        patch(
+                            "codex_devtools.row5_capture_play.run_live_midi_sync",
+                            side_effect=sync_error,
+                            return_value=sync,
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                            return_value=inputs,
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.midi_endpoints",
+                            return_value=[
+                                {
+                                    "direction": "source",
+                                    "uniqueID": 7123,
+                                    "offline": False,
+                                    "name": "Mock IAC",
+                                    "displayName": "Mock IAC",
+                                }
+                            ],
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.observe_live_track_output_route",
+                            side_effect=route_error,
+                            return_value=route,
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
+                        ) as compile_helper,
+                        patch(
+                            "codex_devtools.row5_capture_play.capture_source"
+                        ) as capture,
+                    ):
+                        result = capture_stock_random(
+                            pid=PID,
+                            expected_bundle_id=BUNDLE,
+                            set_path=set_path,
+                            source_uid=7123,
+                            expected_source_name="Mock IAC",
+                            expected_input_count=12,
+                            input_route_name="IAC Driver Studio Capture",
+                            expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                            expected_output_type="IAC Driver (Studio Capture)",
+                            expected_output_channel="Ch. 10",
+                            expected_output_count=18,
+                            capture_out=root / "capture.json",
+                            transport_receipt=root / "transport.json",
+                        )
+                self.assertEqual(result["status"], "refused")
+                self.assertEqual(result["phase"], "pre-listener-preflight")
+                self.assertEqual(result["capture"], None)
+                self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
+                self.assertEqual(
+                    [call.kwargs["action"] for call in transport_calls.call_args_list],
+                    ["inspect"],
+                )
+                compile_helper.assert_not_called()
+                capture.assert_not_called()
+
     def test_stale_second_preflight_refuses_after_compile_but_before_listener(self):
-        from codex_devtools.row5_capture_play import capture_one_case_preflight
+        from codex_devtools.row5_capture_play import capture_stock_random
 
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)
@@ -750,7 +1043,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 ) as compile_helper,
                 patch("codex_devtools.row5_capture_play.capture_source") as capture,
             ):
-                result = capture_one_case_preflight(
+                result = capture_stock_random(
                     pid=PID,
                     expected_bundle_id=BUNDLE,
                     set_path=set_path,
@@ -982,6 +1275,18 @@ class Row5CapturePlayTests(unittest.TestCase):
                     "18",
                     "--source-uid",
                     "7123",
+                    "--expected-source-name",
+                    "IAC Driver Studio Capture",
+                    "--expected-input-count",
+                    "12",
+                    "--input-route-name",
+                    "IAC Driver Studio Capture",
+                    "--expected-track-name",
+                    "fixture:refocus-01a20a4f:seed-anchor",
+                    "--expected-output-type",
+                    "IAC Driver (Studio Capture)",
+                    "--expected-output-channel",
+                    "Ch. 10",
                     "--capture-out",
                     "/private/tmp/capture.json",
                     "--transport-receipt",
@@ -994,7 +1299,56 @@ class Row5CapturePlayTests(unittest.TestCase):
         )
         self.assertEqual(capture.call_args.kwargs["pid"], 384)
         self.assertEqual(capture.call_args.kwargs["source_uid"], 7123)
+        self.assertEqual(
+            capture.call_args.kwargs["expected_track_name"],
+            "fixture:refocus-01a20a4f:seed-anchor",
+        )
         self.assertEqual(capture.call_args.kwargs["expected_output_count"], 18)
+
+    def test_legacy_row5_cli_without_route_inputs_refuses_without_dispatch(self):
+        output = StringIO()
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "stock-random.als"
+            set_path.write_bytes(b"offline Set fixture")
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
+                ) as compile_helper,
+                patch("codex_devtools.row5_capture_play.capture_source") as capture,
+                redirect_stdout(output),
+            ):
+                code = main(
+                    [
+                        "midi",
+                        "row5-capture-play",
+                        "--pid",
+                        str(PID),
+                        "--expected-bundle-id",
+                        BUNDLE,
+                        "--set",
+                        str(set_path),
+                        "--expected-output-count",
+                        "18",
+                        "--source-uid",
+                        "7123",
+                        "--capture-out",
+                        str(root / "capture.json"),
+                        "--transport-receipt",
+                        str(root / "transport.json"),
+                    ]
+                )
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
+        compile_helper.assert_not_called()
+        capture.assert_not_called()
 
     def test_one_case_cli_routes_profile_and_help_is_host_independent(self):
         output = StringIO()
@@ -1166,6 +1520,10 @@ class Row5CapturePlayTests(unittest.TestCase):
                 helper.write_bytes(b"offline test helper")
                 return subprocess.CompletedProcess(["swiftc"], 0, "", "")
 
+            def preflight(**_kwargs):
+                events.append(("preflight",))
+                return {"status": "passed", "live_track_output_route": {}}
+
             def capture_source(out, source_uid, **kwargs):
                 events.append(
                     ("listener", kwargs["seconds"], kwargs["callback_wait_seconds"])
@@ -1186,6 +1544,10 @@ class Row5CapturePlayTests(unittest.TestCase):
 
             with (
                 patch(
+                    "codex_devtools.row5_capture_play._preflight_capture_play",
+                    side_effect=preflight,
+                ),
+                patch(
                     "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
                     side_effect=compile_helper,
                 ),
@@ -1203,16 +1565,224 @@ class Row5CapturePlayTests(unittest.TestCase):
                     expected_bundle_id="com.ableton.live",
                     set_path=set_path,
                     source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
                     expected_output_count=18,
                     capture_out=root / "capture.json",
                     transport_receipt=root / "transport.json",
                 )
             self.assertEqual(result["status"], "captured_and_played")
             self.assertEqual(
-                [row[0] for row in events], ["compile", "listener", "play"]
+                [row[0] for row in events],
+                ["preflight", "compile", "preflight", "listener", "play"],
             )
-            self.assertEqual(events[2][1], marker["observed_monotonic_nanoseconds"])
+            self.assertEqual(events[4][1], marker["observed_monotonic_nanoseconds"])
             self.assertEqual(result["profile"]["latest_start_after_ready_seconds"], 4)
+
+    def test_ordinary_row5_runs_real_preflight_and_route_parser_before_listener(self):
+        from codex_devtools.live_transport_control import (
+            _compile_helper as compile_live_helper,
+        )
+
+        marker = {
+            "event": "READY",
+            "schema": READY_SCHEMA,
+            "run_id": "f2044274-a741-4df0-94ed-7aa6490a66ef",
+            "source_uid": 7123,
+            "process_id": PID,
+            "connected": True,
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 9_000_000_000,
+        }
+        route_cases = (
+            (
+                "correct route",
+                "Ch. 10",
+                True,
+                "d804d24dd46c7e3bcb819011616d6a8f2f2bd64e7ca8e13acbc0459b0de66184",
+            ),
+            (
+                "wrong route",
+                "Ch. 11",
+                False,
+                "6acfaa53ee726cf8df0c5776401d3989c131adacd37c425e39c48ab5b05438bc",
+            ),
+        )
+        for (
+            case_name,
+            observed_channel,
+            should_capture,
+            expected_fixture_sha256,
+        ) in route_cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+                    root = Path(temporary)
+                    set_path = root / "row5-case.als"
+                    set_path.write_bytes(
+                        b"assembled row5 full-preflight set identity fixture"
+                    )
+                    settings_window = {
+                        "title": "Settings",
+                        "identity": "synthetic-settings-1",
+                    }
+                    sync = {
+                        "status": "observed",
+                        "read_only": True,
+                        "expected_output_count": 18,
+                        "settings_window": settings_window,
+                        "outputs": [{"value": 0} for _ in range(18)],
+                    }
+                    inputs = {
+                        "status": "observed",
+                        "read_only": True,
+                        "expected_input_count": 12,
+                        "settings_window": settings_window,
+                        "checkboxes": [
+                            {
+                                "description": f"Mock Row5 Input: MIDI Input: {flag}",
+                                "value": 0,
+                            }
+                            for flag in ("Track", "Sync", "Remote Control")
+                        ],
+                    }
+                    snapshots = [
+                        row5_route_snapshot(set_path, output_channel=observed_channel)
+                        for _ in range(4)
+                    ]
+                    fixture_sha256 = row5_fixture_pin(set_path, snapshots)
+                    self.assertEqual(fixture_sha256, expected_fixture_sha256)
+                    events = []
+                    transport_actions = []
+
+                    def run_transport(
+                        _pid,
+                        *,
+                        action,
+                        _set_path=set_path,
+                        _transport_actions=transport_actions,
+                        _events=events,
+                        **_kwargs,
+                    ):
+                        _transport_actions.append(action)
+                        if action == "inspect":
+                            return row5_transport_inspection(_set_path)
+                        _events.append("play")
+                        self.assertEqual(action, "play")
+                        self.assertEqual(
+                            _kwargs["_ready_monotonic_ns"],
+                            marker["observed_monotonic_nanoseconds"],
+                        )
+                        self.assertEqual(_kwargs["play_for_seconds"], 16)
+                        self.assertEqual(_kwargs["_capture_seconds"], 28)
+                        self.assertEqual(_kwargs["_tail_seconds"], 5)
+                        self.assertEqual(_kwargs["_margin_seconds"], 3)
+                        return {
+                            "status": "complete",
+                            "actions": {
+                                "play": {"outcome": "known"},
+                                "stop": {"outcome": "known"},
+                            },
+                        }
+
+                    def start_listener(_out, _source_uid, *, _events=events, **kwargs):
+                        _events.append("listener")
+                        kwargs["on_ready"](marker)
+                        return {"status": "captured", "ready": marker}
+
+                    def compile_helper(
+                        source, helper, *, _events=events, _compile=compile_live_helper
+                    ):
+                        _events.append("compile")
+                        return _compile(source, helper)
+
+                    with (
+                        patch(
+                            "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                            side_effect=run_transport,
+                        ),
+                        patch(
+                            "codex_devtools.row5_capture_play.run_live_midi_sync",
+                            return_value=sync,
+                        ) as sync_read,
+                        patch(
+                            "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                            return_value=inputs,
+                        ) as input_read,
+                        patch(
+                            "codex_devtools.row5_capture_play.midi_endpoints",
+                            return_value=[
+                                {
+                                    "direction": "source",
+                                    "uniqueID": 7123,
+                                    "offline": False,
+                                    "name": "Mock Row5 Capture",
+                                    "displayName": "Mock Row5 Capture",
+                                }
+                            ],
+                        ) as endpoint_read,
+                        patch(
+                            "codex_devtools.live_track_route.ax_snapshot.snapshot",
+                            side_effect=snapshots,
+                        ) as ax_read,
+                        patch(
+                            "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+                            side_effect=compile_helper,
+                        ) as compile_call,
+                        patch(
+                            "codex_devtools.row5_capture_play.capture_source",
+                            side_effect=start_listener,
+                        ) as listener_call,
+                    ):
+                        result = capture_stock_random(
+                            pid=PID,
+                            expected_bundle_id=BUNDLE,
+                            set_path=set_path,
+                            source_uid=7123,
+                            expected_source_name="Mock Row5 Capture",
+                            expected_input_count=12,
+                            input_route_name="Mock Row5 Input",
+                            expected_track_name="fixture:row5-full-preflight:seed-anchor",
+                            expected_output_type="IAC Driver (Studio Capture)",
+                            expected_output_channel="Ch. 10",
+                            expected_output_count=18,
+                            capture_out=root / "capture.json",
+                            transport_receipt=root / "transport.json",
+                        )
+
+                self.assertEqual(
+                    result["status"],
+                    "captured_and_played" if should_capture else "refused",
+                )
+                self.assertRegex(result["attempt_id"], r"^[0-9a-f-]{36}$")
+                self.assertEqual(ax_read.call_count, 4 if should_capture else 2)
+                self.assertEqual(sync_read.call_count, 2 if should_capture else 1)
+                self.assertEqual(input_read.call_count, 2 if should_capture else 1)
+                self.assertEqual(endpoint_read.call_count, 2 if should_capture else 1)
+                if should_capture:
+                    self.assertEqual(events, ["compile", "listener", "play"])
+                    self.assertEqual(transport_actions, ["inspect"] * 6 + ["play"])
+                    self.assertEqual(result["preflight"]["status"], "passed")
+                    route = result["preflight"]["live_track_output_route"]
+                    self.assertEqual(
+                        route["track_name"], "fixture:row5-full-preflight:seed-anchor"
+                    )
+                    self.assertEqual(route["output_channel"], "Ch. 10")
+                    self.assertEqual(
+                        route["views_observed"], ["SessionView", "ArrangementView"]
+                    )
+                    self.assertEqual(compile_call.call_count, 1)
+                    self.assertEqual(listener_call.call_count, 1)
+                else:
+                    self.assertEqual(result["phase"], "pre-listener-preflight")
+                    self.assertIn("does not match the expected route", result["error"])
+                    self.assertEqual(events, [])
+                    self.assertEqual(transport_actions, ["inspect"] * 3)
+                    compile_call.assert_not_called()
+                    listener_call.assert_not_called()
 
     def test_one_case_entry_uses_fixed_budget_and_requires_real_boundaries(self):
         from codex_devtools.row5_capture_play import capture_one_case
@@ -1385,6 +1955,10 @@ class Row5CapturePlayTests(unittest.TestCase):
                         ["swiftc"], 1, "", "compile failed"
                     ),
                 ),
+                patch(
+                    "codex_devtools.row5_capture_play._preflight_capture_play",
+                    return_value={"status": "passed"},
+                ),
                 patch("codex_devtools.row5_capture_play.capture_source") as capture,
             ):
                 result = capture_stock_random(
@@ -1392,6 +1966,12 @@ class Row5CapturePlayTests(unittest.TestCase):
                     expected_bundle_id="com.ableton.live",
                     set_path=set_path,
                     source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
                     expected_output_count=18,
                     capture_out=root / "capture.json",
                     transport_receipt=root / "transport.json",
@@ -1422,6 +2002,10 @@ class Row5CapturePlayTests(unittest.TestCase):
                     )[1],
                 ),
                 patch(
+                    "codex_devtools.row5_capture_play._preflight_capture_play",
+                    return_value={"status": "passed"},
+                ),
+                patch(
                     "codex_devtools.row5_capture_play.capture_source",
                     side_effect=failed_capture,
                 ),
@@ -1434,6 +2018,12 @@ class Row5CapturePlayTests(unittest.TestCase):
                     expected_bundle_id="com.ableton.live",
                     set_path=set_path,
                     source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
                     expected_output_count=18,
                     capture_out=root / "capture.json",
                     transport_receipt=root / "transport.json",
