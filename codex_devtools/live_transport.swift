@@ -549,6 +549,89 @@ func press(_ element: AXUIElement, actionName: String,
     }
 }
 
+func identityAttributeString(
+    _ raw: Any,
+    attribute: String,
+    allowUnsupported: Bool
+) throws -> String? {
+    let value = raw as CFTypeRef
+    if CFGetTypeID(value) == AXValueGetTypeID() {
+        let boxed = value as! AXValue
+        if AXValueGetType(boxed) == .axError {
+            var error = AXError.failure
+            guard AXValueGetValue(boxed, .axError, &error) else {
+                throw TransportFailure(phase: phase, message: "AX error value could not be decoded: \(attribute)")
+            }
+            if error == .noValue || (allowUnsupported && error == .attributeUnsupported) {
+                return nil
+            }
+            throw TransportFailure(phase: phase, message: "AX read \(attribute) failed (\(error.rawValue))")
+        }
+    }
+    if CFGetTypeID(value) == CFNullGetTypeID() {
+        guard allowUnsupported else {
+            throw TransportFailure(phase: phase, message: "AX read \(attribute) is unsupported")
+        }
+        return nil
+    }
+    guard let string = value as? String else {
+        throw TransportFailure(phase: phase, message: "AX identity attribute is not a string: \(attribute)")
+    }
+    return string
+}
+
+func transportIdentity(_ element: AXUIElement) throws -> (
+    role: String,
+    identifier: String?,
+    description: String?,
+    subrole: String?
+) {
+    // Batch the identity fields so checking both labels across every role does
+    // not add another per-node AX messaging call to the bounded action walk.
+    let attributes = [
+        kAXRoleAttribute,
+        "AXIdentifier" as CFString,
+        kAXDescriptionAttribute,
+        kAXSubroleAttribute,
+    ] as CFArray
+    AXUIElementSetMessagingTimeout(element, 2.0)
+    var rawValues: CFArray?
+    let error = AXUIElementCopyMultipleAttributeValues(element, attributes, [], &rawValues)
+    guard error == .success else {
+        throw TransportFailure(phase: phase, message: "AX identity batch read failed (\(error.rawValue))")
+    }
+    guard let values = rawValues as? [Any], values.count == 4 else {
+        throw TransportFailure(phase: phase, message: "AX identity batch returned an invalid value array")
+    }
+    guard let elementRole = try identityAttributeString(
+        values[0],
+        attribute: kAXRoleAttribute as String,
+        allowUnsupported: false
+    ) else {
+        throw TransportFailure(phase: phase, message: "required AX identity is unavailable: AXRole")
+    }
+    let isControlRole = elementRole == (kAXButtonRole as String)
+        || elementRole == (kAXCheckBoxRole as String)
+    let subrole = try identityAttributeString(
+        values[3],
+        attribute: kAXSubroleAttribute as String,
+        allowUnsupported: true
+    )
+    let isTitleBarButton = elementRole == (kAXButtonRole as String)
+        && ["AXCloseButton", "AXMinimizeButton", "AXFullScreenButton"].contains(subrole)
+    let identifier = try identityAttributeString(
+        values[1],
+        attribute: "AXIdentifier",
+        allowUnsupported: !isControlRole || isTitleBarButton
+    )
+    let description = try identityAttributeString(
+        values[2],
+        attribute: kAXDescriptionAttribute as String,
+        allowUnsupported: !isControlRole || (isTitleBarButton && identifier == nil)
+    )
+    return (elementRole, identifier, description, subrole)
+}
+
 func exactControls(_ window: AXUIElement) throws -> [String: Control] {
     let identifiers = [
         "Play": "Transport.Play",
@@ -557,24 +640,32 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
         "Arrangement Record": "Transport.GlobalRecord",
         "Session Record": "Transport.SessionRecord",
     ]
+    let namesByIdentifier = Dictionary(
+        uniqueKeysWithValues: identifiers.map { ($0.value, $0.key) }
+    )
     let tree = try elementTree([window])
     var found: [String: Control] = [:]
     for element in tree {
-        let desc = optionalString(element, kAXDescriptionAttribute as String) ?? ""
-        guard let expectedID = identifiers[desc] else { continue }
-        let expectedRole = desc == "Stop" ? (kAXButtonRole as String) : (kAXCheckBoxRole as String)
-        guard try role(element) == expectedRole,
-              optionalString(element, "AXIdentifier") == expectedID else {
-            throw TransportFailure(phase: phase, message: "transport control role or identity mismatch: \(desc)")
+        let identity = try transportIdentity(element)
+        let nameByIdentifier = identity.identifier.flatMap { namesByIdentifier[$0] }
+        let nameByDescription = identity.description.flatMap { identifiers[$0] == nil ? nil : $0 }
+        guard nameByIdentifier != nil || nameByDescription != nil else { continue }
+        let name = nameByDescription ?? nameByIdentifier ?? "unknown"
+        let expectedRole = name == "Stop" ? (kAXButtonRole as String) : (kAXCheckBoxRole as String)
+        guard let nameByIdentifier, let nameByDescription,
+              nameByIdentifier == nameByDescription,
+              identity.role == expectedRole,
+              identity.identifier == identifiers[name] else {
+            throw TransportFailure(phase: phase, message: "transport control role or identity mismatch: \(name)")
         }
-        guard found[desc] == nil else {
-            throw TransportFailure(phase: phase, message: "duplicate exact transport control: \(desc)")
+        guard found[name] == nil else {
+            throw TransportFailure(phase: phase, message: "duplicate exact transport control: \(name)")
         }
-        let value: Int? = desc == "Stop" ? nil : try checkboxValue(element)
+        let value: Int? = name == "Stop" ? nil : try checkboxValue(element)
         guard try enabled(element) else {
-            throw TransportFailure(phase: phase, message: "transport control is disabled: \(desc)")
+            throw TransportFailure(phase: phase, message: "transport control is disabled: \(name)")
         }
-        found[desc] = Control(name: desc, element: element, value: value)
+        found[name] = Control(name: name, element: element, value: value)
     }
     guard Set(found.keys) == Set(identifiers.keys) else {
         throw TransportFailure(phase: phase, message: "one or more exact transport controls are missing")
