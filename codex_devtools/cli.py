@@ -249,6 +249,12 @@ def build_parser() -> argparse.ArgumentParser:
     row5.add_argument("--set", required=True, type=Path)
     row5.add_argument("--expected-output-count", required=True, type=int)
     row5.add_argument("--source-uid", required=True, type=int)
+    row5.add_argument("--expected-source-name")
+    row5.add_argument("--expected-input-count", type=int)
+    row5.add_argument("--input-route-name")
+    row5.add_argument("--expected-track-name")
+    row5.add_argument("--expected-output-type")
+    row5.add_argument("--expected-output-channel")
     row5.add_argument("--capture-out", required=True, type=Path)
     row5.add_argument("--transport-receipt", required=True, type=Path)
     row5.add_argument("--max-events", type=int, default=256)
@@ -1293,6 +1299,12 @@ def main(argv: list[str] | None = None) -> int:
                     expected_bundle_id=args.expected_bundle_id,
                     set_path=args.set,
                     source_uid=args.source_uid,
+                    expected_source_name=args.expected_source_name,
+                    expected_input_count=args.expected_input_count,
+                    input_route_name=args.input_route_name,
+                    expected_track_name=args.expected_track_name,
+                    expected_output_type=args.expected_output_type,
+                    expected_output_channel=args.expected_output_channel,
                     expected_output_count=args.expected_output_count,
                     capture_out=args.capture_out,
                     transport_receipt=args.transport_receipt,

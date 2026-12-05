@@ -291,7 +291,6 @@ def observe_live_track_output_route(
         pid,
         expected_bundle_id=expected_bundle_id,
         set_path=source_set,
-        action="inspect",
     )
     window_title = _validate_transport(
         first_transport, pid=pid, bundle_id=expected_bundle_id, set_url=set_url
@@ -317,7 +316,6 @@ def observe_live_track_output_route(
         pid,
         expected_bundle_id=expected_bundle_id,
         set_path=source_set,
-        action="inspect",
     )
     _validate_transport(
         second_transport,

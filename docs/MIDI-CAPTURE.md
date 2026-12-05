@@ -18,27 +18,68 @@ The template resolves exactly one online CoreMIDI source by name/displayName. Na
 
 ### Row 5 Stock Random guarded capture
 
-The bounded `midi row5-capture-play` candidate composes a passive 28-second
-source capture with one exact guarded 16-second Play. It compiles the existing
-transport helper before opening the source listener. Only after the listener
-emits a validated READY marker does the command collect a fresh complete
-all-off output Sync baseline and invoke that same helper for Play. The helper
-checks the latest allowed Play start against the marker's monotonic timestamp:
-28 seconds capture minus 16 seconds Play, 5 seconds tail and 3 seconds margin
-leaves a 4-second start window. If the deadline expires at preflight or just
-before the Play press, it refuses without attempting Play. The existing exact
-PID/Set, focus, Settings inventory, freshness and timed Stop/readback checks
-remain in force. The command does not resolve an endpoint or Set by name; the
-operator supplies the exact UID/PID/Set and observed output count.
+The bounded `midi row5-capture-play` command composes a passive 28-second source
+capture with one exact guarded 16-second Play. Before compiling the helper or
+opening the source listener, it reads the exact stopped Set, the complete
+all-off MIDI Output Sync inventory and named MIDI Input Track/Sync/Remote rows
+from the same Settings window, resolves the online CoreMIDI source by exact name
+and UID, and observes the named Live track's output type/channel in two fresh
+AX snapshots bound to the same PID, process launch, Set document URL/hash and
+window identity. It repeats the complete preflight after helper compilation,
+immediately before listener startup. Missing, ambiguous, stale, wrong-process,
+wrong-Set, wrong-pane, enabled-input, wrong-route or bounded-read failures refuse
+with no listener and no Play. The route identifies a named track; it does not
+establish that the track is UI-selected or prove emitted MIDI bytes.
+
+Only after the listener emits a validated READY marker does the command invoke
+the exact guarded helper for Play, bound to that READY monotonic timestamp. The
+helper checks the latest allowed Play start against the marker: 28 seconds
+capture minus 16 seconds Play, 5 seconds tail and 3 seconds margin leaves a
+4-second start window. Deadline expiry refuses without attempting Play. The
+existing exact PID/Set, focus, Settings inventory, freshness, timed Stop and
+readback checks remain in force. The command does not resolve a Set by name;
+the operator supplies the exact UID/PID/Set and observed input/output counts.
+The source-compatible CLI arguments remain parseable when new route fields are
+omitted, but the caller returns a structured preflight refusal and does not
+start a listener or Play.
 
 ```sh
 python3 -m codex_devtools midi row5-capture-play \
   --pid <verified-live-pid> --expected-bundle-id com.ableton.live \
   --set /absolute/path/to/Stock-Random.als --expected-output-count <observed-count> \
   --source-uid <verified-online-source-uid> \
+  --expected-source-name 'IAC Driver Studio Capture' \
+  --expected-input-count <observed-count> \
+  --input-route-name 'IAC Driver Studio Capture' \
+  --expected-track-name '<exact case track name>' \
+  --expected-output-type '<exact current output type>' \
+  --expected-output-channel '<exact current output channel>' \
   --capture-out /private/tmp/row5-source-capture.json \
   --transport-receipt /private/tmp/row5-transport.json
 ```
+
+Confirm the expected source, input route, named track and output route from a
+fresh disposable-case handoff. Archived Set values or AX snapshots do not
+establish the current document, MIDI Settings pane or route. The source checks
+exercise a mocked caller and synthetic AX receipts; they do not verify native
+`AXDocument`, Live's current route, MIDI Monitor, emitted packets or downstream
+receipt. Use the coordinated product operator for native acceptance.
+
+Run the offline caller regression from the DevTools checkout:
+
+```sh
+python3 --version
+python3 -m unittest discover -s tests -p 'test_row5_capture_play.py' -v
+```
+
+The focused test exercises the actual Row 5 caller, `_preflight_capture_play`,
+and the two-snapshot named-track route parser with assembled synthetic AX,
+transport, Settings and endpoint receipts. The production transport helper is
+compiled; the test doubles OS-bound transport/Settings/AX acquisition, endpoint
+inventory and listener execution. The correct-route and wrong-route input
+hashes are asserted in the test. It proves caller ordering and refusal against
+those offline inputs; it does not establish a current native Set document, MIDI
+Settings pane, named route, capture, or MIDI output.
 
 Both output paths must be new and distinct. The source receipt preserves READY,
 run/PID/source correlation, the exact packet capture and cleanup result; the
