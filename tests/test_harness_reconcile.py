@@ -19,6 +19,19 @@ HELPER = REPO / "codex_devtools/harness_mailbox.cjs"
 PINS = {"artifact_sha256": "a" * 64, "components": {"driver": "b" * 64}}
 
 
+def _format_child_results(results):
+    lines = []
+    for index, ((stdout, stderr), returncode) in enumerate(results, start=1):
+        lines.extend(
+            (
+                f"child {index} return code: {returncode}",
+                f"stdout:\n{stdout}",
+                f"stderr:\n{stderr}",
+            )
+        )
+    return "\n".join(lines)
+
+
 class ReconciliationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -263,6 +276,21 @@ console.log(mailbox.descriptorPath);
         )
         self.assertFalse(self.output.exists())
 
+    def test_child_results_diagnostic_contains_each_exit_and_stream(self):
+        results = [
+            (("admitted output", "admitted warning"), 0),
+            (("refused output", "refused: actor already exists"), 2),
+        ]
+        self.assertEqual(
+            _format_child_results(results),
+            "child 1 return code: 0\n"
+            "stdout:\nadmitted output\n"
+            "stderr:\nadmitted warning\n"
+            "child 2 return code: 2\n"
+            "stdout:\nrefused output\n"
+            "stderr:\nrefused: actor already exists",
+        )
+
     def test_two_python_operators_admit_at_most_one(self):
         descriptor = self.fenced()
         args = self.command(descriptor)
@@ -279,7 +307,11 @@ console.log(mailbox.descriptorPath);
             for command in (args, other)
         ]
         results = [(p.communicate(timeout=10), p.returncode) for p in processes]
-        self.assertEqual(sorted(code for _, code in results), [0, 2])
+        self.assertEqual(
+            sorted(code for _, code in results),
+            [0, 2],
+            _format_child_results(results),
+        )
         self.assertEqual(self.count.read_text(), "callback\n")
         self.assertEqual(len(list(self.root.glob("*/descriptor.json"))), 2)
 

@@ -147,7 +147,7 @@ func main() {
     guard windowError == nil, let windowValue, let windows = windowValue as? [AXUIElement] else {
         fail("could not read target application windows (AX error \(windowError ?? -1))")
     }
-    let windowRecords = windows.prefix(maximumWindows).enumerated().map { index, window in
+    var windowRecords = windows.prefix(maximumWindows).enumerated().map { index, window in
         let title = attributeText(window, kAXTitleAttribute as String)
         var record: [String: Any] = ["index": index, "title": title ?? "",
                                      "identity": String(CFHash(window))]
@@ -168,6 +168,20 @@ func main() {
     var anyTruncated = windows.count > maximumWindows
     var trees: [[String: Any]] = []
     for (windowIndex, window) in selected {
+        if windowIndex < windowRecords.count {
+            var windowRecord = windowRecords[windowIndex]
+            let (documentValue, documentError) = axValue(window, kAXDocumentAttribute as String)
+            if let documentError {
+                windowRecord["attribute_errors"] = ["document": documentError]
+            } else if let document = documentValue as? String {
+                let (bounded, wasTruncated) = boundedString(document)
+                windowRecord["document"] = bounded
+                if wasTruncated { windowRecord["truncated_attributes"] = ["document"] }
+            } else {
+                windowRecord["document_error"] = -1
+            }
+            windowRecords[windowIndex] = windowRecord
+        }
         var records: [[String: Any]] = []
         var seen = Set<CFHashCode>()
         var queue: [(AXUIElement, Int?, Int)] = [(window, nil, 0)]

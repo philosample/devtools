@@ -667,10 +667,21 @@ def _safe_new_path(path: Path, label: str) -> Path:
     return path
 
 
-def _write_new_json(path: Path, report: dict) -> tuple[int, int]:
+def _write_new_json(
+    path: Path, report: dict, *, mode: int | None = None
+) -> tuple[int, int]:
     path = _safe_new_path(path, "output")
     try:
-        with path.open("x", encoding="utf-8") as stream:
+        if mode is None:
+            stream_context = path.open("x", encoding="utf-8")
+        else:
+            if type(mode) is not int or mode & 0o077:
+                raise ValueError(
+                    "private output mode must not grant group or other access"
+                )
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            stream_context = os.fdopen(descriptor, "w", encoding="utf-8")
+        with stream_context as stream:
             stream.write(
                 json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
             )

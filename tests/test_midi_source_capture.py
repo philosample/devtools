@@ -31,6 +31,7 @@ def native_capture(run_id, *, source_uid=SOURCE_UID, process_id=PROCESS_ID):
     }
     return {
         "status": "captured",
+        "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
         "runID": run_id,
         "processID": process_id,
         "requestedSourceUID": source_uid,
@@ -59,6 +60,7 @@ def ready_marker(run_id, *, source_uid=SOURCE_UID, process_id=PROCESS_ID):
         "source_uid": source_uid,
         "process_id": process_id,
         "connected": True,
+        "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
         "observed_monotonic_nanoseconds": 1234567,
     }
 
@@ -145,6 +147,15 @@ class StagedStdout:
 
 
 class SourceCaptureAssessmentTests(unittest.TestCase):
+    def test_native_ready_marker_uses_validated_v2_clock_schema(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools"
+            / "midi_source_capture.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn(f'"schema": "{READY_SCHEMA}"', source)
+        self.assertIn('"clock_id": MONOTONIC_CLOCK_ID', source)
+
     def test_retains_exact_raw_packet_bytes_and_pins_source_and_process(self):
         native = native_capture("run-1")
         self.assertEqual(

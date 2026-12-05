@@ -14,7 +14,7 @@ python3 -m codex_devtools midi report /absolute/local/new-run/capture-new-run.mm
 
 The template resolves exactly one online CoreMIDI source by name/displayName. Names can be ambiguous: inventory first. Templates contain machine-specific endpoint IDs and belong outside Git. Recreate them after MIDI configuration changes. A single input source is the default: multi-source/spying documents must be configured and saved in MIDI Monitor deliberately before use as templates. Capture opens a fresh copy, retains a preflight saved document, sets the event buffer (100,000 default), clears events, waits, disconnects that document's sources, saves and closes. It does not clear existing user windows, alter global preferences, send MIDI, or configure Live.
 
-`midi source-capture` is a passive alternative for byte-level cross-checks. First run `midi endpoints`, select the intended online `source` row, and pass its exact numeric `uniqueID`; the command never resolves by name or connects to a destination. It binds one CoreMIDI input port to that source and records each received `MIDIPacket` as its exact byte array with CoreMIDI timestamp, callback monotonic timestamp, sequence and source UID. The requested duration is 0.05–30 seconds; packet and byte limits are mandatory bounded caps (defaults 256 and 4096). `MIDIPacket` stores at most 256 payload bytes; larger lengths fail before copying rather than being clipped. Hitting either packet or total-byte cap also fails the receipt as potentially truncated. After connecting and rechecking the exact source handle/UID, the child emits one compact `READY` JSON line with schema, run UUID, source UID, child PID, connected flag and monotonic timestamp. The CLI checks the exact field set and identities while the child remains live, then forwards that marker to stdout immediately before waiting for the final receipt. Callers can wait for this line before producing a test stimulus; the final receipt repeats run/PID/source identity. Missing, partial, stale, unknown or uncorrelated markers fail closed. The listener disconnects the source and disposes its input port/client before accepting a capture. It creates no output port and has no send API. Evidence includes the Swift source hash and toolchain/SDK pins. This is a passive source-side CoreMIDI observation; it does not prove what Max/Live emitted before the IAC source or whether a MIDI Monitor display/export changed the representation. It sends no MIDI and does not configure routes or Live.
+`midi source-capture` is a passive alternative for byte-level cross-checks. First run `midi endpoints`, select the intended online `source` row, and pass its exact numeric `uniqueID`; the command never resolves by name or connects to a destination. It binds one CoreMIDI input port to that source and records each received `MIDIPacket` as its exact byte array with CoreMIDI timestamp, callback monotonic timestamp, sequence and source UID. The requested duration is 0.05–30 seconds; packet and byte limits are mandatory bounded caps (defaults 256 and 4096). `MIDIPacket` stores at most 256 payload bytes; larger lengths fail before copying rather than being clipped. Hitting either packet or total-byte cap also fails the receipt as potentially truncated. After connecting and rechecking the exact source handle/UID, the child emits one compact `READY` JSON line with schema v2, run UUID, source UID, child PID, connected flag, `clock_id` and monotonic timestamp. The CLI checks the exact field set, clock ID and identities while the child remains live, then forwards that marker to stdout immediately before waiting for the final receipt. Callers can wait for this line before producing a test stimulus; the final receipt repeats run/PID/source/clock identity. Missing, partial, stale, unknown or uncorrelated markers fail closed. The listener disconnects the source and disposes its input port/client before accepting a capture. It creates no output port and has no send API. Evidence includes the Swift source hash and toolchain/SDK pins. This is a passive source-side CoreMIDI observation; it does not prove what Max/Live emitted before the IAC source or whether a MIDI Monitor display/export changed the representation. It sends no MIDI and does not configure routes or Live.
 
 ### Row 5 Stock Random guarded capture
 
@@ -64,7 +64,11 @@ boundary. The `--help` output is host-independent and has no Live/Max effects.
 The command writes separate raw capture and transport receipts, then returns a
 `codex-devtools-capture-play-v1` JSON envelope. READY, Play press, observed
 Play-on, Stop press, observed Stop-off, packet callbacks, and the packet
-collection cutoff use Swift's `DispatchTime.now().uptimeNanoseconds`. The
+collection cutoff use Swift's `DispatchTime.now().uptimeNanoseconds` and must
+carry matching `clock_id: "devtools.macos.dispatch-time.uptime-ns/v1"` on the
+READY v2 marker, final capture receipt and transport receipt. A mismatched or
+missing clock ID fails the timing assessment. CoreMIDI event timestamps remain
+a separate clock and are not substituted. The
 listener atomically closes packet collection and snapshots accepted events
 before endpoint recheck and teardown; cleanup time cannot lengthen the observed
 tail. The envelope checks that at least one packet callback falls after the
@@ -83,6 +87,51 @@ python3 -m codex_devtools midi capture-play --profile one-case \
   --capture-out /private/tmp/one-case-source-capture.json \
   --transport-receipt /private/tmp/one-case-transport.json
 ```
+
+The legacy `one-case` profile remains available with its existing caller
+contract. `one-case-preflight` is an explicit opt-in profile for additional
+pre-listener checks; it requires `--expected-source-name`,
+`--expected-input-count`, and `--input-route-name`. Before opening a listener,
+it verifies the exact Set is stopped, reads the complete all-off MIDI Output
+Sync inventory and named MIDI Input Track/Sync/Remote Control rows from the
+same Settings window, and resolves the online CoreMIDI source by both exact
+name and UID. It also requires `--expected-track-name`,
+`--expected-output-type`, and `--expected-output-channel`. A read-only Live AX
+observer matches that exact track name to one unique underlying track path,
+reads its direct Output Type/Channel rows twice, and binds the snapshots to the
+same Live PID, process launch date, exact open Set document URL/hash, and Set
+window identity. Both snapshots must be current and untruncated, and the
+observed route must equal the caller's expected type and channel. Missing,
+ambiguous, stale, wrong-process, wrong-Set or changed values refuse before
+listener startup and Play. This proves the named case track's current Live
+route; it does not prove that track is the UI-selected track or prove emitted
+MIDI bytes. The CoreMIDI endpoint UID is separate source identity evidence.
+
+For the portable row 7 fixture, pass the case's exact track name and current
+Live route values, for example:
+
+```sh
+--expected-track-name 'fixture:refocus-01a20a4f:seed-anchor' \
+--expected-output-type 'IAC Driver (Studio Capture)' \
+--expected-output-channel 'Ch. 10'
+```
+
+Confirm those expected values from the current disposable case handoff before
+running; saved Set values and archived AX snapshots are not current preflight
+inputs.
+
+Each capture-play attempt has an `attempt_id`; the paired transport receipt
+uses that same ID. The one-case envelope reports fresh READY, packet overlap
+inside the actual Play-press/Stop-press interval, raw three-byte MIDI note-on
+and note-off balance, and the separate observed Stop-off-to-packet-collection
+tail. The transport helper records Play and Stop press timestamps at dispatch
+and the corresponding Live readback timestamps separately. READY, callback,
+capture-boundary, and transport timestamps use Swift's
+`DispatchTime.now().uptimeNanoseconds` source API; this is source-level clock
+basis evidence, not a claim that a native Live run has been accepted. Raw
+note-release balance only covers complete three-byte channel note messages in
+this captured window; it does not prove a note could not remain active outside
+the window.
 
 Each new run directory contains the original `.mmon`, `preflight.mmon`, parsed `events.json`/`events.csv`, and `receipt.json`. After MIDI Monitor closes the capture document, the CLI waits up to 30 seconds for a parseable save with a `streamSettings` mapping, a `portInputStream` list, all stream lists disconnected, and bytes unchanged for 0.5 seconds. A still-connected, malformed, unreadable, or changing document fails capture; it is never accepted as a completed capture. The receipt's capture hash is tied to the stable bytes that passed this validation, and a later file change causes failure. The receipt records configured and resolved source settings/IDs, requested interval, buffer size, elapsed time, app version when available, and SHA-256 hashes for the template, AppleScript adapter, native capture, preflight, and exports. Failure receipts hash any partial artifacts that were saved. Output directories and export files are created exclusively; existing paths are refused.
 

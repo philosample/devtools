@@ -12,6 +12,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
+import uuid
 from pathlib import Path
 
 from .live_midi_sync_control import (
@@ -22,13 +24,60 @@ from .live_midi_sync_control import (
 )
 
 FORMAT = "codex-devtools-live-transport-receipt-v1"
+CLOCK_ID = "devtools.macos.dispatch-time.uptime-ns/v1"
+ACTIVE_CHECKPOINT_FORMAT = "codex-devtools-live-transport-active-v1"
 MIN_PLAY_SECONDS = 1
 MAX_PLAY_SECONDS = 16
 MAX_EXPECTED_OUTPUT_COUNT = 128
+MAX_PENDING_ACK_WAIT_SECONDS = 30.0
 COMPILE_TIMEOUT_SECONDS = 60
 NATIVE_TIMEOUT_SECONDS = 240
 _INSPECTION_CACHE_FORMAT = "codex-devtools-live-transport-helper-cache-v1"
 _INSPECTION_CACHE_MAX_MANIFEST_BYTES = 32_768
+
+
+def _read_private_json(path: Path, *, max_bytes: int, label: str) -> dict:
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.getuid()
+            or before.st_nlink != 1
+            or before.st_mode & 0o077
+            or before.st_size > max_bytes
+        ):
+            raise ValueError(f"{label} file ownership, identity or mode is unsafe")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 4096))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(descriptor)
+        path_after = path.lstat()
+        if (
+            (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+            or (before.st_dev, before.st_ino) != (path_after.st_dev, path_after.st_ino)
+            or not stat.S_ISREG(path_after.st_mode)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or len(raw) != before.st_size
+        ):
+            raise ValueError(f"{label} changed while it was read")
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} is unreadable or malformed") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if not isinstance(payload, dict):
+        raise TypeError(f"{label} must contain a JSON object")
+    return payload
 
 
 def _set_file(path: Path) -> Path:
@@ -63,7 +112,12 @@ def _set_file(path: Path) -> Path:
 
 
 def _initial_receipt(
-    action: str, pid: int, bundle_id: str, set_path: Path, play_for_seconds: int | None
+    action: str,
+    pid: int,
+    bundle_id: str,
+    set_path: Path,
+    play_for_seconds: int | None,
+    attempt_id: str | None = None,
 ) -> dict:
     if action == "focus-window":
         actions = {
@@ -82,7 +136,10 @@ def _initial_receipt(
         }
     return {
         "format": FORMAT,
+        "clock_id": CLOCK_ID,
         "status": "stopped",
+        "receipt_state": "pending" if attempt_id else None,
+        "attempt_id": attempt_id,
         "phase": "preflight",
         "action": action,
         "read_only": action == "inspect",
@@ -93,6 +150,188 @@ def _initial_receipt(
         "manual_inspection_required": False,
         "error": "native helper has not run; no action was attempted",
     }
+
+
+def _validate_pending_ack(
+    ack_path: Path,
+    *,
+    receipt_identity: tuple[int, int],
+    attempt_id: str,
+) -> tuple[bool, tuple[int, int] | None]:
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(ack_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.getuid()
+            or before.st_nlink != 1
+            or before.st_mode & 0o077
+            or before.st_size > 4096
+        ):
+            raise ValueError("pending acknowledgment ownership or mode is unsafe")
+        chunks: list[bytes] = []
+        remaining = 4097
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 4096))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(descriptor)
+        path_after = ack_path.lstat()
+        if (
+            (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+            or (before.st_dev, before.st_ino) != (path_after.st_dev, path_after.st_ino)
+            or not stat.S_ISREG(path_after.st_mode)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or len(raw) != before.st_size
+        ):
+            raise ValueError("pending acknowledgment changed while being read")
+        payload = json.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        return False, None
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("pending acknowledgment is unreadable") from error
+    except ValueError:
+        raise
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("format") != "codex-devtools-live-transport-pending-ack-v1"
+        or payload.get("attempt_id") != attempt_id
+        or payload.get("pending_device") != receipt_identity[0]
+        or payload.get("pending_inode") != receipt_identity[1]
+    ):
+        raise ValueError(
+            "pending acknowledgment does not match the launch-ready receipt"
+        )
+    return True, (after.st_dev, after.st_ino)
+
+
+def _wait_for_pending_ack(
+    ack_path: Path,
+    *,
+    receipt_identity: tuple[int, int],
+    attempt_id: str,
+    timeout_seconds: float,
+) -> tuple[int, int]:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        acknowledged, ack_identity = _validate_pending_ack(
+            ack_path,
+            receipt_identity=receipt_identity,
+            attempt_id=attempt_id,
+        )
+        if acknowledged:
+            if ack_identity is None:
+                raise ValueError("pending acknowledgment identity is unavailable")
+            return ack_identity
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "caller did not acknowledge the launch-ready pending receipt"
+            )
+        time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+
+
+def read_active_transport_checkpoint(
+    path: Path,
+    *,
+    expected_attempt_id: str,
+    pid: int,
+    bundle_id: str,
+    set_path: Path,
+    now_monotonic_ns: int,
+    max_age_ns: int = 500_000_000,
+    safety_margin_ns: int = 10_000_000,
+) -> dict:
+    """Read one fresh verified Play checkpoint before its native Stop deadline."""
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or os.path.normpath(str(path)) != str(path)
+        or type(now_monotonic_ns) is not int
+        or now_monotonic_ns <= 0
+        or type(max_age_ns) is not int
+        or max_age_ns <= 0
+        or type(safety_margin_ns) is not int
+        or safety_margin_ns < 0
+    ):
+        raise ValueError("active checkpoint read bounds or path are invalid")
+    try:
+        if str(uuid.UUID(expected_attempt_id)) != expected_attempt_id:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(
+            "active checkpoint attempt ID must be a canonical UUID"
+        ) from error
+    try:
+        checkpoint = _read_private_json(
+            path, max_bytes=65_536, label="active checkpoint"
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("active checkpoint is unreadable or malformed") from error
+
+    def timestamp(name: str) -> int:
+        value = checkpoint.get(name) if isinstance(checkpoint, dict) else None
+        if not isinstance(value, str) or not value.isdecimal():
+            raise ValueError(f"active checkpoint {name} is invalid")
+        parsed = int(value)
+        if parsed <= 0:
+            raise ValueError(f"active checkpoint {name} is invalid")
+        return parsed
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError("active checkpoint must be an object")
+    target = checkpoint.get("target")
+    published = timestamp("published_at_monotonic_ns_decimal")
+    play_pressed = timestamp("play_started_at_monotonic_ns_decimal")
+    play_observed = timestamp("play_on_observed_monotonic_ns_decimal")
+    deadline = timestamp("stop_deadline_monotonic_ns_decimal")
+    expires = timestamp("expires_at_monotonic_ns_decimal")
+    if (
+        checkpoint.get("format") != ACTIVE_CHECKPOINT_FORMAT
+        or checkpoint.get("receipt_state") != "active"
+        or checkpoint.get("status") != "playing"
+        or checkpoint.get("attempt_id") != expected_attempt_id
+        or checkpoint.get("clock_id") != CLOCK_ID
+        or not isinstance(target, dict)
+        or target.get("pid") != pid
+        or target.get("bundle_identifier") != bundle_id
+        or type(target.get("process_generation")) is not int
+        or target["process_generation"] <= 0
+        or type(target.get("launch_date_epoch_ms")) is not int
+        or checkpoint.get("set_url") != set_path.as_uri()
+        or not isinstance(checkpoint.get("set_sha256"), str)
+        or len(checkpoint["set_sha256"]) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in checkpoint["set_sha256"]
+        )
+        or checkpoint.get("play_readback") != "verified"
+        or play_pressed > play_observed
+        or play_observed > published
+        or published >= deadline
+        or deadline >= expires
+        or type(checkpoint.get("maximum_play_seconds")) is not int
+        or not 1 <= checkpoint["maximum_play_seconds"] <= MAX_PLAY_SECONDS
+        or type(checkpoint.get("stop_ack_allowance_seconds")) is not int
+        or checkpoint["stop_ack_allowance_seconds"] != 2
+        or deadline - play_pressed != checkpoint["maximum_play_seconds"] * 1_000_000_000
+        or expires - deadline != 2_000_000_000
+        or now_monotonic_ns < published
+        or now_monotonic_ns - published > max_age_ns
+        or now_monotonic_ns + safety_margin_ns >= deadline
+        or now_monotonic_ns >= expires
+    ):
+        raise ValueError(
+            "active checkpoint is stale, mismatched, expired or too close to Stop"
+        )
+    return checkpoint
 
 
 def _valid_report(
@@ -114,6 +353,7 @@ def _valid_report(
         or target.get("bundle_identifier") != bundle_id
         or report.get("set_url") != set_path.as_uri()
         or report.get("action") != action
+        or report.get("clock_id") != CLOCK_ID
         or report.get("read_only") is not (action == "inspect")
         or type(report.get("manual_inspection_required")) is not bool
     ):
@@ -770,6 +1010,11 @@ def _native_command(
     margin_seconds: int | None = None,
     require_arrangement_start: bool = False,
     stop_ack_allowance_seconds: int | None = None,
+    attempt_id: str | None = None,
+    active_checkpoint_path: Path | None = None,
+    set_sha256: str | None = None,
+    expected_pending_device: int | None = None,
+    expected_pending_inode: int | None = None,
 ) -> list[str]:
     command = [
         str(binary),
@@ -790,6 +1035,21 @@ def _native_command(
         command.append("--execute")
     if play_for_seconds is not None:
         command.extend(("--play-for-seconds", str(play_for_seconds)))
+    if action == "play":
+        if attempt_id is None or active_checkpoint_path is None or set_sha256 is None:
+            raise ValueError(
+                "Play requires a reserved active checkpoint and Set identity"
+            )
+        command.extend(("--attempt-id", attempt_id))
+        command.extend(("--active-checkpoint", str(active_checkpoint_path)))
+        command.extend(("--set-sha256", set_sha256))
+        if (expected_pending_device is None) != (expected_pending_inode is None):
+            raise ValueError(
+                "expected pending device and inode must be supplied together"
+            )
+        if expected_pending_device is not None:
+            command.extend(("--expected-pending-device", str(expected_pending_device)))
+            command.extend(("--expected-pending-inode", str(expected_pending_inode)))
     if expected_count is not None:
         command.extend(("--expected-count", str(expected_count)))
     if baseline_path is not None and baseline_hash is not None:
@@ -840,6 +1100,9 @@ def run_live_transport(
     play_for_seconds: int | None = None,
     expected_count: int | None = None,
     receipt_path: Path | None = None,
+    pending_ack_path: Path | None = None,
+    pending_ack_timeout_seconds: float = 10.0,
+    attempt_id: str | None = None,
     execute: bool = False,
     window_identity: str | None = None,
     expected_generation: int | None = None,
@@ -856,6 +1119,7 @@ def run_live_transport(
     _margin_seconds: int | None = None,
     _require_arrangement_start: bool = False,
     _stop_ack_allowance_seconds: int | None = None,
+    _attempt_id: str | None = None,
 ) -> dict:
     """Inspect by default; explicitly play briefly or stop one exact Set."""
     if platform.system() != "Darwin":
@@ -895,6 +1159,11 @@ def run_live_transport(
         (float(position_x), float(position_y)) if position_x is not None else None
     )
     source_set = _set_file(set_path)
+    set_sha256 = (
+        hashlib.sha256(source_set.read_bytes()).hexdigest()
+        if execute and action == "play"
+        else None
+    )
     if not execute:
         if action in {"focus-window", "position-window"}:
             if play_for_seconds is not None or expected_count is not None:
@@ -962,6 +1231,30 @@ def run_live_transport(
             )
         selected_action = action
 
+    if pending_ack_path is not None:
+        if selected_action != "play" or not execute:
+            raise ValueError("pending acknowledgment is valid only for explicit Play")
+        if (
+            receipt_path is None
+            or not isinstance(pending_ack_timeout_seconds, (int, float))
+            or isinstance(pending_ack_timeout_seconds, bool)
+            or not math.isfinite(pending_ack_timeout_seconds)
+            or not 0.05 <= pending_ack_timeout_seconds <= MAX_PENDING_ACK_WAIT_SECONDS
+        ):
+            raise ValueError("pending acknowledgment path or wait bound is invalid")
+        receipt_path = _safe_new_path(receipt_path, "receipt")
+        pending_ack_path = _safe_new_path(pending_ack_path, "pending acknowledgment")
+        if receipt_path == pending_ack_path:
+            raise ValueError("pending acknowledgment must use a distinct path")
+        if receipt_path.parent != pending_ack_path.parent:
+            raise ValueError(
+                "pending acknowledgment and receipt must share one directory"
+            )
+    elif pending_ack_timeout_seconds != 10.0:
+        raise ValueError(
+            "pending acknowledgment timeout requires its acknowledgment path"
+        )
+
     ready_values = (
         _ready_monotonic_ns,
         _capture_seconds,
@@ -1014,8 +1307,22 @@ def run_live_transport(
             "prepared helper is valid only for Play and must be a regular file"
         )
 
+    attempt_id = attempt_id if attempt_id is not None else _attempt_id
+    if execute and selected_action in {"play", "stop"}:
+        if attempt_id is None:
+            attempt_id = str(uuid.uuid4())
+        try:
+            if str(uuid.UUID(attempt_id)) != attempt_id:
+                raise ValueError
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError("transport attempt ID must be a canonical UUID") from error
     initial = _initial_receipt(
-        selected_action, pid, expected_bundle_id, source_set, play_for_seconds
+        selected_action,
+        pid,
+        expected_bundle_id,
+        source_set,
+        play_for_seconds,
+        attempt_id,
     )
     if selected_action in {"focus-window", "position-window"} and not execute:
         initial["read_only"] = True
@@ -1084,11 +1391,67 @@ def run_live_transport(
     identity = None
     if execute or selected_action in {"focus-window", "position-window"}:
         receipt_path = _safe_new_path(receipt_path, "receipt")
-        identity = _write_new_json(receipt_path, initial)
+        identity = _write_new_json(receipt_path, initial, mode=0o600)
+        if selected_action == "play":
+            os.chmod(receipt_path, 0o600)
 
-    def save(report: dict) -> dict:
+    def save(report: dict, *, terminal: bool = True) -> dict:
         nonlocal identity
+        if attempt_id is not None:
+            report["attempt_id"] = attempt_id
+            if terminal:
+                unknown = report.get("manual_inspection_required") is True or any(
+                    isinstance(row, dict) and row.get("outcome") == "unknown"
+                    for row in (report.get("actions") or {}).values()
+                )
+                report["receipt_state"] = (
+                    "terminal_success"
+                    if report.get("status") == "complete"
+                    else "terminal_unknown"
+                    if unknown
+                    else "terminal_refusal"
+                )
+            else:
+                report["receipt_state"] = "pending"
         if receipt_path is not None and identity is not None:
+            current = receipt_path.lstat()
+            if (current.st_dev, current.st_ino) != identity:
+                try:
+                    active = _read_private_json(
+                        receipt_path,
+                        max_bytes=65_536,
+                        label="active Play checkpoint",
+                    )
+                except (
+                    OSError,
+                    UnicodeError,
+                    json.JSONDecodeError,
+                    TypeError,
+                    ValueError,
+                ) as error:
+                    raise ValueError(
+                        "active Play checkpoint became unreadable"
+                    ) from error
+                if (
+                    selected_action != "play"
+                    or not isinstance(active, dict)
+                    or active.get("format") != ACTIVE_CHECKPOINT_FORMAT
+                    or active.get("attempt_id") != attempt_id
+                    or active.get("receipt_state") != "active"
+                    or active.get("clock_id") != CLOCK_ID
+                    or active.get("set_url") != source_set.as_uri()
+                    or active.get("set_sha256") != set_sha256
+                    or not stat.S_ISREG(current.st_mode)
+                    or stat.S_ISLNK(current.st_mode)
+                    or current.st_uid != os.getuid()
+                    or current.st_nlink != 1
+                    or current.st_mode & 0o077
+                    or current.st_size > 65_536
+                ):
+                    raise ValueError(
+                        "receipt identity changed outside the guarded active checkpoint"
+                    )
+                identity = (current.st_dev, current.st_ino)
             identity = _replace_owned_json(receipt_path, identity, report)
         return report
 
@@ -1134,7 +1497,7 @@ def run_live_transport(
             if selected_action == "play":
                 initial["phase"] = "output-isolation-preflight"
                 initial["error"] = "complete output Sync inspection has not passed"
-                save(initial)
+                save(initial, terminal=False)
                 try:
                     baseline = run_live_midi_sync(
                         pid,
@@ -1164,6 +1527,50 @@ def run_live_transport(
                     initial["error"] = str(error)
                     return save(initial)
 
+            pending_acknowledgment = None
+            if pending_ack_path is not None:
+                launch_ready = {
+                    **initial,
+                    "receipt_state": "pending",
+                    "launch_ready": True,
+                }
+                identity = _replace_owned_json(receipt_path, identity, launch_ready)
+                try:
+                    ack_identity = _wait_for_pending_ack(
+                        pending_ack_path,
+                        receipt_identity=identity,
+                        attempt_id=attempt_id,
+                        timeout_seconds=float(pending_ack_timeout_seconds),
+                    )
+                    pending_acknowledgment = {
+                        "state": "verified",
+                        "attempt_id": attempt_id,
+                        "pending_device": identity[0],
+                        "pending_inode": identity[1],
+                        "ack_device": ack_identity[0],
+                        "ack_inode": ack_identity[1],
+                    }
+                    ack_stat = pending_ack_path.lstat()
+                    if (
+                        stat.S_ISLNK(ack_stat.st_mode)
+                        or (
+                            ack_stat.st_dev,
+                            ack_stat.st_ino,
+                        )
+                        != ack_identity
+                    ):
+                        raise ValueError(
+                            "pending acknowledgment changed after validation"
+                        )
+                    pending_ack_path.unlink()
+                except (OSError, TimeoutError, ValueError) as error:
+                    refused = {
+                        **initial,
+                        "phase": "pending-acknowledgment",
+                        "error": str(error),
+                    }
+                    save(refused)
+                    return refused
             command = _native_command(
                 binary,
                 pid=pid,
@@ -1189,6 +1596,17 @@ def run_live_transport(
                 margin_seconds=_margin_seconds,
                 require_arrangement_start=_require_arrangement_start,
                 stop_ack_allowance_seconds=_stop_ack_allowance_seconds,
+                attempt_id=attempt_id if selected_action == "play" else None,
+                active_checkpoint_path=receipt_path
+                if selected_action == "play"
+                else None,
+                set_sha256=set_sha256,
+                expected_pending_device=identity[0]
+                if pending_ack_path is not None
+                else None,
+                expected_pending_inode=identity[1]
+                if pending_ack_path is not None
+                else None,
             )
             try:
                 result = subprocess.run(
@@ -1377,6 +1795,8 @@ def run_live_transport(
                     if execute or selected_action in {"focus-window", "position-window"}
                     else uncertain
                 )
+            if pending_acknowledgment is not None and isinstance(report, dict):
+                report["pending_acknowledgment"] = pending_acknowledgment
             return (
                 save(report)
                 if execute or selected_action in {"focus-window", "position-window"}

@@ -4,6 +4,7 @@ import Dispatch
 import Foundation
 
 let MAX_PACKET_DATA_BYTES = 256
+let MONOTONIC_CLOCK_ID = "devtools.macos.dispatch-time.uptime-ns/v1"
 
 struct CapturedPacket: Codable {
     let sequence: Int
@@ -89,6 +90,7 @@ struct SourceIdentity: Codable {
 
 struct CaptureResult: Codable {
     var status = "failed"
+    var clock_id = MONOTONIC_CLOCK_ID
     var runID = ""
     var processID: Int32 = 0
     var requestedSourceUID: Int32 = 0
@@ -139,11 +141,12 @@ func resolveSource(_ uid: Int32) -> (MIDIEndpointRef, SourceIdentity)? {
 func emitReady(runID: String, sourceUID: Int32, processID: Int32) throws {
     let marker: [String: Any] = [
         "event": "READY",
-        "schema": "codex-devtools.raw-midi-source-ready/v1",
+        "schema": "codex-devtools.raw-midi-source-ready/v2",
         "run_id": runID,
         "source_uid": sourceUID,
         "process_id": processID,
         "connected": true,
+        "clock_id": MONOTONIC_CLOCK_ID,
         "observed_monotonic_nanoseconds": DispatchTime.now().uptimeNanoseconds
     ]
     var data = try JSONSerialization.data(withJSONObject: marker, options: [.sortedKeys])

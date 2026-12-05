@@ -41,7 +41,7 @@ APPROVED = (
 )
 
 
-def make_original():
+def make_original(*, checkbox_count=9):
     descriptions = [
         ("Synthetic Port A: MIDI Input: Track", 1),
         ("Synthetic Port A: MIDI Input: Sync", 1),
@@ -53,6 +53,10 @@ def make_original():
         ("Synthetic Output B: MIDI Output: Sync", 0),
         ("Synthetic unrelated checkbox", 0),
     ]
+    descriptions.extend(
+        (f"Synthetic unrelated checkbox {index}", 0)
+        for index in range(len(descriptions) + 1, checkbox_count + 1)
+    )
     elements = [
         {
             "index": index,
@@ -850,6 +854,28 @@ class CombinedRestoreTests(unittest.TestCase):
             unapproved_target,
             {row["description"] for row in current["checkboxes"]},
         )
+
+    def test_122_control_restore_rejects_one_unapproved_mismatch(self):
+        original_input, original_sync = make_original(checkbox_count=122)
+        current = make_current((original_input, original_sync))
+        self.assertEqual(len(original_sync["checkboxes"]), 122)
+        target = next(
+            row
+            for row in current["checkboxes"]
+            if row["description"] == "Synthetic unrelated checkbox 122"
+        )
+        target["value"] = 1
+        with self.assertRaisesRegex(ValueError, "outside approved"):
+            preview(
+                original_input,
+                original_sync,
+                current,
+                pid=PID,
+                bundle=BUNDLE,
+                input_count=INPUT_COUNT,
+                output_count=OUTPUT_COUNT,
+                approved_descriptions=APPROVED,
+            )
 
     def test_partial_restore_lists_only_authorized_target_still_off(self):
         original_input, original_sync = make_original()

@@ -6,10 +6,17 @@ import hashlib
 import platform
 import subprocess
 import tempfile
+import uuid
+from itertools import permutations
 from pathlib import Path
 
 from . import live_transport_control
-from .midi_source_capture import capture_source
+from .live_midi_inputs_control import FLAGS as INPUT_FLAGS
+from .live_midi_inputs_control import run_live_midi_inputs
+from .live_midi_sync_control import run_live_midi_sync
+from .live_track_route import observe_live_track_output_route
+from .midi_capture import endpoints as midi_endpoints
+from .midi_source_capture import MONOTONIC_CLOCK_ID, capture_source
 
 MAX_CALLBACK_SECONDS = live_transport_control.NATIVE_TIMEOUT_SECONDS
 PROFILES = {
@@ -29,7 +36,160 @@ PROFILES = {
         "stop_ack_allowance_seconds": 2,
         "require_arrangement_start": True,
     },
+    "one-case-preflight": {
+        "play_seconds": 2,
+        "capture_seconds": 24,
+        "tail_seconds": 1,
+        "margin_seconds": 2,
+        "stop_ack_allowance_seconds": 2,
+        "require_arrangement_start": True,
+    },
 }
+
+
+def _preflight_capture_play(
+    *,
+    pid: int,
+    expected_bundle_id: str,
+    set_path: Path,
+    expected_input_count: int,
+    expected_output_count: int,
+    source_uid: int,
+    expected_source_name: str,
+    input_route_name: str,
+    expected_track_name: str,
+    expected_output_type: str,
+    expected_output_channel: str,
+) -> dict:
+    """Read exact host, settings and endpoint state before opening a listener."""
+    transport = live_transport_control.run_live_transport(
+        pid, expected_bundle_id=expected_bundle_id, set_path=set_path, action="inspect"
+    )
+    if (
+        transport.get("status") != "observed"
+        or transport.get("action") != "inspect"
+        or transport.get("read_only") is not True
+        or transport.get("set_url") != set_path.as_uri()
+        or not isinstance(transport.get("target"), dict)
+        or transport["target"].get("pid") != pid
+        or transport["target"].get("bundle_identifier") != expected_bundle_id
+        or not isinstance(transport.get("transport"), dict)
+        or any(
+            transport["transport"].get(key) != 0
+            for key in ("play", "link", "arrangement_record", "session_record")
+        )
+    ):
+        raise ValueError("exact Set transport preflight did not verify stopped state")
+
+    sync = run_live_midi_sync(
+        pid, expected_bundle_id=expected_bundle_id, expected_count=expected_output_count
+    )
+    inputs = run_live_midi_inputs(
+        pid, expected_bundle_id=expected_bundle_id, expected_count=expected_input_count
+    )
+    settings = sync.get("settings_window")
+    if (
+        sync.get("status") != "observed"
+        or sync.get("read_only") is not True
+        or sync.get("expected_output_count") != expected_output_count
+        or not isinstance(sync.get("outputs"), list)
+        or len(sync["outputs"]) != expected_output_count
+        or any(
+            not isinstance(row, dict) or row.get("value") != 0
+            for row in sync["outputs"]
+        )
+        or not isinstance(settings, dict)
+        or settings.get("title") != "Settings"
+        or not isinstance(settings.get("identity"), str)
+    ):
+        raise ValueError("complete MIDI Output Sync Settings preflight did not pass")
+    input_settings = inputs.get("settings_window")
+    checkboxes = inputs.get("checkboxes")
+    route_rows = (
+        [
+            row
+            for row in checkboxes
+            if isinstance(row, dict)
+            and isinstance(row.get("description"), str)
+            and row["description"].startswith(f"{input_route_name}: MIDI Input: ")
+        ]
+        if isinstance(checkboxes, list)
+        else []
+    )
+    route_flags = {
+        row["description"].rpartition(": MIDI Input: ")[2]: row for row in route_rows
+    }
+    if (
+        inputs.get("status") != "observed"
+        or inputs.get("read_only") is not True
+        or inputs.get("expected_input_count") != expected_input_count
+        or not isinstance(input_settings, dict)
+        or input_settings.get("title") != "Settings"
+        or input_settings.get("identity") != settings.get("identity")
+        or len(route_rows) != len(INPUT_FLAGS)
+        or set(route_flags) != set(INPUT_FLAGS)
+        or any(row.get("value") != 0 for row in route_flags.values())
+    ):
+        raise ValueError("named MIDI input route is missing, ambiguous or enabled")
+
+    endpoint_matches = [
+        endpoint
+        for endpoint in midi_endpoints()
+        if isinstance(endpoint, dict)
+        and endpoint.get("direction") == "source"
+        and endpoint.get("offline") is False
+        and endpoint.get("uniqueID") == source_uid
+        and expected_source_name in (endpoint.get("name"), endpoint.get("displayName"))
+    ]
+    if len(endpoint_matches) != 1:
+        raise ValueError(
+            "exact online MIDI source name and UID did not resolve uniquely"
+        )
+    set_sha256 = hashlib.sha256(set_path.read_bytes()).hexdigest()
+    route = observe_live_track_output_route(
+        pid=pid,
+        expected_bundle_id=expected_bundle_id,
+        set_path=set_path,
+        expected_track_name=expected_track_name,
+        expected_output_type=expected_output_type,
+        expected_output_channel=expected_output_channel,
+    )
+    route_target = route.get("target")
+    if (
+        route.get("status") != "observed"
+        or route.get("read_only") is not True
+        or route.get("set_url") != transport["set_url"]
+        or route.get("set_sha256") != set_sha256
+        or not isinstance(route_target, dict)
+        or route_target.get("pid") != pid
+        or route_target.get("bundle_identifier") != expected_bundle_id
+        or route.get("track_name") != expected_track_name
+        or route.get("output_type") != expected_output_type
+        or route.get("output_channel") != expected_output_channel
+    ):
+        raise ValueError("case-named Live track route did not bind to this exact Set")
+    return {
+        "status": "passed",
+        "exact_set_transport": {
+            "set_url": transport["set_url"],
+            "set_sha256": set_sha256,
+            "play": transport["transport"]["play"],
+        },
+        "settings": {
+            "window_identity": settings["identity"],
+            "input_count": expected_input_count,
+            "output_count": expected_output_count,
+            "named_input_route": input_route_name,
+            "output_sync_all_off": True,
+            "named_input_route_all_off": True,
+        },
+        "source_endpoint": {
+            "name": expected_source_name,
+            "unique_id": source_uid,
+            "offline": False,
+        },
+        "live_track_output_route": route,
+    }
 
 
 def assess_one_case_timing(
@@ -104,6 +264,207 @@ def assess_one_case_timing(
         and type(packet.get("observedMonotonicNanoseconds")) is int
         and play_press <= packet["observedMonotonicNanoseconds"] < stop_press
     ]
+    note_debt: dict[tuple[int, int], int] = {}
+    play_note_debt: dict[tuple[int, int], int] = {}
+    note_ons = 0
+    note_offs = 0
+    play_note_ons = 0
+    play_note_releases = 0
+    raw_note_events = []
+    parsed_note_events = []
+    packet_messages_assessable = True
+    packet_message_errors = []
+    note_event_order_assessable = True
+    note_event_order_errors = []
+    note_packet_core_timestamps = {}
+    for packet_index, packet in enumerate(observed_packets):
+        raw = packet.get("bytes") if isinstance(packet, dict) else None
+        if (
+            not isinstance(raw, list)
+            or not raw
+            or any(type(value) is not int or not 0 <= value <= 255 for value in raw)
+        ):
+            packet_messages_assessable = False
+            packet_message_errors.append(
+                {
+                    "sequence": packet.get("sequence")
+                    if isinstance(packet, dict)
+                    else None,
+                    "reason": "raw packet bytes are missing or invalid",
+                }
+            )
+            continue
+        timestamp = packet.get("observedMonotonicNanoseconds")
+        core_timestamp = packet.get("coreMIDITimestamp")
+        sequence = packet.get("sequence")
+        byte_offset = 0
+        packet_has_note_events = False
+        while byte_offset < len(raw):
+            status_byte = raw[byte_offset]
+            if not 0x80 <= status_byte <= 0xEF:
+                packet_messages_assessable = False
+                packet_message_errors.append(
+                    {
+                        "sequence": sequence,
+                        "byte_offset": byte_offset,
+                        "reason": "system, running-status, or data byte is unsupported",
+                    }
+                )
+                break
+            message_length = 2 if status_byte & 0xF0 in (0xC0, 0xD0) else 3
+            message_end = byte_offset + message_length
+            if message_end > len(raw):
+                packet_messages_assessable = False
+                packet_message_errors.append(
+                    {
+                        "sequence": sequence,
+                        "byte_offset": byte_offset,
+                        "reason": "truncated channel-voice message",
+                    }
+                )
+                break
+            data = raw[byte_offset + 1 : message_end]
+            if any(value > 0x7F for value in data):
+                packet_messages_assessable = False
+                packet_message_errors.append(
+                    {
+                        "sequence": sequence,
+                        "byte_offset": byte_offset,
+                        "reason": "channel-voice data byte is outside the 7-bit range",
+                    }
+                )
+                break
+            status = status_byte & 0xF0
+            if status in (0x80, 0x90):
+                packet_has_note_events = True
+                pitch, velocity = data
+                identity = (status_byte & 0x0F, pitch)
+                is_on = status == 0x90 and velocity != 0
+                parsed_note_events.append(
+                    (
+                        packet_index,
+                        byte_offset,
+                        identity,
+                        is_on,
+                        timestamp,
+                        core_timestamp,
+                        sequence,
+                        packet.get("sourceUniqueID"),
+                    )
+                )
+            byte_offset = message_end
+        if packet_has_note_events:
+            # Compare only CoreMIDI host ticks here. Do not compare them with
+            # the separately sampled monotonic-nanosecond callback times.
+            # Zero means "now", not an ordered numeric event timestamp.
+            if type(core_timestamp) is not int or core_timestamp <= 0:
+                note_event_order_assessable = False
+                note_event_order_errors.append(
+                    {
+                        "sequence": sequence,
+                        "core_midi_timestamp": core_timestamp,
+                        "reason": "note packet has zero or unavailable CoreMIDI event time",
+                    }
+                )
+            else:
+                note_packet_core_timestamps[packet_index] = core_timestamp
+
+    note_packets = sorted(note_packet_core_timestamps.items())
+    timestamp_groups = []
+    previous_note_packet_core_timestamp = None
+    for packet_index, core_timestamp in note_packets:
+        if (
+            previous_note_packet_core_timestamp is not None
+            and core_timestamp < previous_note_packet_core_timestamp
+        ):
+            note_event_order_assessable = False
+            note_event_order_errors.append(
+                {
+                    "sequence": observed_packets[packet_index].get("sequence"),
+                    "core_midi_timestamp": core_timestamp,
+                    "previous_core_midi_timestamp": previous_note_packet_core_timestamp,
+                    "reason": "note packet CoreMIDI event time moves backward in packet sequence",
+                }
+            )
+        if timestamp_groups and core_timestamp == previous_note_packet_core_timestamp:
+            timestamp_groups[-1].append(packet_index)
+        else:
+            timestamp_groups.append([packet_index])
+        previous_note_packet_core_timestamp = core_timestamp
+
+    events_by_packet = {}
+    for event in parsed_note_events:
+        events_by_packet.setdefault(event[0], []).append(event)
+    if note_event_order_assessable:
+        order_invariant, order_error = _all_packet_orders_have_same_debt_result(
+            events_by_packet,
+            timestamp_groups,
+            play_press=play_press,
+            stop_press=stop_press,
+            capture_end=capture_end,
+        )
+        if not order_invariant:
+            note_event_order_assessable = False
+            note_event_order_errors.append({"reason": order_error})
+
+    for (
+        _,
+        byte_offset,
+        identity,
+        is_on,
+        timestamp,
+        core_timestamp,
+        sequence,
+        event_source_uid,
+    ) in parsed_note_events:
+        if is_on:
+            note_debt[identity] = note_debt.get(identity, 0) + 1
+            note_ons += 1
+            kind = "note_on"
+            if type(timestamp) is int and play_press <= timestamp < stop_press:
+                play_note_debt[identity] = play_note_debt.get(identity, 0) + 1
+                play_note_ons += 1
+        else:
+            note_debt[identity] = max(0, note_debt.get(identity, 0) - 1)
+            note_offs += 1
+            kind = "note_off"
+            if type(timestamp) is int and timestamp <= capture_end:
+                pending_play_notes = play_note_debt.get(identity, 0)
+                if pending_play_notes:
+                    play_note_debt[identity] = pending_play_notes - 1
+                    play_note_releases += 1
+        raw_note_events.append(
+            {
+                "sequence": sequence,
+                "byte_offset": byte_offset,
+                "source_unique_id": event_source_uid,
+                "observed_monotonic_nanoseconds": timestamp,
+                "core_midi_timestamp": core_timestamp,
+                "channel": identity[0] + 1,
+                "pitch": identity[1],
+                "kind": kind,
+            }
+        )
+    raw_releases = (
+        packet_messages_assessable
+        and note_event_order_assessable
+        and note_ons > 0
+        and note_offs > 0
+        and not any(note_debt.values())
+    )
+    play_note_release = (
+        packet_messages_assessable
+        and note_event_order_assessable
+        and play_note_ons > 0
+        and play_note_releases > 0
+        and not any(play_note_debt.values())
+    )
+    same_clock = (
+        ready.get("clock_id") == MONOTONIC_CLOCK_ID
+        and isinstance(native, dict)
+        and native.get("clock_id") == MONOTONIC_CLOCK_ID
+        and transport.get("clock_id") == MONOTONIC_CLOCK_ID
+    )
     target = transport.get("target")
     transport_state = transport.get("transport")
     before_stop = transport.get("transport_before_stop")
@@ -149,10 +510,14 @@ def assess_one_case_timing(
         and source_matches
         and packet_timestamps_valid
         and bool(play_packets)
+        and raw_releases
+        and play_note_release
+        and same_clock
         and semantic
         and position_matches
         else "failed",
-        "same_monotonic_clock": True,
+        "same_monotonic_clock": same_clock,
+        "clock_id": MONOTONIC_CLOCK_ID,
         "capture_started_monotonic_ns": capture_start,
         "ready_monotonic_ns": marker_ns,
         "play_pressed_monotonic_ns": play_press,
@@ -170,11 +535,141 @@ def assess_one_case_timing(
         "source_uid_matches": source_matches,
         "packet_timestamps_in_capture_window": packet_timestamps_valid,
         "packet_count": len(observed_packets),
+        "packet_messages_assessable": packet_messages_assessable,
+        "packet_message_errors": packet_message_errors,
+        "note_event_order_assessable": note_event_order_assessable,
+        "note_event_order_errors": note_event_order_errors,
         "packets_during_play": len(play_packets),
+        "ready_observed": True,
+        "play_overlap": {
+            "status": "observed" if play_note_ons else "missing",
+            "packet_count": len(play_packets),
+            "positive_note_on_count": play_note_ons,
+        },
+        "play_note_release": {
+            "positive_note_on_count": play_note_ons,
+            "matched_release_count": (
+                play_note_releases if note_event_order_assessable else None
+            ),
+            "all_play_note_debt_released": note_event_order_assessable
+            and not any(play_note_debt.values()),
+            "passed": play_note_release,
+        },
+        "raw_releases": {
+            "note_on_count": note_ons,
+            "note_off_count": note_offs,
+            "zero_note_debt": note_event_order_assessable
+            and not any(note_debt.values()),
+            "passed": raw_releases,
+            "event_order_basis": (
+                "packet sequence with byte offset within packet; equal CoreMIDI ticks "
+                "are admitted only when all packet orders have identical raw and Play "
+                "debt and matched-release outcomes"
+            ),
+            "events": raw_note_events,
+        },
+        "tail": {
+            "stop_off_observed_monotonic_ns": stop_off,
+            "capture_end_monotonic_ns": capture_end,
+            "duration_ns": tail_ns,
+            "minimum_ns": 1_000_000_000,
+            "passed": tail_met,
+        },
         "transport_semantics_match": semantic,
         "arrangement_start_matches": position_matches,
         "arrangement_position_observed_monotonic_ns": position_observed_at,
     }
+
+
+def _all_packet_orders_have_same_debt_result(
+    events_by_packet: dict[int, list[tuple]],
+    timestamp_groups: list[list[int]],
+    *,
+    play_press: int,
+    stop_press: int,
+    capture_end: int,
+) -> tuple[bool, str]:
+    """Exhaust equal-tick packet orders and require one final debt result."""
+    max_ambiguous_evaluations = 4096
+    max_states = 4096
+    max_state_transitions = 1_000_000
+    # The ambiguity budget is global to this full assessment. Deterministic
+    # singleton/disjoint groups are applied once per reachable state instead.
+
+    def freeze(debt: dict[tuple[int, int], int]) -> tuple:
+        return tuple(sorted((key, value) for key, value in debt.items() if value))
+
+    states = {((), (), 0)}
+    ambiguous_evaluations = 0
+    state_transitions = 0
+    for packet_group in timestamp_groups:
+        seen_identities = set()
+        pairwise_disjoint = True
+        for packet_index in packet_group:
+            packet_identities = {event[2] for event in events_by_packet[packet_index]}
+            if seen_identities.intersection(packet_identities):
+                pairwise_disjoint = False
+                break
+            seen_identities.update(packet_identities)
+        ambiguous_group = len(packet_group) > 1 and not pairwise_disjoint
+        next_states = set()
+        for raw_state, play_state, release_count in states:
+            for packet_order in (
+                permutations(packet_group)
+                if ambiguous_group
+                else (tuple(packet_group),)
+            ):
+                if ambiguous_group:
+                    ambiguous_evaluations += 1
+                state_transitions += 1
+                if ambiguous_evaluations > max_ambiguous_evaluations:
+                    return (
+                        False,
+                        "overlapping-key equal-timestamp exploration exceeds the global order bound",
+                    )
+                if state_transitions > max_state_transitions:
+                    return (
+                        False,
+                        "reachable debt-state propagation exceeds the global work bound",
+                    )
+                raw_debt = dict(raw_state)
+                play_debt = dict(play_state)
+                matched_play_releases = release_count
+                for packet_index in packet_order:
+                    for event in events_by_packet[packet_index]:
+                        _, _, identity, is_on, observed_ns, *_ = event
+                        if is_on:
+                            raw_debt[identity] = raw_debt.get(identity, 0) + 1
+                            if (
+                                type(observed_ns) is int
+                                and play_press <= observed_ns < stop_press
+                            ):
+                                play_debt[identity] = play_debt.get(identity, 0) + 1
+                        else:
+                            raw_debt[identity] = max(0, raw_debt.get(identity, 0) - 1)
+                            if type(observed_ns) is int and observed_ns <= capture_end:
+                                pending = play_debt.get(identity, 0)
+                                if pending:
+                                    play_debt[identity] = pending - 1
+                                    matched_play_releases += 1
+                next_states.add(
+                    (freeze(raw_debt), freeze(play_debt), matched_play_releases)
+                )
+                if len(next_states) > max_states:
+                    return (
+                        False,
+                        "equal-timestamp debt state space exceeds the exhaustive bound",
+                    )
+        states = next_states
+    if len(states) != 1:
+        return (
+            False,
+            "cross-packet order changes final raw debt or in-Play release result",
+        )
+    return (
+        True,
+        "all permitted packet orders yield the same final debt and release result",
+    )
 
 
 def _capture_profile(
@@ -187,9 +682,16 @@ def _capture_profile(
     expected_output_count: int,
     capture_out: Path,
     transport_receipt: Path,
+    expected_source_name: str | None = None,
+    expected_input_count: int | None = None,
+    input_route_name: str | None = None,
+    expected_track_name: str | None = None,
+    expected_output_type: str | None = None,
+    expected_output_channel: str | None = None,
     max_events: int = 256,
     max_bytes: int = 4096,
 ) -> dict:
+    attempt_id = str(uuid.uuid4())
     if profile_name not in PROFILES:
         raise ValueError(
             "capture-play profile must be one of the fixed approved profiles"
@@ -226,6 +728,62 @@ def _capture_profile(
         raise ValueError("source UID must be a signed 32-bit integer")
     if type(expected_output_count) is not int or not 1 <= expected_output_count <= 128:
         raise ValueError("expected output count must be between 1 and 128")
+    preflight = None
+    if profile_name == "one-case-preflight":
+        if (
+            type(expected_input_count) is not int
+            or not 1 <= expected_input_count <= 128
+        ):
+            preflight_error = "preflight profile requires expected MIDI input row count"
+        elif any(
+            not isinstance(value, str) or not value.strip()
+            for value in (
+                expected_source_name,
+                input_route_name,
+                expected_track_name,
+                expected_output_type,
+                expected_output_channel,
+            )
+        ):
+            preflight_error = "preflight profile requires exact source, input route, track and output route names"
+        else:
+            preflight_error = None
+        if preflight_error is not None:
+            return {
+                "format": "codex-devtools-capture-play-v1",
+                "status": "refused",
+                "attempt_id": attempt_id,
+                "phase": "pre-listener-preflight",
+                "error": preflight_error,
+                "capture": None,
+                "transport_outcome": {"status": "not_attempted"},
+                "preflight": {"status": "failed"},
+            }
+        try:
+            preflight = _preflight_capture_play(
+                pid=pid,
+                expected_bundle_id=expected_bundle_id,
+                set_path=set_path,
+                expected_input_count=expected_input_count,
+                expected_output_count=expected_output_count,
+                source_uid=source_uid,
+                expected_source_name=expected_source_name,
+                input_route_name=input_route_name,
+                expected_track_name=expected_track_name,
+                expected_output_type=expected_output_type,
+                expected_output_channel=expected_output_channel,
+            )
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+            return {
+                "format": "codex-devtools-capture-play-v1",
+                "status": "refused",
+                "attempt_id": attempt_id,
+                "phase": "pre-listener-preflight",
+                "error": str(error),
+                "capture": None,
+                "transport_outcome": {"status": "not_attempted"},
+                "preflight": {"status": "failed"},
+            }
 
     source = Path(live_transport_control.__file__).with_name("live_transport.swift")
     outcome: dict = {
@@ -237,10 +795,11 @@ def _capture_profile(
         try:
             compilation = live_transport_control._compile_helper(source, helper)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            if profile_name == "one-case":
+            if profile_name in {"one-case", "one-case-preflight"}:
                 return {
                     "format": "codex-devtools-capture-play-v1",
                     "status": "failed",
+                    "attempt_id": attempt_id,
                     "profile": {
                         "name": profile_name,
                         **profile,
@@ -269,10 +828,11 @@ def _capture_profile(
                 "transport": None,
             }
         if compilation.returncode != 0:
-            if profile_name == "one-case":
+            if profile_name in {"one-case", "one-case-preflight"}:
                 return {
                     "format": "codex-devtools-capture-play-v1",
                     "status": "failed",
+                    "attempt_id": attempt_id,
                     "profile": {
                         "name": profile_name,
                         **profile,
@@ -303,6 +863,38 @@ def _capture_profile(
                 "transport": None,
             }
 
+        if profile_name == "one-case-preflight":
+            try:
+                preflight = _preflight_capture_play(
+                    pid=pid,
+                    expected_bundle_id=expected_bundle_id,
+                    set_path=set_path,
+                    expected_input_count=expected_input_count,
+                    expected_output_count=expected_output_count,
+                    source_uid=source_uid,
+                    expected_source_name=expected_source_name,
+                    input_route_name=input_route_name,
+                    expected_track_name=expected_track_name,
+                    expected_output_type=expected_output_type,
+                    expected_output_channel=expected_output_channel,
+                )
+            except (
+                OSError,
+                TypeError,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as error:
+                return {
+                    "format": "codex-devtools-capture-play-v1",
+                    "status": "refused",
+                    "attempt_id": attempt_id,
+                    "phase": "pre-listener-preflight",
+                    "error": str(error),
+                    "capture": None,
+                    "transport_outcome": {"status": "not_attempted"},
+                    "preflight": {"status": "failed"},
+                }
+
         def play_from_ready(marker: dict) -> None:
             nonlocal outcome
             try:
@@ -322,9 +914,11 @@ def _capture_profile(
                     _margin_seconds=margin_seconds,
                     _require_arrangement_start=profile["require_arrangement_start"],
                     _stop_ack_allowance_seconds=stop_ack_allowance_seconds,
+                    _attempt_id=attempt_id,
                 )
                 outcome = {
                     "status": report.get("status", "failed"),
+                    "attempt_id": attempt_id,
                     "run_id": marker["run_id"],
                     "ready_monotonic_nanoseconds": marker[
                         "observed_monotonic_nanoseconds"
@@ -361,7 +955,7 @@ def _capture_profile(
         if capture.get("status") == "captured" and outcome.get("status") == "complete"
         else "failed"
     )
-    if profile_name == "one-case":
+    if profile_name in {"one-case", "one-case-preflight"}:
         ready = capture.get("ready")
         capture_id_matches = isinstance(ready, dict) and ready.get(
             "run_id"
@@ -392,9 +986,10 @@ def _capture_profile(
             or not artifacts_complete
         ):
             status = "failed"
-        return {
+        result = {
             "format": "codex-devtools-capture-play-v1",
             "status": status,
+            "attempt_id": attempt_id,
             "profile": {
                 "name": profile_name,
                 **profile,
@@ -408,9 +1003,13 @@ def _capture_profile(
             "timing": timing,
             "artifacts": artifacts,
         }
+        if preflight is not None:
+            result["preflight"] = preflight
+        return result
     return {
         "format": "codex-devtools-row5-capture-play-v1",
         "status": status,
+        "attempt_id": attempt_id,
         "profile": {
             "play_seconds": play_seconds,
             "capture_seconds": capture_seconds,
@@ -431,3 +1030,8 @@ def capture_stock_random(**kwargs: object) -> dict:
 def capture_one_case(**kwargs: object) -> dict:
     """Run the fixed short guarded capture profile."""
     return _capture_profile("one-case", **kwargs)
+
+
+def capture_one_case_preflight(**kwargs: object) -> dict:
+    """Opt in to pre-listener Set, MIDI Settings and route observation gates."""
+    return _capture_profile("one-case-preflight", **kwargs)

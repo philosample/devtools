@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 from codex_devtools.cli import main
 from codex_devtools.live_transport_control import FORMAT, run_live_transport
-from codex_devtools.midi_source_capture import READY_SCHEMA
+from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
 
 PID = 384
 BUNDLE = "com.ableton.live"
@@ -41,6 +42,7 @@ def zero_sync_baseline():
 def complete_play_report(set_path):
     return {
         "format": FORMAT,
+        "clock_id": MONOTONIC_CLOCK_ID,
         "status": "complete",
         "phase": "complete",
         "action": "play",
@@ -76,6 +78,887 @@ from codex_devtools.row5_capture_play import capture_stock_random
 
 
 class Row5CapturePlayTests(unittest.TestCase):
+    def test_timing_decodes_coalesced_messages_and_refuses_unassessable_bytes(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 5,
+                        "bytes": [
+                            0x90,
+                            60,
+                            100,
+                            0x80,
+                            60,
+                            0,
+                            0x90,
+                            67,
+                            100,
+                            0x90,
+                            67,
+                            0,
+                            0xB0,
+                            1,
+                            64,
+                        ],
+                    }
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        args = {
+            "pid": PID,
+            "bundle_id": BUNDLE,
+            "set_path": set_path,
+            "source_uid": 7123,
+        }
+
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["status"], "passed")
+        self.assertTrue(timing["packet_messages_assessable"])
+        self.assertEqual(timing["raw_releases"]["note_on_count"], 2)
+        self.assertEqual(timing["raw_releases"]["note_off_count"], 2)
+        self.assertEqual(
+            [event["pitch"] for event in timing["raw_releases"]["events"]],
+            [60, 60, 67, 67],
+        )
+        self.assertEqual(
+            [event["kind"] for event in timing["raw_releases"]["events"]],
+            ["note_on", "note_off", "note_on", "note_off"],
+        )
+        self.assertEqual(
+            [event["byte_offset"] for event in timing["raw_releases"]["events"]],
+            [0, 3, 6, 9],
+        )
+        self.assertTrue(
+            all(
+                event["sequence"] == 5
+                and event["source_unique_id"] == 7123
+                and event["observed_monotonic_nanoseconds"] == 12 * billion
+                and event["core_midi_timestamp"] == 500
+                for event in timing["raw_releases"]["events"]
+            )
+        )
+
+        # A coalesced payload containing extra unmatched notes must not be
+        # discarded as if no note activity occurred.
+        capture["native"]["packets"] = [
+            {
+                "sourceUniqueID": 7123,
+                "coreMIDITimestamp": 501,
+                "observedMonotonicNanoseconds": 12 * billion,
+                "sequence": 5,
+                "bytes": [0x90, 64, 100, 0x90, 67, 100],
+            }
+        ]
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["status"], "failed")
+        self.assertFalse(timing["raw_releases"]["zero_note_debt"])
+        self.assertEqual(
+            [event["pitch"] for event in timing["raw_releases"]["events"]],
+            [64, 67],
+        )
+
+        for malformed in ([0x90, 60], [0x90, 60, 100, 0x80], [0xF0, 1, 0xF7]):
+            with self.subTest(malformed=malformed):
+                capture["native"]["packets"] = [
+                    {
+                        "sourceUniqueID": 7123,
+                        "coreMIDITimestamp": 502,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 5,
+                        "bytes": malformed,
+                    }
+                ]
+                timing = assess_one_case_timing(ready, capture, transport, **args)
+                self.assertEqual(timing["status"], "failed")
+                self.assertFalse(timing["packet_messages_assessable"])
+                self.assertFalse(timing["play_note_release"]["passed"])
+                self.assertTrue(timing["packet_message_errors"])
+
+    def test_timing_refuses_cross_packet_note_order_without_strict_coremidi_time(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        args = {
+            "pid": PID,
+            "bundle_id": BUNDLE,
+            "set_path": set_path,
+            "source_uid": 7123,
+        }
+
+        def assess(core_timestamps):
+            packets = [
+                {
+                    "sourceUniqueID": 7123,
+                    "observedMonotonicNanoseconds": 12 * billion,
+                    "sequence": index,
+                    "bytes": raw,
+                }
+                for index, raw in enumerate(([0x90, 60, 100], [0x80, 60, 0]))
+            ]
+            for packet, timestamp in zip(packets, core_timestamps, strict=True):
+                if timestamp is not None:
+                    packet["coreMIDITimestamp"] = timestamp
+            capture = {
+                "native": {
+                    "clock_id": MONOTONIC_CLOCK_ID,
+                    "startedMonotonicNanoseconds": 9 * billion,
+                    "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                    "packets": packets,
+                }
+            }
+            return assess_one_case_timing(ready, capture, transport, **args)
+
+        for case, timestamps in (
+            ("inverted", (200, 100)),
+            ("equal-across-packets", (200, 200)),
+            ("zero-sentinel", (0, 100)),
+            ("missing", (100, None)),
+        ):
+            with self.subTest(case=case):
+                timing = assess(timestamps)
+                self.assertEqual(timing["status"], "failed")
+                self.assertFalse(timing["note_event_order_assessable"])
+                self.assertTrue(timing["note_event_order_errors"])
+                self.assertFalse(timing["raw_releases"]["passed"])
+                self.assertFalse(timing["raw_releases"]["zero_note_debt"])
+                self.assertFalse(timing["play_note_release"]["passed"])
+                self.assertFalse(
+                    timing["play_note_release"]["all_play_note_debt_released"]
+                )
+
+    def test_equal_tick_packets_with_distinct_notes_are_admitted(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 0,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "bytes": [0x90, 60, 100, 0x80, 60, 0],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 1,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 13 * billion,
+                        "bytes": [0x90, 67, 100, 0x80, 67, 0],
+                    },
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 15 * billion,
+                "stop_off_observed_monotonic_ns": 15 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "passed")
+        self.assertTrue(timing["note_event_order_assessable"])
+        self.assertTrue(timing["raw_releases"]["passed"])
+        self.assertTrue(timing["play_note_release"]["passed"])
+        self.assertEqual(timing["play_note_release"]["matched_release_count"], 2)
+        self.assertEqual(
+            [
+                (event["sequence"], event["pitch"], event["byte_offset"])
+                for event in timing["raw_releases"]["events"]
+            ],
+            [(0, 60, 0), (0, 60, 3), (1, 67, 0), (1, 67, 3)],
+        )
+
+        capture["native"]["packets"] = [
+            {
+                "sourceUniqueID": 7123,
+                "sequence": sequence,
+                "coreMIDITimestamp": 600 + sequence // 6,
+                "observedMonotonicNanoseconds": 12 * billion,
+                "bytes": [0x90, 60 + sequence, 100, 0x80, 60 + sequence, 0],
+            }
+            for sequence in range(36)
+        ]
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "passed")
+        self.assertTrue(timing["note_event_order_assessable"])
+        self.assertTrue(timing["raw_releases"]["passed"])
+        self.assertTrue(timing["play_note_release"]["passed"])
+        self.assertEqual(timing["play_note_release"]["matched_release_count"], 36)
+
+    def test_long_strictly_ordered_note_trace_does_not_consume_tie_budget(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        for packet_count in (4096, 4097):
+            with self.subTest(packet_count=packet_count):
+                capture = {
+                    "native": {
+                        "clock_id": MONOTONIC_CLOCK_ID,
+                        "startedMonotonicNanoseconds": 9 * billion,
+                        "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                        "packets": [
+                            {
+                                "sourceUniqueID": 7123,
+                                "sequence": sequence,
+                                "coreMIDITimestamp": sequence + 1,
+                                "observedMonotonicNanoseconds": 12 * billion,
+                                "bytes": [
+                                    0x90,
+                                    60 + sequence % 12,
+                                    100,
+                                    0x80,
+                                    60 + sequence % 12,
+                                    0,
+                                ],
+                            }
+                            for sequence in range(packet_count)
+                        ],
+                    }
+                }
+                timing = assess_one_case_timing(
+                    ready,
+                    capture,
+                    transport,
+                    pid=PID,
+                    bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                )
+                self.assertEqual(timing["status"], "passed")
+                self.assertEqual(timing["packet_count"], packet_count)
+                self.assertTrue(timing["note_event_order_assessable"])
+                self.assertEqual(timing["raw_releases"]["note_on_count"], packet_count)
+                self.assertEqual(
+                    timing["play_note_release"]["matched_release_count"],
+                    packet_count,
+                )
+
+    def test_overlapping_equal_tick_work_still_fails_closed_at_global_budget(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": sequence,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "bytes": ([0x90, 60, 100] if sequence < 7 else [0x80, 60, 0]),
+                    }
+                    for sequence in range(13)
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "failed")
+        self.assertFalse(timing["note_event_order_assessable"])
+        self.assertIn(
+            "global order bound", timing["note_event_order_errors"][0]["reason"]
+        )
+        self.assertIsNone(timing["play_note_release"]["matched_release_count"])
+
+    def test_equal_tick_order_checks_play_boundary_classification(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 0,
+                        "coreMIDITimestamp": 100,
+                        "observedMonotonicNanoseconds": 10_500_000_000,
+                        "bytes": [0x90, 60, 100],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 1,
+                        "coreMIDITimestamp": 200,
+                        "observedMonotonicNanoseconds": 10_600_000_000,
+                        "bytes": [0x80, 60, 0],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 2,
+                        "coreMIDITimestamp": 200,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "bytes": [0x90, 60, 100],
+                    },
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "failed")
+        self.assertFalse(timing["note_event_order_assessable"])
+        self.assertIn(
+            "cross-packet order changes", timing["note_event_order_errors"][0]["reason"]
+        )
+        self.assertFalse(timing["raw_releases"]["passed"])
+        self.assertFalse(timing["play_note_release"]["passed"])
+        self.assertIsNone(timing["play_note_release"]["matched_release_count"])
+
+    def test_transport_and_capture_sources_share_uptime_clock_and_real_boundaries(self):
+        root = Path(__file__).resolve().parents[1] / "codex_devtools"
+        transport = (root / "live_transport.swift").read_text(encoding="utf-8")
+        capture = (root / "midi_source_capture.swift").read_text(encoding="utf-8")
+        self.assertIn("DispatchTime.now().uptimeNanoseconds", transport)
+        self.assertIn('"clock_id": transportClockID', transport)
+        self.assertIn('receipt["stop_attempt_at_monotonic_ns"] = $0', transport)
+        self.assertIn('receipt["stop_play_readback_at_monotonic_ns"] = $0', transport)
+        self.assertIn(
+            'receipt["stop_attempt_at_monotonic_ns_decimal"] = String($0)',
+            transport,
+        )
+        self.assertIn(
+            'receipt["stop_play_readback_at_monotonic_ns_decimal"] = String($0)',
+            transport,
+        )
+        self.assertIn("DispatchTime.now().uptimeNanoseconds", capture)
+        for field in (
+            'receipt["play_started_at_monotonic_ns"] = $0',
+            'receipt["play_on_observed_monotonic_ns"] = $0',
+            'receipt["stop_pressed_at_monotonic_ns"] = $0',
+            'receipt["stop_off_observed_monotonic_ns"] = $0',
+        ):
+            self.assertIn(field, transport)
+        self.assertIn(
+            "observedMonotonicNanoseconds: DispatchTime.now().uptimeNanoseconds",
+            capture,
+        )
+        self.assertIn(
+            '"observed_monotonic_nanoseconds": DispatchTime.now().uptimeNanoseconds',
+            capture,
+        )
+
+    def test_pre_listener_failure_refuses_without_starting_listener_or_play(self):
+        from codex_devtools.row5_capture_play import capture_one_case_preflight
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            settings = {"title": "Settings", "identity": "window-123"}
+            transport = {
+                "status": "observed",
+                "action": "inspect",
+                "read_only": True,
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+            sync = {
+                "status": "observed",
+                "read_only": True,
+                "expected_output_count": 18,
+                "settings_window": settings,
+                "outputs": [{"value": 0} for _ in range(18)],
+            }
+            inputs = {
+                "status": "observed",
+                "read_only": True,
+                "expected_input_count": 12,
+                "settings_window": settings,
+                "checkboxes": [
+                    {
+                        "description": f"IAC Driver Studio Capture: MIDI Input: {flag}",
+                        "value": 0,
+                    }
+                    for flag in ("Track", "Sync", "Remote Control")
+                ],
+            }
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    return_value=transport,
+                ) as inspect_transport,
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_sync",
+                    return_value=sync,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                    return_value=inputs,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.midi_endpoints",
+                    return_value=[
+                        {
+                            "direction": "source",
+                            "uniqueID": 7123,
+                            "offline": False,
+                            "name": "Mock IAC",
+                            "displayName": "Mock IAC",
+                        }
+                    ],
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.observe_live_track_output_route",
+                    side_effect=ValueError("exact route unavailable"),
+                ) as route_read,
+                patch("codex_devtools.row5_capture_play.capture_source") as capture,
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
+                ) as compile_helper,
+            ):
+                result = capture_one_case_preflight(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertIn("exact route unavailable", result["error"])
+        self.assertRegex(result["attempt_id"], r"^[0-9a-f-]{36}$")
+        self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
+        capture.assert_not_called()
+        compile_helper.assert_not_called()
+        route_read.assert_called_once()
+        inspect_transport.assert_called_once_with(
+            PID,
+            expected_bundle_id=BUNDLE,
+            set_path=set_path,
+            action="inspect",
+        )
+
+    def test_stale_second_preflight_refuses_after_compile_but_before_listener(self):
+        from codex_devtools.row5_capture_play import capture_one_case_preflight
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play._preflight_capture_play",
+                    side_effect=[
+                        {"status": "passed"},
+                        ValueError("route snapshot stale before listener startup"),
+                    ],
+                ) as preflight,
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+                    return_value=subprocess.CompletedProcess([], 0, "", ""),
+                ) as compile_helper,
+                patch("codex_devtools.row5_capture_play.capture_source") as capture,
+            ):
+                result = capture_one_case_preflight(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertIn("stale before listener", result["error"])
+        self.assertEqual(preflight.call_count, 2)
+        compile_helper.assert_called_once()
+        capture.assert_not_called()
+
+    def test_preflight_reads_exact_stopped_set_settings_endpoint_and_route_observer(
+        self,
+    ):
+        from codex_devtools.row5_capture_play import _preflight_capture_play
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            set_path = Path(temporary) / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            calls = []
+            transport = {
+                "status": "observed",
+                "action": "inspect",
+                "read_only": True,
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+            settings = {"title": "Settings", "identity": "window-123"}
+            sync = {
+                "status": "observed",
+                "read_only": True,
+                "expected_output_count": 2,
+                "settings_window": settings,
+                "outputs": [{"value": 0}, {"value": 0}],
+            }
+            inputs = {
+                "status": "observed",
+                "read_only": True,
+                "expected_input_count": 1,
+                "settings_window": settings,
+                "checkboxes": [
+                    {
+                        "description": f"IAC Driver Studio Capture: MIDI Input: {flag}",
+                        "value": 0,
+                    }
+                    for flag in ("Track", "Sync", "Remote Control")
+                ],
+            }
+
+            def inspect(*_args, **kwargs):
+                calls.append("transport")
+                self.assertEqual(kwargs["action"], "inspect")
+                return transport
+
+            def inspect_sync(*_args, **_kwargs):
+                calls.append("sync")
+                return sync
+
+            def inspect_inputs(*_args, **_kwargs):
+                calls.append("inputs")
+                return inputs
+
+            def endpoints():
+                calls.append("endpoints")
+                return [
+                    {
+                        "direction": "source",
+                        "uniqueID": 7123,
+                        "offline": False,
+                        "name": "Mock IAC",
+                        "displayName": "Mock IAC",
+                    }
+                ]
+
+            def route_read(*_args, **_kwargs):
+                calls.append("case-named-track-route")
+                return {
+                    "status": "observed",
+                    "read_only": True,
+                    "set_url": set_path.as_uri(),
+                    "set_sha256": hashlib.sha256(set_path.read_bytes()).hexdigest(),
+                    "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                    "track_name": "fixture:refocus-01a20a4f:seed-anchor",
+                    "output_type": "IAC Driver (Studio Capture)",
+                    "output_channel": "Ch. 10",
+                }
+
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    side_effect=inspect,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_sync",
+                    side_effect=inspect_sync,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                    side_effect=inspect_inputs,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.midi_endpoints",
+                    side_effect=endpoints,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.observe_live_track_output_route",
+                    side_effect=route_read,
+                ),
+            ):
+                result = _preflight_capture_play(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    expected_input_count=1,
+                    expected_output_count=2,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    input_route_name="IAC Driver Studio Capture",
+                    expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                )
+        self.assertEqual(
+            calls,
+            ["transport", "sync", "inputs", "endpoints", "case-named-track-route"],
+        )
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["source_endpoint"]["unique_id"], 7123)
+        self.assertEqual(
+            result["live_track_output_route"]["output_type"],
+            "IAC Driver (Studio Capture)",
+        )
+        self.assertEqual(result["live_track_output_route"]["output_channel"], "Ch. 10")
+
+    def test_preflight_rejects_wrong_set_or_live_settings_before_endpoint_resolution(
+        self,
+    ):
+        from codex_devtools.row5_capture_play import _preflight_capture_play
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            set_path = Path(temporary) / "case.als"
+            set_path.write_bytes(b"offline Set fixture")
+            for mutated in (
+                {"set_url": "file:///wrong.als"},
+                {
+                    "transport": {
+                        "play": 1,
+                        "link": 0,
+                        "arrangement_record": 0,
+                        "session_record": 0,
+                    }
+                },
+            ):
+                transport = {
+                    "status": "observed",
+                    "action": "inspect",
+                    "read_only": True,
+                    "set_url": set_path.as_uri(),
+                    "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                    "transport": {
+                        "play": 0,
+                        "link": 0,
+                        "arrangement_record": 0,
+                        "session_record": 0,
+                    },
+                    **mutated,
+                }
+                with (
+                    patch(
+                        "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                        return_value=transport,
+                    ),
+                    patch(
+                        "codex_devtools.row5_capture_play.midi_endpoints"
+                    ) as endpoints,
+                    self.assertRaisesRegex(ValueError, "exact Set transport"),
+                ):
+                    _preflight_capture_play(
+                        pid=PID,
+                        expected_bundle_id=BUNDLE,
+                        set_path=set_path,
+                        expected_input_count=1,
+                        expected_output_count=2,
+                        source_uid=7123,
+                        expected_source_name="Mock IAC",
+                        input_route_name="IAC Driver Studio Capture",
+                        expected_track_name="fixture:refocus-01a20a4f:seed-anchor",
+                        expected_output_type="IAC Driver (Studio Capture)",
+                        expected_output_channel="Ch. 10",
+                    )
+                endpoints.assert_not_called()
+
     def test_cli_routes_exact_inputs_to_composite_command(self):
         output = StringIO()
         with (
@@ -153,7 +1036,64 @@ class Row5CapturePlayTests(unittest.TestCase):
         with redirect_stdout(help_output), self.assertRaises(SystemExit) as raised:
             main(["midi", "capture-play", "--help"])
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("--profile {one-case}", help_output.getvalue())
+        self.assertIn("--profile {one-case,one-case-preflight}", help_output.getvalue())
+
+    def test_preflight_cli_routes_exact_case_track_and_output_expectations(self):
+        output = StringIO()
+        with (
+            patch(
+                "codex_devtools.row5_capture_play.capture_one_case_preflight",
+                return_value={"status": "captured_and_played"},
+            ) as capture,
+            redirect_stdout(output),
+        ):
+            code = main(
+                [
+                    "midi",
+                    "capture-play",
+                    "--profile",
+                    "one-case-preflight",
+                    "--pid",
+                    "384",
+                    "--expected-bundle-id",
+                    BUNDLE,
+                    "--set",
+                    "/private/tmp/case.als",
+                    "--expected-output-count",
+                    "18",
+                    "--source-uid",
+                    "7123",
+                    "--expected-source-name",
+                    "Mock IAC",
+                    "--expected-input-count",
+                    "12",
+                    "--input-route-name",
+                    "IAC Driver Studio Capture",
+                    "--expected-track-name",
+                    "fixture:refocus-01a20a4f:seed-anchor",
+                    "--expected-output-type",
+                    "IAC Driver (Studio Capture)",
+                    "--expected-output-channel",
+                    "Ch. 10",
+                    "--capture-out",
+                    "/private/tmp/capture.json",
+                    "--transport-receipt",
+                    "/private/tmp/transport.json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(output.getvalue()), {"status": "captured_and_played"}
+        )
+        self.assertEqual(
+            capture.call_args.kwargs["expected_track_name"],
+            "fixture:refocus-01a20a4f:seed-anchor",
+        )
+        self.assertEqual(
+            capture.call_args.kwargs["expected_output_type"],
+            "IAC Driver (Studio Capture)",
+        )
+        self.assertEqual(capture.call_args.kwargs["expected_output_channel"], "Ch. 10")
 
     def test_guarded_transport_accepts_16_and_rejects_17(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
@@ -217,6 +1157,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "source_uid": 7123,
                 "process_id": 384,
                 "connected": True,
+                "clock_id": MONOTONIC_CLOCK_ID,
                 "observed_monotonic_nanoseconds": 9_000_000_000,
             }
 
@@ -287,6 +1228,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "source_uid": 7123,
                 "process_id": 901,
                 "connected": True,
+                "clock_id": MONOTONIC_CLOCK_ID,
                 "observed_monotonic_nanoseconds": 10_000_000_000,
             }
 
@@ -314,6 +1256,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 ]
                 native = {
                     "status": "captured",
+                    "clock_id": MONOTONIC_CLOCK_ID,
                     "runID": marker["run_id"],
                     "processID": marker["process_id"],
                     "requestedSourceUID": source_uid,
@@ -361,6 +1304,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 self.assertEqual(kwargs["_stop_ack_allowance_seconds"], 2)
                 report = {
                     "status": "complete",
+                    "clock_id": MONOTONIC_CLOCK_ID,
                     "play_started_at_monotonic_ns": 11_000_000_000,
                     "play_on_observed_monotonic_ns": 11_000_001_000,
                     "stop_pressed_at_monotonic_ns": 13_000_000_000,
@@ -575,8 +1519,10 @@ class Row5CapturePlayTests(unittest.TestCase):
 
         billion = 1_000_000_000
         ready = {"observed_monotonic_nanoseconds": 10 * billion}
+        ready["clock_id"] = MONOTONIC_CLOCK_ID
         capture = {
             "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
                 "startedMonotonicNanoseconds": 9 * billion,
                 "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
                 "completedMonotonicNanoseconds": 90 * billion,
@@ -584,11 +1530,22 @@ class Row5CapturePlayTests(unittest.TestCase):
                     {
                         "sourceUniqueID": 7123,
                         "observedMonotonicNanoseconds": 11 * billion + 5,
-                    }
+                        "sequence": 0,
+                        "coreMIDITimestamp": 100,
+                        "bytes": [0x90, 60, 100],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 1,
+                        "coreMIDITimestamp": 200,
+                        "bytes": [0x80, 60, 0],
+                    },
                 ],
             }
         }
         transport = {
+            "clock_id": MONOTONIC_CLOCK_ID,
             "play_started_at_monotonic_ns": 11 * billion,
             "play_on_observed_monotonic_ns": 11 * billion + 10,
             "stop_pressed_at_monotonic_ns": 13 * billion,
@@ -629,6 +1586,16 @@ class Row5CapturePlayTests(unittest.TestCase):
             assess_one_case_timing(ready, capture, transport, **args)["status"],
             "passed",
         )
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertTrue(timing["ready_observed"])
+        self.assertEqual(timing["play_overlap"]["status"], "observed")
+        self.assertTrue(timing["raw_releases"]["passed"])
+        self.assertEqual(timing["tail"]["duration_ns"], 26_999_999_980)
+        transport["clock_id"] = "wrong-clock"
+        mismatched_clock = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertFalse(mismatched_clock["same_monotonic_clock"])
+        self.assertEqual(mismatched_clock["status"], "failed")
+        transport["clock_id"] = MONOTONIC_CLOCK_ID
         transport.pop("stop_off_observed_monotonic_ns")
         self.assertEqual(
             assess_one_case_timing(ready, capture, transport, **args)["status"],
@@ -647,6 +1614,102 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "arrangement_start_matches"
             ]
         )
+
+    def test_timing_requires_note_on_during_play_and_matching_release(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 10_500_000_000,
+                        "sequence": 0,
+                        "coreMIDITimestamp": 100,
+                        "bytes": [0x99, 60, 100],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "sequence": 1,
+                        "coreMIDITimestamp": 150,
+                        "bytes": [0xB9, 1, 64],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "observedMonotonicNanoseconds": 14 * billion,
+                        "sequence": 2,
+                        "coreMIDITimestamp": 200,
+                        "bytes": [0x89, 60, 0],
+                    },
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        args = {
+            "pid": PID,
+            "bundle_id": BUNDLE,
+            "set_path": set_path,
+            "source_uid": 7123,
+        }
+
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["raw_releases"]["passed"], True)
+        self.assertEqual(timing["play_overlap"]["status"], "missing")
+        self.assertEqual(timing["play_note_release"]["passed"], False)
+        self.assertEqual(timing["status"], "failed")
+
+        capture["native"]["packets"] = [
+            {
+                "sourceUniqueID": 7123,
+                "observedMonotonicNanoseconds": 12 * billion,
+                "sequence": 0,
+                "coreMIDITimestamp": 300,
+                "bytes": [0x99, 60, 100],
+            },
+            {
+                "sourceUniqueID": 7123,
+                "observedMonotonicNanoseconds": 14 * billion,
+                "sequence": 1,
+                "coreMIDITimestamp": 400,
+                "bytes": [0x99, 60, 0],
+            },
+        ]
+        timing = assess_one_case_timing(ready, capture, transport, **args)
+        self.assertEqual(timing["status"], "passed")
+        self.assertEqual(timing["play_note_release"]["matched_release_count"], 1)
+
+        for mismatched_release in ([0x88, 60, 0], [0x99, 61, 0]):
+            with self.subTest(mismatched_release=mismatched_release):
+                capture["native"]["packets"][1]["bytes"] = mismatched_release
+                timing = assess_one_case_timing(ready, capture, transport, **args)
+                self.assertEqual(timing["play_note_release"]["passed"], False)
+                self.assertEqual(timing["status"], "failed")
 
     def test_production_swift_deadline_accepts_on_time_and_refuses_expired_start(self):
         swiftc = shutil.which("swiftc")

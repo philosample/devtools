@@ -29,6 +29,15 @@ def native_result(pid: int) -> subprocess.CompletedProcess:
 
 
 class AxSnapshotTests(unittest.TestCase):
+    def test_window_inventory_reads_ax_document_for_exact_set_binding(self):
+        source = (
+            Path(ax_snapshot.__file__)
+            .with_name("ax_snapshot.swift")
+            .read_text(encoding="utf-8")
+        )
+        self.assertIn("axValue(window, kAXDocumentAttribute as String)", source)
+        self.assertIn('windowRecord["document"] = bounded', source)
+
     def test_no_value_from_children_attribute_is_classified_as_leaf(self):
         source = (
             Path(ax_snapshot.__file__)
