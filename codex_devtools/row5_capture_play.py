@@ -7,6 +7,7 @@ import platform
 import subprocess
 import tempfile
 import uuid
+from itertools import permutations
 from pathlib import Path
 
 from . import live_transport_control
@@ -275,7 +276,7 @@ def assess_one_case_timing(
     packet_message_errors = []
     note_event_order_assessable = True
     note_event_order_errors = []
-    previous_note_packet_core_timestamp = None
+    note_packet_core_timestamps = {}
     for packet_index, packet in enumerate(observed_packets):
         raw = packet.get("bytes") if isinstance(packet, dict) else None
         if (
@@ -365,22 +366,47 @@ def assess_one_case_timing(
                         "reason": "note packet has zero or unavailable CoreMIDI event time",
                     }
                 )
-                previous_note_packet_core_timestamp = None
-            elif previous_note_packet_core_timestamp is None:
-                previous_note_packet_core_timestamp = core_timestamp
-            elif core_timestamp <= previous_note_packet_core_timestamp:
-                note_event_order_assessable = False
-                note_event_order_errors.append(
-                    {
-                        "sequence": sequence,
-                        "core_midi_timestamp": core_timestamp,
-                        "previous_core_midi_timestamp": previous_note_packet_core_timestamp,
-                        "reason": "distinct note packets do not have strictly increasing CoreMIDI event times",
-                    }
-                )
-                previous_note_packet_core_timestamp = core_timestamp
             else:
-                previous_note_packet_core_timestamp = core_timestamp
+                note_packet_core_timestamps[packet_index] = core_timestamp
+
+    note_packets = sorted(note_packet_core_timestamps.items())
+    timestamp_groups = []
+    previous_note_packet_core_timestamp = None
+    for packet_index, core_timestamp in note_packets:
+        if (
+            previous_note_packet_core_timestamp is not None
+            and core_timestamp < previous_note_packet_core_timestamp
+        ):
+            note_event_order_assessable = False
+            note_event_order_errors.append(
+                {
+                    "sequence": observed_packets[packet_index].get("sequence"),
+                    "core_midi_timestamp": core_timestamp,
+                    "previous_core_midi_timestamp": previous_note_packet_core_timestamp,
+                    "reason": "note packet CoreMIDI event time moves backward in packet sequence",
+                }
+            )
+        if timestamp_groups and core_timestamp == previous_note_packet_core_timestamp:
+            timestamp_groups[-1].append(packet_index)
+        else:
+            timestamp_groups.append([packet_index])
+        previous_note_packet_core_timestamp = core_timestamp
+
+    events_by_packet = {}
+    for event in parsed_note_events:
+        events_by_packet.setdefault(event[0], []).append(event)
+    if note_event_order_assessable:
+        order_invariant, order_error = _all_packet_orders_have_same_debt_result(
+            events_by_packet,
+            timestamp_groups,
+            play_press=play_press,
+            stop_press=stop_press,
+            capture_end=capture_end,
+        )
+        if not order_invariant:
+            note_event_order_assessable = False
+            note_event_order_errors.append({"reason": order_error})
+
     for (
         _,
         byte_offset,
@@ -522,7 +548,9 @@ def assess_one_case_timing(
         },
         "play_note_release": {
             "positive_note_on_count": play_note_ons,
-            "matched_release_count": play_note_releases,
+            "matched_release_count": (
+                play_note_releases if note_event_order_assessable else None
+            ),
             "all_play_note_debt_released": note_event_order_assessable
             and not any(play_note_debt.values()),
             "passed": play_note_release,
@@ -533,6 +561,11 @@ def assess_one_case_timing(
             "zero_note_debt": note_event_order_assessable
             and not any(note_debt.values()),
             "passed": raw_releases,
+            "event_order_basis": (
+                "packet sequence with byte offset within packet; equal CoreMIDI ticks "
+                "are admitted only when all packet orders have identical raw and Play "
+                "debt and matched-release outcomes"
+            ),
             "events": raw_note_events,
         },
         "tail": {
@@ -546,6 +579,75 @@ def assess_one_case_timing(
         "arrangement_start_matches": position_matches,
         "arrangement_position_observed_monotonic_ns": position_observed_at,
     }
+
+
+def _all_packet_orders_have_same_debt_result(
+    events_by_packet: dict[int, list[tuple]],
+    timestamp_groups: list[list[int]],
+    *,
+    play_press: int,
+    stop_press: int,
+    capture_end: int,
+) -> tuple[bool, str]:
+    """Exhaust equal-tick packet orders and require one final debt result."""
+    max_evaluations = 4096
+    max_states = 4096
+    # This counter covers every timestamp group and reachable state for one
+    # complete assessment, so complexity cannot grow with group count.
+
+    def freeze(debt: dict[tuple[int, int], int]) -> tuple:
+        return tuple(sorted((key, value) for key, value in debt.items() if value))
+
+    states = {((), (), 0)}
+    evaluations = 0
+    for packet_group in timestamp_groups:
+        next_states = set()
+        for raw_state, play_state, release_count in states:
+            for packet_order in permutations(packet_group):
+                evaluations += 1
+                if evaluations > max_evaluations:
+                    return (
+                        False,
+                        "equal-timestamp order space exceeds the exhaustive evaluation bound",
+                    )
+                raw_debt = dict(raw_state)
+                play_debt = dict(play_state)
+                matched_play_releases = release_count
+                for packet_index in packet_order:
+                    for event in events_by_packet[packet_index]:
+                        _, _, identity, is_on, observed_ns, *_ = event
+                        if is_on:
+                            raw_debt[identity] = raw_debt.get(identity, 0) + 1
+                            if (
+                                type(observed_ns) is int
+                                and play_press <= observed_ns < stop_press
+                            ):
+                                play_debt[identity] = play_debt.get(identity, 0) + 1
+                        else:
+                            raw_debt[identity] = max(0, raw_debt.get(identity, 0) - 1)
+                            if type(observed_ns) is int and observed_ns <= capture_end:
+                                pending = play_debt.get(identity, 0)
+                                if pending:
+                                    play_debt[identity] = pending - 1
+                                    matched_play_releases += 1
+                next_states.add(
+                    (freeze(raw_debt), freeze(play_debt), matched_play_releases)
+                )
+                if len(next_states) > max_states:
+                    return (
+                        False,
+                        "equal-timestamp debt state space exceeds the exhaustive bound",
+                    )
+        states = next_states
+    if len(states) != 1:
+        return (
+            False,
+            "cross-packet order changes final raw debt or in-Play release result",
+        )
+    return (
+        True,
+        "all permitted packet orders yield the same final debt and release result",
+    )
 
 
 def _capture_profile(

@@ -280,6 +280,178 @@ class Row5CapturePlayTests(unittest.TestCase):
                     timing["play_note_release"]["all_play_note_debt_released"]
                 )
 
+    def test_equal_tick_packets_with_distinct_notes_are_admitted(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 0,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "bytes": [0x90, 60, 100, 0x80, 60, 0],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 1,
+                        "coreMIDITimestamp": 500,
+                        "observedMonotonicNanoseconds": 13 * billion,
+                        "bytes": [0x90, 67, 100, 0x80, 67, 0],
+                    },
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 15 * billion,
+                "stop_off_observed_monotonic_ns": 15 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "passed")
+        self.assertTrue(timing["note_event_order_assessable"])
+        self.assertTrue(timing["raw_releases"]["passed"])
+        self.assertTrue(timing["play_note_release"]["passed"])
+        self.assertEqual(timing["play_note_release"]["matched_release_count"], 2)
+        self.assertEqual(
+            [
+                (event["sequence"], event["pitch"], event["byte_offset"])
+                for event in timing["raw_releases"]["events"]
+            ],
+            [(0, 60, 0), (0, 60, 3), (1, 67, 0), (1, 67, 3)],
+        )
+
+        capture["native"]["packets"] = [
+            {
+                "sourceUniqueID": 7123,
+                "sequence": sequence,
+                "coreMIDITimestamp": 600 + sequence // 6,
+                "observedMonotonicNanoseconds": 12 * billion,
+                "bytes": [0x90, 60 + sequence, 100, 0x80, 60 + sequence, 0],
+            }
+            for sequence in range(36)
+        ]
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "failed")
+        self.assertFalse(timing["note_event_order_assessable"])
+        self.assertIn(
+            "evaluation bound", timing["note_event_order_errors"][0]["reason"]
+        )
+
+    def test_equal_tick_order_checks_play_boundary_classification(self):
+        from codex_devtools.row5_capture_play import assess_one_case_timing
+
+        billion = 1_000_000_000
+        set_path = Path("/private/tmp/case.als")
+        ready = {
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "observed_monotonic_nanoseconds": 10 * billion,
+        }
+        capture = {
+            "native": {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "startedMonotonicNanoseconds": 9 * billion,
+                "packetCollectionEndedMonotonicNanoseconds": 40 * billion,
+                "packets": [
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 0,
+                        "coreMIDITimestamp": 100,
+                        "observedMonotonicNanoseconds": 10_500_000_000,
+                        "bytes": [0x90, 60, 100],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 1,
+                        "coreMIDITimestamp": 200,
+                        "observedMonotonicNanoseconds": 10_600_000_000,
+                        "bytes": [0x80, 60, 0],
+                    },
+                    {
+                        "sourceUniqueID": 7123,
+                        "sequence": 2,
+                        "coreMIDITimestamp": 200,
+                        "observedMonotonicNanoseconds": 12 * billion,
+                        "bytes": [0x90, 60, 100],
+                    },
+                ],
+            }
+        }
+        transport = complete_play_report(set_path)
+        transport.update(
+            {
+                "clock_id": MONOTONIC_CLOCK_ID,
+                "play_started_at_monotonic_ns": 11 * billion,
+                "play_on_observed_monotonic_ns": 11 * billion + 10,
+                "stop_pressed_at_monotonic_ns": 13 * billion,
+                "stop_off_observed_monotonic_ns": 13 * billion + 20,
+                "latest_play_start_monotonic_nanoseconds": 27 * billion,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+
+        timing = assess_one_case_timing(
+            ready,
+            capture,
+            transport,
+            pid=PID,
+            bundle_id=BUNDLE,
+            set_path=set_path,
+            source_uid=7123,
+        )
+        self.assertEqual(timing["status"], "failed")
+        self.assertFalse(timing["note_event_order_assessable"])
+        self.assertIn(
+            "cross-packet order changes", timing["note_event_order_errors"][0]["reason"]
+        )
+        self.assertFalse(timing["raw_releases"]["passed"])
+        self.assertFalse(timing["play_note_release"]["passed"])
+        self.assertIsNone(timing["play_note_release"]["matched_release_count"])
+
     def test_transport_and_capture_sources_share_uptime_clock_and_real_boundaries(self):
         root = Path(__file__).resolve().parents[1] / "codex_devtools"
         transport = (root / "live_transport.swift").read_text(encoding="utf-8")
