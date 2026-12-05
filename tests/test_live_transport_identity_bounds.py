@@ -109,10 +109,10 @@ func makeTree(_ total: Int, duplicatePlay: Bool = false) -> AXUIElement {{
     }}
     return root
 }}
-func expectRefusal(_ message: String, _ work: () throws -> Void) throws {{
-    do {{ try work(); throw TransportFailure(phase: "test", message: "expected refusal") }}
+func expectRefusal(_ message: String, _ work: () throws -> Void, label: String = "refusal") throws {{
+    do {{ try work(); throw TransportFailure(phase: "test", message: "expected refusal: \\(label)") }}
     catch let error as TransportFailure {{
-        if !error.message.contains(message) {{ throw error }}
+        if error.phase == "test" || !error.message.contains(message) {{ throw error }}
     }}
 }}
 func findElement(_ root: AXUIElement, identifier: String) -> AXUIElement? {{
@@ -131,6 +131,31 @@ closeButton.failingAttributes.insert(kAXDescriptionAttribute)
 knownTitleBar.children.append(closeButton)
 let controlsWithKnownTitleBar = try exactControls(knownTitleBar)
 precondition(controlsWithKnownTitleBar.count == 5)
+let unrelatedGroup = makeTree(20)
+unrelatedGroup.children.append(
+    FakeAXElement(6100, role: "AXGroup", description: "Mixer", identifier: "Live.Group[0]")
+)
+let opaqueGroup = FakeAXElement(6101, role: "AXGroup")
+opaqueGroup.failingAttributes.insert("AXIdentifier")
+opaqueGroup.failingAttributes.insert(kAXDescriptionAttribute)
+unrelatedGroup.children.append(opaqueGroup)
+let controlsWithUnrelatedGroup = try exactControls(unrelatedGroup)
+precondition(controlsWithUnrelatedGroup.count == 5)
+let wrongRoleIdentifier = makeTree(20)
+wrongRoleIdentifier.children.append(
+    FakeAXElement(6200, role: "AXGroup", identifier: "Transport.Play")
+)
+try expectRefusal("role or identity mismatch", {{ _ = try exactControls(wrongRoleIdentifier) }}, label: "wrong-role ID-only")
+let wrongRoleDescription = makeTree(20)
+wrongRoleDescription.children.append(
+    FakeAXElement(6300, role: "AXGroup", description: "Play")
+)
+try expectRefusal("role or identity mismatch", {{ _ = try exactControls(wrongRoleDescription) }}, label: "wrong-role description-only")
+let wrongRolePair = makeTree(20)
+wrongRolePair.children.append(
+    FakeAXElement(6400, role: "AXGroup", description: "Play", identifier: "Transport.Play")
+)
+try expectRefusal("role or identity mismatch", {{ _ = try exactControls(wrongRolePair) }}, label: "wrong-role paired claim")
 try expectRefusal("element bound") {{ _ = try elementTree([makeTree(1810)]) }}
 try expectRefusal("element bound") {{ _ = try exactControls(makeTree(2049)) }}
 try expectRefusal("bounds are invalid") {{ _ = try elementTree([makeTree(20)], maximumElements: 0, maximumDepth: 32) }}

@@ -541,34 +541,60 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
     var found: [String: Control] = [:]
     for element in tree {
         let elementRole = try role(element)
-        guard elementRole == (kAXButtonRole as String) || elementRole == (kAXCheckBoxRole as String) else {
+        let isControlRole = elementRole == (kAXButtonRole as String)
+            || elementRole == (kAXCheckBoxRole as String)
+        // Container roles often report AXIdentifier as unsupported. Read it
+        // opportunistically before role filtering so any exposed reserved
+        // identifier is rejected, while preserving those normal containers.
+        let identifier = isControlRole
+            ? try optionalStringForIdentity(element, "AXIdentifier")
+            : optionalString(element, "AXIdentifier")
+        let desc = optionalString(element, kAXDescriptionAttribute as String)
+        if !isControlRole {
+            if let expectedName = identifier.flatMap({ namesByIdentifier[$0] }) {
+                throw TransportFailure(
+                    phase: phase,
+                    message: "transport control role or identity mismatch: \(expectedName)"
+                )
+            }
+            if let desc, identifiers[desc] != nil {
+                throw TransportFailure(
+                    phase: phase,
+                    message: "transport control role or identity mismatch: \(desc)"
+                )
+            }
             continue
         }
-        let identifier = try optionalStringForIdentity(element, "AXIdentifier")
-        let desc: String?
+        let controlDescription: String?
         if identifier == nil {
             let subrole = optionalString(element, kAXSubroleAttribute as String)
             let isUnidentifiedTitleBarButton = elementRole == (kAXButtonRole as String)
                 && ["AXCloseButton", "AXMinimizeButton", "AXFullScreenButton"].contains(subrole)
             if isUnidentifiedTitleBarButton {
                 // Live's title-bar buttons expose neither ID nor description.
-                desc = optionalString(element, kAXDescriptionAttribute as String)
+                controlDescription = desc
             } else {
-                desc = try optionalStringForIdentity(element, kAXDescriptionAttribute as String)
+                controlDescription = try optionalStringForIdentity(
+                    element,
+                    kAXDescriptionAttribute as String
+                )
             }
         } else {
-            desc = try optionalStringForIdentity(element, kAXDescriptionAttribute as String)
+            controlDescription = try optionalStringForIdentity(
+                element,
+                kAXDescriptionAttribute as String
+            )
         }
         let expectedName = identifier.flatMap { namesByIdentifier[$0] }
-        if let desc {
-            if let expectedID = identifiers[desc] {
-                let expectedRole = desc == "Stop"
+        if let controlDescription {
+            if let expectedID = identifiers[controlDescription] {
+                let expectedRole = controlDescription == "Stop"
                     ? (kAXButtonRole as String)
                     : (kAXCheckBoxRole as String)
                 guard identifier == expectedID, elementRole == expectedRole else {
                     throw TransportFailure(
                         phase: phase,
-                        message: "transport control role or identity mismatch: \(desc)"
+                        message: "transport control role or identity mismatch: \(controlDescription)"
                     )
                 }
             } else if let expectedName {
@@ -587,15 +613,23 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
         } else {
             continue
         }
-        guard let desc else { throw TransportFailure(phase: phase, message: "transport control identity is incomplete") }
-        guard found[desc] == nil else {
-            throw TransportFailure(phase: phase, message: "duplicate exact transport control: \(desc)")
+        guard let controlDescription else {
+            throw TransportFailure(phase: phase, message: "transport control identity is incomplete")
         }
-        let value: Int? = desc == "Stop" ? nil : try checkboxValue(element)
+        guard found[controlDescription] == nil else {
+            throw TransportFailure(
+                phase: phase,
+                message: "duplicate exact transport control: \(controlDescription)"
+            )
+        }
+        let value: Int? = controlDescription == "Stop" ? nil : try checkboxValue(element)
         guard try enabled(element) else {
-            throw TransportFailure(phase: phase, message: "transport control is disabled: \(desc)")
+            throw TransportFailure(
+                phase: phase,
+                message: "transport control is disabled: \(controlDescription)"
+            )
         }
-        found[desc] = Control(name: desc, element: element, value: value)
+        found[controlDescription] = Control(name: controlDescription, element: element, value: value)
     }
     guard Set(found.keys) == Set(identifiers.keys) else {
         throw TransportFailure(phase: phase, message: "one or more exact transport controls are missing")
