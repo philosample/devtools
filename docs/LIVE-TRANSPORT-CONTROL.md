@@ -35,23 +35,30 @@ each `inspect` still starts a fresh native process and validates its current
 PID, bundle, exact Set URL, and receipt. Play, Stop, focus-window, and
 position-window continue compiling into a fresh temporary directory each time.
 
-After matching the exact Set window by `AXDocument`, transport-control identity
-uses a separate breadth-first bound of 2,048 visited AX rows and depth 32. The
-element count is after CFHash deduplication, matching the existing snapshot row
-count convention; raw child references are also checked against the pending
-queue budget before they are added. The matcher requires one complete
-role/description/identifier match for each transport control, refuses duplicate
-or unreadable candidates, and skips description reads only for known title-bar
-button subroles that do not expose descriptions or identifiers.
-The Settings and Arrangement scans retain the shared 1,500-element, depth-12
-bound. The larger identity bound is limited to that one exact Set window; it
-does not turn an over-limit or incomplete tree into a partial observation. A
-complete exact-title snapshot of one grouped Live Set recorded 1,810 rows at
-observed depth 7 under a depth-32 limit, which motivates this bounded ceiling.
-This is evidence for that snapshot only; the native helper does not consume the
-snapshot's rows. Other Sets may expose larger trees and will still be refused
-at either bound. Each AX message retains its two-second timeout, and the Python
-caller retains its 240-second native-helper timeout.
+Read-only `inspect` matches the exact Set window by `AXDocument`, then uses a
+separate breadth-first bound of 2,048 visited AX rows and depth 32 for its
+transport-control identity observation. This larger bound is inspect-only. It
+does not qualify a Set for Play or Stop. The element count is after CFHash
+deduplication, matching the existing snapshot row count convention; raw child
+references are also checked against the pending queue budget before they are
+added. The matcher requires one complete role/description/identifier match for
+each transport control, refuses duplicate or unreadable candidates, and skips
+description reads only for known title-bar button subroles that do not expose
+descriptions or identifiers.
+
+Play, explicit Stop, and the timed Stop path retain the action identity scan's
+1,500-element, depth-12 bound and fresh identity/duplicate checks. Settings and
+Arrangement scans also retain their shared 1,500-element, depth-12 bound. The
+larger read-only identity bound is limited to one exact Set window; it does not
+turn an over-limit or incomplete tree into a partial observation. A complete
+exact-title snapshot of one grouped Live Set recorded 1,810 rows at observed
+depth 7 under a depth-32 limit, which motivates this bounded inspection
+ceiling. This is evidence for that snapshot only; the native helper does not
+consume the snapshot's rows. Other Sets may expose larger trees and will still
+be refused at either bound. A caller that observes a Set beyond the action
+bound must refuse before opening a capture listener or dispatching Play. Each
+AX message retains its two-second timeout, and the Python caller retains its
+240-second native-helper timeout.
 
 Play requires exactly the independently supplied number of output
 Sync controls to be readable and all off in that inspection. The helper checks

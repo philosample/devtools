@@ -196,6 +196,39 @@ def _preflight_capture_play(
     }
 
 
+def _preflight_one_case_action_capacity(
+    *,
+    pid: int,
+    expected_bundle_id: str,
+    set_path: Path,
+) -> None:
+    """Refuse known ineligible Sets before the legacy one-case listener opens."""
+    transport = live_transport_control.run_live_transport(
+        pid, expected_bundle_id=expected_bundle_id, set_path=set_path
+    )
+    target = transport.get("target")
+    state = transport.get("transport")
+    if (
+        transport.get("status") != "observed"
+        or transport.get("action") != "inspect"
+        or transport.get("read_only") is not True
+        or transport.get("set_url") != set_path.as_uri()
+        or not isinstance(target, dict)
+        or target.get("pid") != pid
+        or target.get("bundle_identifier") != expected_bundle_id
+        or not isinstance(state, dict)
+        or any(
+            state.get(key) != 0
+            for key in ("play", "link", "arrangement_record", "session_record")
+        )
+    ):
+        raise ValueError("exact Set transport preflight did not verify stopped state")
+    if transport.get("guarded_action_eligible") is not True:
+        raise ValueError(
+            "exact Set was observed, but it is outside guarded Play action bounds"
+        )
+
+
 def assess_one_case_timing(
     ready: dict,
     capture: dict,
@@ -798,6 +831,25 @@ def _capture_profile(
                 "capture": None,
                 "transport_outcome": {"status": "not_attempted"},
                 "preflight": {"status": "failed"},
+            }
+
+    if profile_name == "one-case":
+        try:
+            _preflight_one_case_action_capacity(
+                pid=pid,
+                expected_bundle_id=expected_bundle_id,
+                set_path=set_path,
+            )
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+            return {
+                "format": "codex-devtools-capture-play-v1",
+                "status": "refused",
+                "attempt_id": attempt_id,
+                "phase": "pre-listener-preflight",
+                "profile": {"name": profile_name, **profile},
+                "error": str(error),
+                "capture": None,
+                "transport_outcome": {"status": "not_attempted"},
             }
 
     source = Path(live_transport_control.__file__).with_name("live_transport.swift")

@@ -886,6 +886,184 @@ class Row5CapturePlayTests(unittest.TestCase):
             set_path=set_path,
         )
 
+    def test_one_case_observe_only_admission_refuses_before_ready_or_play(self):
+        from codex_devtools.row5_capture_play import capture_one_case_preflight
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "one-case.als"
+            set_path.write_bytes(b"offline one-case fixture")
+            settings = {"title": "Settings", "identity": "window-123"}
+            transport = {
+                "status": "observed",
+                "action": "inspect",
+                "read_only": True,
+                "guarded_action_eligible": False,
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+            sync = {
+                "status": "observed",
+                "read_only": True,
+                "expected_output_count": 18,
+                "settings_window": settings,
+                "outputs": [{"value": 0} for _ in range(18)],
+            }
+            inputs = {
+                "status": "observed",
+                "read_only": True,
+                "expected_input_count": 12,
+                "settings_window": settings,
+                "checkboxes": [
+                    {
+                        "description": f"Mock Input: MIDI Input: {flag}",
+                        "value": 0,
+                    }
+                    for flag in ("Track", "Sync", "Remote Control")
+                ],
+            }
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    return_value=transport,
+                ) as run_transport,
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_sync",
+                    return_value=sync,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.run_live_midi_inputs",
+                    return_value=inputs,
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.midi_endpoints",
+                    return_value=[
+                        {
+                            "direction": "source",
+                            "uniqueID": 7123,
+                            "offline": False,
+                            "name": "Mock IAC",
+                            "displayName": "Mock IAC",
+                        }
+                    ],
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.observe_live_track_output_route",
+                    return_value={
+                        "status": "observed",
+                        "read_only": True,
+                        "set_url": set_path.as_uri(),
+                        "set_sha256": hashlib.sha256(set_path.read_bytes()).hexdigest(),
+                        "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                        "track_name": "fixture:one-case:seed-anchor",
+                        "output_type": "IAC Driver (Studio Capture)",
+                        "output_channel": "Ch. 10",
+                    },
+                ),
+                patch("codex_devtools.row5_capture_play.capture_source") as listener,
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
+                ) as compile_helper,
+            ):
+                result = capture_one_case_preflight(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_source_name="Mock IAC",
+                    expected_input_count=12,
+                    input_route_name="Mock Input",
+                    expected_track_name="fixture:one-case:seed-anchor",
+                    expected_output_type="IAC Driver (Studio Capture)",
+                    expected_output_channel="Ch. 10",
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertIn("outside guarded Play action bounds", result["error"])
+        self.assertIsNone(result["capture"])
+        self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
+        self.assertNotIn("ready", result)
+        run_transport.assert_called_once_with(
+            PID,
+            expected_bundle_id=BUNDLE,
+            set_path=set_path,
+        )
+        listener.assert_not_called()
+        compile_helper.assert_not_called()
+
+    def test_legacy_one_case_capacity_refusal_precedes_listener_and_ready(self):
+        from codex_devtools.row5_capture_play import capture_one_case
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "legacy-one-case.als"
+            set_path.write_bytes(b"offline legacy one-case fixture")
+            transport = {
+                "status": "observed",
+                "action": "inspect",
+                "read_only": True,
+                "guarded_action_eligible": False,
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+            with (
+                patch(
+                    "codex_devtools.row5_capture_play.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+                    return_value=transport,
+                ) as run_transport,
+                patch("codex_devtools.row5_capture_play.capture_source") as listener,
+                patch(
+                    "codex_devtools.row5_capture_play.live_transport_control._compile_helper"
+                ) as compile_helper,
+            ):
+                result = capture_one_case(
+                    pid=PID,
+                    expected_bundle_id=BUNDLE,
+                    set_path=set_path,
+                    source_uid=7123,
+                    expected_output_count=18,
+                    capture_out=root / "capture.json",
+                    transport_receipt=root / "transport.json",
+                )
+
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(result["phase"], "pre-listener-preflight")
+        self.assertIn("outside guarded Play action bounds", result["error"])
+        self.assertIsNone(result["capture"])
+        self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
+        self.assertNotIn("ready", result)
+        run_transport.assert_called_once_with(
+            PID,
+            expected_bundle_id=BUNDLE,
+            set_path=set_path,
+        )
+        listener.assert_not_called()
+        compile_helper.assert_not_called()
+
     def test_row5_and_one_case_callers_use_public_inspect_default(self):
         from codex_devtools.row5_capture_play import capture_one_case_preflight
 
@@ -2042,7 +2220,26 @@ class Row5CapturePlayTests(unittest.TestCase):
                 out.write_text(json.dumps(receipt))
                 return receipt
 
+            transport_actions = []
+
             def run_transport(*args, **kwargs):
+                action = kwargs.get("action") or "inspect"
+                transport_actions.append(action)
+                if action == "inspect":
+                    return {
+                        "status": "observed",
+                        "action": "inspect",
+                        "read_only": True,
+                        "guarded_action_eligible": True,
+                        "set_url": set_path.as_uri(),
+                        "target": {"pid": 384, "bundle_identifier": BUNDLE},
+                        "transport": {
+                            "play": 0,
+                            "link": 0,
+                            "arrangement_record": 0,
+                            "session_record": 0,
+                        },
+                    }
                 self.assertEqual(kwargs["play_for_seconds"], 2)
                 self.assertEqual(kwargs["_capture_seconds"], 24)
                 self.assertEqual(kwargs["_tail_seconds"], 1)
@@ -2116,6 +2313,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 )
             self.assertEqual(result["format"], "codex-devtools-capture-play-v1")
             self.assertEqual(result["status"], "captured_and_played")
+            self.assertEqual(transport_actions, ["inspect", "play"])
             self.assertEqual(result["profile"]["latest_start_after_ready_seconds"], 17)
             self.assertTrue(result["capture_run_id_matches"])
             self.assertEqual(result["timing"]["status"], "passed")

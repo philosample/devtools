@@ -129,9 +129,13 @@ python3 -m codex_devtools midi capture-play --profile one-case \
   --transport-receipt /private/tmp/one-case-transport.json
 ```
 
-The legacy `one-case` profile remains available with its existing caller
-contract. `one-case-preflight` is an explicit opt-in profile for additional
-pre-listener checks; it requires `--expected-source-name`,
+The legacy `one-case` profile remains available with its existing command
+arguments. Before helper compilation or listener startup, it also performs a
+read-only exact-Set transport inspection and refuses unless the Set is stopped
+and its complete transport identity fits the guarded Play action scan's
+1,500-element, depth-12 bounds. This inspect does not replace the fresh
+guarded Play and Stop checks. `one-case-preflight` is an explicit opt-in
+profile for additional pre-listener checks; it requires `--expected-source-name`,
 `--expected-input-count`, and `--input-route-name`. Before opening a listener,
 it verifies the exact Set is stopped, reads the complete all-off MIDI Output
 Sync inventory and named MIDI Input Track/Sync/Remote Control rows from the
