@@ -9,11 +9,10 @@ import Foundation
 let maxWindows = 64
 let maxElements = 1500
 let maxDepth = 12
-// The exact Set window transport scan is separate from Settings and Arrangement
-// scans. One complete grouped Set snapshot recorded 1,810 visited rows after
-// the same CFHash dedup used by this traversal; keep this ceiling explicit.
-let maxTransportIdentityElements = 2048
-let maxTransportIdentityDepth = 32
+// Read-only transport observation is separate from the bounded action scan.
+// One grouped Set snapshot recorded 1,810 visited rows after CFHash dedup.
+let maxObservationElements = 2048
+let maxObservationDepth = 32
 let outputSuffix = ": MIDI Output: Sync"
 let receiptFormat = "codex-devtools-live-transport-receipt-v1"
 let transportClockID = "devtools.macos.dispatch-time.uptime-ns/v1"
@@ -387,12 +386,12 @@ func parseOptions() throws -> Options {
     return result
 }
 
-func axValue(_ element: AXUIElement, _ attribute: String) throws -> CFTypeRef? {
+func axValue(_ element: AXUIElement, _ attribute: String, allowUnsupported: Bool = false) throws -> CFTypeRef? {
     AXUIElementSetMessagingTimeout(element, 2.0)
     var value: CFTypeRef?
     let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
     if error == .success { return value }
-    if error == .noValue { return nil }
+    if error == .noValue || (allowUnsupported && error == .attributeUnsupported) { return nil }
     throw TransportFailure(phase: phase, message: "AX read \(attribute) failed (\(error.rawValue))")
 }
 
@@ -411,8 +410,12 @@ func optionalString(_ element: AXUIElement, _ attribute: String) -> String? {
     (try? axValue(element, attribute)) as? String
 }
 
-func optionalStringForIdentity(_ element: AXUIElement, _ attribute: String) throws -> String? {
-    guard let raw = try axValue(element, attribute) else { return nil }
+func optionalStringForIdentity(
+    _ element: AXUIElement,
+    _ attribute: String,
+    allowUnsupported: Bool = false
+) throws -> String? {
+    guard let raw = try axValue(element, attribute, allowUnsupported: allowUnsupported) else { return nil }
     guard let value = raw as? String else {
         throw TransportFailure(
             phase: phase,
@@ -435,28 +438,52 @@ func elementTree(
     maximumElements: Int = maxElements,
     maximumDepth: Int = maxDepth
 ) throws -> [AXUIElement] {
+    try boundedElementTree(
+        roots,
+        maximumElements: maximumElements,
+        maximumDepth: maximumDepth
+    ).elements
+}
+
+func boundedElementTree(
+    _ roots: [AXUIElement],
+    maximumElements: Int,
+    maximumDepth: Int
+) throws -> (elements: [AXUIElement], maximumObservedDepth: Int, withinActionBounds: Bool) {
     guard maximumElements > 0, maximumDepth >= 0 else {
         throw TransportFailure(phase: phase, message: "AX tree bounds are invalid")
     }
     var queue = roots.map { ($0, 0) }
     var output: [AXUIElement] = []
     var seen = Set<CFHashCode>()
+    var maximumObservedDepth = 0
+    var withinActionBounds = true
     while !queue.isEmpty {
         let (element, depth) = queue.removeFirst()
         guard seen.insert(CFHash(element)).inserted else { continue }
         output.append(element)
+        maximumObservedDepth = max(maximumObservedDepth, depth)
+        if output.count > maxElements || depth > maxDepth {
+            withinActionBounds = false
+        }
         try require(output.count <= maximumElements, "AX tree exceeds element bound")
         let nested = try children(element)
         if depth < maximumDepth {
             if output.count + queue.count + nested.count > maximumElements {
                 throw TransportFailure(phase: phase, message: "AX tree would exceed element bound")
             }
+            if output.count + queue.count + nested.count > maxElements {
+                withinActionBounds = false
+            }
             queue.append(contentsOf: nested.map { ($0, depth + 1) })
         } else if !nested.isEmpty {
             throw TransportFailure(phase: phase, message: "AX tree exceeds depth bound")
         }
+        if depth >= maxDepth, !nested.isEmpty {
+            withinActionBounds = false
+        }
     }
-    return output
+    return (output, maximumObservedDepth, withinActionBounds)
 }
 
 func checkboxValue(_ element: AXUIElement) throws -> Int {
@@ -530,26 +557,81 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
         "Arrangement Record": "Transport.GlobalRecord",
         "Session Record": "Transport.SessionRecord",
     ]
-    let tree = try elementTree(
-        [window],
-        maximumElements: maxTransportIdentityElements,
-        maximumDepth: maxTransportIdentityDepth
-    )
+    let tree = try elementTree([window])
+    var found: [String: Control] = [:]
+    for element in tree {
+        let desc = optionalString(element, kAXDescriptionAttribute as String) ?? ""
+        guard let expectedID = identifiers[desc] else { continue }
+        let expectedRole = desc == "Stop" ? (kAXButtonRole as String) : (kAXCheckBoxRole as String)
+        guard try role(element) == expectedRole,
+              optionalString(element, "AXIdentifier") == expectedID else {
+            throw TransportFailure(phase: phase, message: "transport control role or identity mismatch: \(desc)")
+        }
+        guard found[desc] == nil else {
+            throw TransportFailure(phase: phase, message: "duplicate exact transport control: \(desc)")
+        }
+        let value: Int? = desc == "Stop" ? nil : try checkboxValue(element)
+        guard try enabled(element) else {
+            throw TransportFailure(phase: phase, message: "transport control is disabled: \(desc)")
+        }
+        found[desc] = Control(name: desc, element: element, value: value)
+    }
+    guard Set(found.keys) == Set(identifiers.keys) else {
+        throw TransportFailure(phase: phase, message: "one or more exact transport controls are missing")
+    }
+    return found
+}
+
+
+struct TransportObservation {
+    let controls: [String: Control]
+    let actionGuardWithinBounds: Bool
+    let observedElementCount: Int
+    let observedMaximumDepth: Int
+}
+
+func inspectTransportControls(_ window: AXUIElement) throws -> TransportObservation {
+    let identifiers = [
+        "Play": "Transport.Play",
+        "Stop": "Transport.Stop",
+        "Link": "Transport.AbletonLink",
+        "Arrangement Record": "Transport.GlobalRecord",
+        "Session Record": "Transport.SessionRecord",
+    ]
     let namesByIdentifier = Dictionary(
         uniqueKeysWithValues: identifiers.map { ($0.value, $0.key) }
     )
+    let tree = try boundedElementTree(
+        [window],
+        maximumElements: maxObservationElements,
+        maximumDepth: maxObservationDepth
+    )
     var found: [String: Control] = [:]
-    for element in tree {
+    for element in tree.elements {
         let elementRole = try role(element)
         let isControlRole = elementRole == (kAXButtonRole as String)
             || elementRole == (kAXCheckBoxRole as String)
-        // Container roles often report AXIdentifier as unsupported. Read it
-        // opportunistically before role filtering so any exposed reserved
-        // identifier is rejected, while preserving those normal containers.
-        let identifier = isControlRole
-            ? try optionalStringForIdentity(element, "AXIdentifier")
-            : optionalString(element, "AXIdentifier")
-        let desc = optionalString(element, kAXDescriptionAttribute as String)
+        let identifier = try optionalStringForIdentity(
+            element,
+            "AXIdentifier",
+            allowUnsupported: !isControlRole
+        )
+        let description: String?
+        if isControlRole {
+            let subrole = optionalString(element, kAXSubroleAttribute as String)
+            let isUnidentifiedTitleBarButton = elementRole == (kAXButtonRole as String)
+                && identifier == nil
+                && ["AXCloseButton", "AXMinimizeButton", "AXFullScreenButton"].contains(subrole)
+            description = isUnidentifiedTitleBarButton
+                ? optionalString(element, kAXDescriptionAttribute as String)
+                : try optionalStringForIdentity(element, kAXDescriptionAttribute as String)
+        } else {
+            description = try optionalStringForIdentity(
+                element,
+                kAXDescriptionAttribute as String,
+                allowUnsupported: true
+            )
+        }
         if !isControlRole {
             if let expectedName = identifier.flatMap({ namesByIdentifier[$0] }) {
                 throw TransportFailure(
@@ -557,44 +639,24 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
                     message: "transport control role or identity mismatch: \(expectedName)"
                 )
             }
-            if let desc, identifiers[desc] != nil {
+            if let description, identifiers[description] != nil {
                 throw TransportFailure(
                     phase: phase,
-                    message: "transport control role or identity mismatch: \(desc)"
+                    message: "transport control role or identity mismatch: \(description)"
                 )
             }
             continue
         }
-        let controlDescription: String?
-        if identifier == nil {
-            let subrole = optionalString(element, kAXSubroleAttribute as String)
-            let isUnidentifiedTitleBarButton = elementRole == (kAXButtonRole as String)
-                && ["AXCloseButton", "AXMinimizeButton", "AXFullScreenButton"].contains(subrole)
-            if isUnidentifiedTitleBarButton {
-                // Live's title-bar buttons expose neither ID nor description.
-                controlDescription = desc
-            } else {
-                controlDescription = try optionalStringForIdentity(
-                    element,
-                    kAXDescriptionAttribute as String
-                )
-            }
-        } else {
-            controlDescription = try optionalStringForIdentity(
-                element,
-                kAXDescriptionAttribute as String
-            )
-        }
         let expectedName = identifier.flatMap { namesByIdentifier[$0] }
-        if let controlDescription {
-            if let expectedID = identifiers[controlDescription] {
-                let expectedRole = controlDescription == "Stop"
+        if let description {
+            if let expectedID = identifiers[description] {
+                let expectedRole = description == "Stop"
                     ? (kAXButtonRole as String)
                     : (kAXCheckBoxRole as String)
                 guard identifier == expectedID, elementRole == expectedRole else {
                     throw TransportFailure(
                         phase: phase,
-                        message: "transport control role or identity mismatch: \(controlDescription)"
+                        message: "transport control role or identity mismatch: \(description)"
                     )
                 }
             } else if let expectedName {
@@ -613,28 +675,38 @@ func exactControls(_ window: AXUIElement) throws -> [String: Control] {
         } else {
             continue
         }
-        guard let controlDescription else {
+        guard let description else {
             throw TransportFailure(phase: phase, message: "transport control identity is incomplete")
         }
-        guard found[controlDescription] == nil else {
-            throw TransportFailure(
-                phase: phase,
-                message: "duplicate exact transport control: \(controlDescription)"
-            )
+        guard found[description] == nil else {
+            throw TransportFailure(phase: phase, message: "duplicate exact transport control: \(description)")
         }
-        let value: Int? = controlDescription == "Stop" ? nil : try checkboxValue(element)
+        let value: Int? = description == "Stop" ? nil : try checkboxValue(element)
         guard try enabled(element) else {
-            throw TransportFailure(
-                phase: phase,
-                message: "transport control is disabled: \(controlDescription)"
-            )
+            throw TransportFailure(phase: phase, message: "transport control is disabled: \(description)")
         }
-        found[controlDescription] = Control(name: controlDescription, element: element, value: value)
+        found[description] = Control(name: description, element: element, value: value)
     }
     guard Set(found.keys) == Set(identifiers.keys) else {
         throw TransportFailure(phase: phase, message: "one or more exact transport controls are missing")
     }
-    return found
+    return TransportObservation(
+        controls: found,
+        actionGuardWithinBounds: tree.withinActionBounds,
+        observedElementCount: tree.elements.count,
+        observedMaximumDepth: tree.maximumObservedDepth
+    )
+}
+
+func initialTransportControls(
+    _ window: AXUIElement,
+    action: String
+) throws -> (controls: [String: Control], guardedActionEligible: Bool?) {
+    if action == "inspect" {
+        let observation = try inspectTransportControls(window)
+        return (observation.controls, observation.actionGuardWithinBounds)
+    }
+    return (try exactControls(window), nil)
 }
 
 func validateControlIdentity(_ element: AXUIElement, name: String) throws {
@@ -1909,15 +1981,18 @@ func run() throws -> [String: Any] {
     }
     var setWindow = try exactSetWindow(app, url: pathURL)
     let setTitle = try stringAttribute(setWindow, kAXTitleAttribute as String)
-    var controls = try exactControls(setWindow)
+    let initialControls = try initialTransportControls(setWindow, action: options.action)
+    var controls = initialControls.controls
     let initialState = controlsState(controls)
 
     if options.action == "inspect" {
-        return transportReport(
+        var report = transportReport(
             status: "observed", phase: "complete", action: "inspect", readOnly: true,
             pid: options.pid, bundleID: options.bundleID, processName: process.localizedName ?? "",
             setURL: pathURL, title: setTitle, transport: initialState
         )
+        report["guarded_action_eligible"] = initialControls.guardedActionEligible ?? false
+        return report
     }
 
     actions = [

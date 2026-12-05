@@ -145,6 +145,7 @@ def row5_fixture_pin(set_path, snapshots):
             "status": "observed",
             "action": "inspect",
             "read_only": True,
+            "guarded_action_eligible": True,
             "set_url": "<set-uri>",
             "target": {"pid": PID, "bundle_identifier": BUNDLE},
             "transport": {
@@ -210,6 +211,7 @@ def row5_transport_inspection(set_path):
         "phase": "complete",
         "action": "inspect",
         "read_only": True,
+        "guarded_action_eligible": True,
         "target": {"pid": PID, "bundle_identifier": BUNDLE},
         "set_url": set_path.as_uri(),
         "set_window_title": set_path.stem,
@@ -766,7 +768,7 @@ class Row5CapturePlayTests(unittest.TestCase):
             capture,
         )
 
-    def test_pre_listener_failure_refuses_without_starting_listener_or_play(self):
+    def test_observe_only_admission_refuses_before_listener_or_play(self):
         from codex_devtools.row5_capture_play import capture_stock_random
 
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
@@ -778,6 +780,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "status": "observed",
                 "action": "inspect",
                 "read_only": True,
+                "guarded_action_eligible": False,
                 "set_url": set_path.as_uri(),
                 "target": {"pid": PID, "bundle_identifier": BUNDLE},
                 "transport": {
@@ -838,7 +841,16 @@ class Row5CapturePlayTests(unittest.TestCase):
                 ),
                 patch(
                     "codex_devtools.row5_capture_play.observe_live_track_output_route",
-                    side_effect=ValueError("exact route unavailable"),
+                    return_value={
+                        "status": "observed",
+                        "read_only": True,
+                        "set_url": set_path.as_uri(),
+                        "set_sha256": hashlib.sha256(set_path.read_bytes()).hexdigest(),
+                        "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                        "track_name": "fixture:refocus-01a20a4f:seed-anchor",
+                        "output_type": "IAC Driver (Studio Capture)",
+                        "output_channel": "Ch. 10",
+                    },
                 ) as route_read,
                 patch("codex_devtools.row5_capture_play.capture_source") as capture,
                 patch(
@@ -862,7 +874,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 )
         self.assertEqual(result["status"], "refused")
         self.assertEqual(result["phase"], "pre-listener-preflight")
-        self.assertIn("exact route unavailable", result["error"])
+        self.assertIn("outside guarded Play action bounds", result["error"])
         self.assertRegex(result["attempt_id"], r"^[0-9a-f-]{36}$")
         self.assertEqual(result["transport_outcome"]["status"], "not_attempted")
         capture.assert_not_called()
@@ -1054,6 +1066,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                         "status": "observed",
                         "action": "inspect",
                         "read_only": True,
+                        "guarded_action_eligible": True,
                         "set_url": (
                             "file:///wrong.als"
                             if scenario == "wrong Set"
@@ -1239,6 +1252,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "status": "observed",
                 "action": "inspect",
                 "read_only": True,
+                "guarded_action_eligible": True,
                 "set_url": set_path.as_uri(),
                 "target": {"pid": PID, "bundle_identifier": BUNDLE},
                 "transport": {
@@ -1378,6 +1392,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                     "status": "observed",
                     "action": "inspect",
                     "read_only": True,
+                    "guarded_action_eligible": True,
                     "set_url": set_path.as_uri(),
                     "target": {"pid": PID, "bundle_identifier": BUNDLE},
                     "transport": {
@@ -1764,13 +1779,13 @@ class Row5CapturePlayTests(unittest.TestCase):
                 "correct route",
                 "Ch. 10",
                 True,
-                "d804d24dd46c7e3bcb819011616d6a8f2f2bd64e7ca8e13acbc0459b0de66184",
+                "41389fd79fdfad825772623d788c4884dcde30e15683286cb05c50899ff9e89a",
             ),
             (
                 "wrong route",
                 "Ch. 11",
                 False,
-                "6acfaa53ee726cf8df0c5776401d3989c131adacd37c425e39c48ab5b05438bc",
+                "321e9b6e4ca9b6ca956edce82b0c16e7b34338c33796f40bfb637304b812fab0",
             ),
         )
         for (

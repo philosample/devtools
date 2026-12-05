@@ -168,6 +168,10 @@ def _preflight_capture_play(
         or route.get("output_channel") != expected_output_channel
     ):
         raise ValueError("case-named Live track route did not bind to this exact Set")
+    if transport.get("guarded_action_eligible") is not True:
+        raise ValueError(
+            "exact Set was observed, but it is outside guarded Play action bounds"
+        )
     return {
         "status": "passed",
         "exact_set_transport": {
