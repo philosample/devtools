@@ -14,7 +14,7 @@ class LiveTransportIdentityBoundsTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         helpers_start = source.index("func axValue(")
         helpers_end = source.index("\nfunc actionNames(", helpers_start)
-        controls_start = source.index("func exactControls(")
+        controls_start = source.index("func identityAttributeString(")
         controls_end = source.index("\nfunc validateControlIdentity(", controls_start)
         self.assertIn(
             "initialTransportControls(setWindow, action: options.action)",
@@ -24,7 +24,9 @@ class LiveTransportIdentityBoundsTests(unittest.TestCase):
 import Foundation
 typealias AXUIElement = FakeAXElement
 typealias CFTypeRef = Any
+typealias CFArray = [Any]
 typealias CFHashCode = Int
+typealias AXCopyMultipleAttributeOptions = [Int]
 let maxElements = 1500
 let maxDepth = 12
 let maxObservationElements = 2048
@@ -40,6 +42,9 @@ let kAXCheckBoxRole = "AXCheckBox"
 var phase = "identity"
 struct TransportFailure: Error {{ let phase: String; let message: String }}
 struct Control {{ let name: String; let element: AXUIElement; let value: Int? }}
+enum FakeAXValueType: Equatable {{ case axError }}
+typealias AXValue = FakeAXErrorValue
+struct FakeAXErrorValue {{ let error: AXError }}
 enum AXError: Int32 {{
     case success = 0
     case failure = -25200
@@ -47,6 +52,19 @@ enum AXError: Int32 {{
     case cannotComplete = -25204
     case attributeUnsupported = -25205
     case noValue = -25212
+}}
+func AXValueGetTypeID() -> Int {{ 2 }}
+func CFNullGetTypeID() -> Int {{ 3 }}
+func CFGetTypeID(_ value: CFTypeRef) -> Int {{
+    if value is FakeAXErrorValue {{ return AXValueGetTypeID() }}
+    if value is NSNull {{ return CFNullGetTypeID() }}
+    return 1
+}}
+func AXValueGetType(_ value: AXValue) -> FakeAXValueType {{ .axError }}
+func AXValueGetValue(_ value: AXValue, _ type: FakeAXValueType, _ output: inout AXError) -> Bool {{
+    guard type == .axError else {{ return false }}
+    output = value.error
+    return true
 }}
 func CFHash(_ element: AXUIElement) -> CFHashCode {{ element.identity }}
 func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {{
@@ -58,6 +76,9 @@ final class FakeAXElement {{
     var children: [FakeAXElement] = []
     var failingAttributes: Set<String> = []
     var attributeErrors: [String: AXError] = [:]
+    var nullAttributes: Set<String> = []
+    var batchError: AXError?
+    var batchValuesOverride: [Any]?
     init(_ identity: Int, role: String, description: String? = nil, identifier: String? = nil,
          value: Any? = nil, enabled: Any? = nil) {{
         self.identity = identity
@@ -80,6 +101,35 @@ func AXUIElementCopyAttributeValue(
     if name == kAXChildrenAttribute {{ output = element.children; return .success }}
     guard let value = element.attributes[name] else {{ return .noValue }}
     output = value
+    return .success
+}}
+var identityBatchCallCount = 0
+func AXUIElementCopyMultipleAttributeValues(
+    _ element: AXUIElement,
+    _ attributes: CFArray,
+    _ options: AXCopyMultipleAttributeOptions,
+    _ output: inout CFArray?
+) -> AXError {{
+    identityBatchCallCount += 1
+    if let batchError = element.batchError {{ return batchError }}
+    if let batchValuesOverride = element.batchValuesOverride {{ output = batchValuesOverride; return .success }}
+    var values: [Any] = []
+    for rawName in attributes {{
+        let name = rawName as! String
+        if element.failingAttributes.contains(name) {{ return .cannotComplete }}
+        if let error = element.attributeErrors[name] {{
+            if error == .attributeUnsupported && element.nullAttributes.contains(name) {{
+                values.append(NSNull())
+            }} else {{
+                values.append(FakeAXErrorValue(error: error))
+            }}
+            continue
+        }}
+        if name == kAXChildrenAttribute {{ values.append(element.children); continue }}
+        if let value = element.attributes[name] {{ values.append(value); continue }}
+        values.append(FakeAXErrorValue(error: .noValue))
+    }}
+    output = values
     return .success
 }}
 {source[helpers_start:helpers_end]}
@@ -143,6 +193,16 @@ func findElement(_ root: AXUIElement, identifier: String) -> AXUIElement? {{
     }}
     return nil
 }}
+func allElements(_ root: AXUIElement) -> [AXUIElement] {{
+    var queue = [root]
+    var output: [AXUIElement] = []
+    while !queue.isEmpty {{
+        let element = queue.removeFirst()
+        output.append(element)
+        queue.append(contentsOf: element.children)
+    }}
+    return output
+}}
 let observed = try inspectTransportControls(makeTree(1810))
 precondition(observed.controls.count == 5)
 precondition(observed.observedElementCount == 1810)
@@ -158,6 +218,74 @@ let smallObserved = try inspectTransportControls(makeTree(1500))
 precondition(smallObserved.actionGuardWithinBounds)
 let smallAction = try exactControls(makeTree(1500))
 precondition(smallAction.count == 5)
+identityBatchCallCount = 0
+let measuredSmallAction = try exactControls(makeTree(20))
+precondition(measuredSmallAction.count == 5)
+precondition(identityBatchCallCount == 20)
+let compactSetShape = makeTree(1361)
+let compactGroups = allElements(compactSetShape).filter({{ $0.attributes[kAXRoleAttribute] as? String == "AXGroup" }})
+precondition(compactGroups.count == 1355)
+for (index, group) in compactGroups.enumerated() {{
+    group.attributes["AXIdentifier"] = "Fixture.Group[\\(index)]"
+    if index < 1066 {{
+        group.attributeErrors[kAXDescriptionAttribute] = .noValue
+    }} else if index < 1069 {{
+        group.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+        group.nullAttributes.insert(kAXDescriptionAttribute)
+    }} else {{
+        group.attributes[kAXDescriptionAttribute] = "Group \\(index)"
+    }}
+    if index < 1288 {{
+        group.attributeErrors[kAXSubroleAttribute] = .noValue
+    }} else if index < 1291 {{
+        group.attributeErrors[kAXSubroleAttribute] = .attributeUnsupported
+        group.nullAttributes.insert(kAXSubroleAttribute)
+    }} else {{
+        group.attributes[kAXSubroleAttribute] = "AXGroupSubrole"
+    }}
+}}
+for index in 1066..<1069 {{ compactGroups[index].attributeErrors["AXIdentifier"] = .noValue }}
+for identifier in ["Transport.Play", "Transport.Stop", "Transport.AbletonLink",
+                   "Transport.GlobalRecord", "Transport.SessionRecord"] {{
+    findElement(compactSetShape, identifier: identifier)!.attributeErrors[kAXSubroleAttribute] = .noValue
+}}
+compactSetShape.attributeErrors["AXIdentifier"] = .noValue
+compactSetShape.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+compactSetShape.nullAttributes.insert(kAXDescriptionAttribute)
+compactSetShape.attributes[kAXSubroleAttribute] = "AXStandardWindow"
+for (index, titlebarSubrole) in ["AXCloseButton", "AXFullScreenButton", "AXMinimizeButton"].enumerated() {{
+    let titlebar = FakeAXElement(9000 + index, role: "AXButton")
+    titlebar.attributes[kAXSubroleAttribute] = titlebarSubrole
+    titlebar.attributeErrors["AXIdentifier"] = .noValue
+    titlebar.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+    titlebar.nullAttributes.insert(kAXDescriptionAttribute)
+    compactSetShape.children.append(titlebar)
+}}
+let compactImage = FakeAXElement(9010, role: "AXImage")
+compactImage.attributeErrors["AXIdentifier"] = .noValue
+compactImage.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+compactImage.nullAttributes.insert(kAXDescriptionAttribute)
+compactImage.attributeErrors[kAXSubroleAttribute] = .attributeUnsupported
+compactImage.nullAttributes.insert(kAXSubroleAttribute)
+compactSetShape.children.append(compactImage)
+let compactStaticText = FakeAXElement(9011, role: "AXStaticText")
+compactStaticText.attributeErrors["AXIdentifier"] = .noValue
+compactStaticText.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+compactStaticText.nullAttributes.insert(kAXDescriptionAttribute)
+compactStaticText.attributeErrors[kAXSubroleAttribute] = .attributeUnsupported
+compactStaticText.nullAttributes.insert(kAXSubroleAttribute)
+compactSetShape.children.append(compactStaticText)
+let compactSetElements = allElements(compactSetShape)
+precondition(compactSetElements.count == 1366)
+precondition(compactSetElements.filter {{ $0.attributeErrors[kAXDescriptionAttribute] == .noValue }}.count == 1066)
+precondition(compactSetElements.filter {{ $0.attributeErrors[kAXDescriptionAttribute] == .attributeUnsupported }}.count == 9)
+precondition(compactSetElements.filter {{ $0.attributeErrors["AXIdentifier"] == .noValue }}.count == 9)
+precondition(compactSetElements.filter {{ $0.attributeErrors[kAXSubroleAttribute] == .noValue }}.count == 1293)
+precondition(compactSetElements.filter {{ $0.attributeErrors[kAXSubroleAttribute] == .attributeUnsupported }}.count == 5)
+identityBatchCallCount = 0
+let compactSetControls = try exactControls(compactSetShape)
+precondition(compactSetControls.count == 5)
+precondition(identityBatchCallCount == 1366)
 let overActionBound = try inspectTransportControls(makeTree(1501))
 precondition(!overActionBound.actionGuardWithinBounds)
 try expectRefusal("element bound") {{ _ = try exactControls(makeTree(1501)) }}
@@ -241,6 +369,144 @@ try expectRefusal("element bound") {{ _ = try exactControls(makeTree(2049)) }}
 try expectRefusal("element bound") {{ _ = try inspectTransportControls(makeTree(2049)) }}
 try expectRefusal("bounds are invalid") {{ _ = try elementTree([makeTree(20)], maximumElements: 0, maximumDepth: 32) }}
 try expectRefusal("duplicate exact transport control") {{ _ = try exactControls(makeTree(20, duplicatePlay: true)) }}
+let unreadableWrongRolePair = makeTree(20)
+let unreadableGroupClaim = FakeAXElement(8000, role: "AXGroup", description: "Play", identifier: "Transport.Play")
+unreadableGroupClaim.attributeErrors[kAXDescriptionAttribute] = .cannotComplete
+unreadableWrongRolePair.children.append(unreadableGroupClaim)
+try expectRefusal("AX read AXDescription failed (-25204)", {{
+    _ = try initialTransportControls(unreadableWrongRolePair, action: "play")
+}}, label: "action rejects unreadable wrong-role Play claim")
+let staleDuplicatePlay = makeTree(20)
+let stalePlay = FakeAXElement(8001, role: "AXCheckBox", description: "Play",
+                              identifier: "Transport.Play", value: NSNumber(value: 0),
+                              enabled: NSNumber(value: 1))
+stalePlay.attributeErrors[kAXDescriptionAttribute] = .invalidUIElement
+staleDuplicatePlay.children.append(stalePlay)
+try expectRefusal("AX read AXDescription failed (-25202)", {{
+    _ = try initialTransportControls(staleDuplicatePlay, action: "play")
+}}, label: "action rejects stale duplicate Play")
+let unreadableStopDuplicate = makeTree(20)
+let staleStop = FakeAXElement(8002, role: "AXButton", description: "Stop", identifier: "Transport.Stop",
+                              enabled: NSNumber(value: 1))
+staleStop.attributeErrors[kAXDescriptionAttribute] = .cannotComplete
+unreadableStopDuplicate.children.append(staleStop)
+try expectRefusal("AX read AXDescription failed (-25204)", {{
+    _ = try exactControls(unreadableStopDuplicate)
+}}, label: "fresh Stop scan rejects unreadable duplicate")
+let reservedIDOnly = makeTree(20)
+reservedIDOnly.children.append(FakeAXElement(8003, role: "AXGroup", description: "Mixer",
+                                             identifier: "Transport.Play"))
+try expectRefusal("transport control role or identity mismatch", {{
+    _ = try exactControls(reservedIDOnly)
+}}, label: "action rejects wrong-role reserved ID-only claim")
+let reservedDescriptionOnly = makeTree(20)
+reservedDescriptionOnly.children.append(FakeAXElement(8004, role: "AXGroup", description: "Play",
+                                                       identifier: "Live.Group[0]"))
+try expectRefusal("transport control role or identity mismatch", {{
+    _ = try exactControls(reservedDescriptionOnly)
+}}, label: "action rejects wrong-role reserved description-only claim")
+let unrelatedTransient = makeTree(20)
+let unclearGroup = FakeAXElement(8005, role: "AXGroup", description: "Mixer",
+                                 identifier: "Live.Group[1]")
+unclearGroup.attributeErrors["AXIdentifier"] = .cannotComplete
+unrelatedTransient.children.append(unclearGroup)
+try expectRefusal("AX read AXIdentifier failed (-25204)", {{
+    _ = try exactControls(unrelatedTransient)
+}}, label: "action refuses transient unrelated identity read")
+let unreadableBatch = makeTree(20)
+unreadableBatch.children[0].batchError = .cannotComplete
+try expectRefusal("AX identity batch read failed (-25204)", {{
+    _ = try exactControls(unreadableBatch)
+}}, label: "action refuses whole-call AX error")
+let invalidElementBatch = makeTree(20)
+invalidElementBatch.children[0].batchError = .invalidUIElement
+try expectRefusal("AX identity batch read failed (-25202)", {{
+    _ = try exactControls(invalidElementBatch)
+}}, label: "action refuses invalid-element batch error")
+let incompleteBatch = makeTree(20)
+incompleteBatch.children[0].batchValuesOverride = ["AXWindow", NSNull(), NSNull()]
+try expectRefusal("AX identity batch returned an invalid value array", {{
+    _ = try exactControls(incompleteBatch)
+}}, label: "action refuses missing batched attributes")
+let wrongTypedRole = makeTree(20)
+wrongTypedRole.attributes[kAXRoleAttribute] = NSNumber(value: 7)
+try expectRefusal("AX identity attribute is not a string: AXRole", {{
+    _ = try exactControls(wrongTypedRole)
+}}, label: "action refuses wrong AXRole type")
+let wrongTypedIdentifier = makeTree(20)
+let wrongID = FakeAXElement(8008, role: "AXGroup", description: "Mixer")
+wrongID.attributes["AXIdentifier"] = NSNumber(value: 8)
+wrongTypedIdentifier.children.append(wrongID)
+try expectRefusal("AX identity attribute is not a string: AXIdentifier", {{
+    _ = try exactControls(wrongTypedIdentifier)
+}}, label: "action refuses wrong AXIdentifier type")
+let wrongTypedDescription = makeTree(20)
+let wrongDescription = FakeAXElement(8012, role: "AXGroup", identifier: "Live.Group[3]")
+wrongDescription.attributes[kAXDescriptionAttribute] = NSNumber(value: 9)
+wrongTypedDescription.children.append(wrongDescription)
+try expectRefusal("AX identity attribute is not a string: AXDescription", {{
+    _ = try exactControls(wrongTypedDescription)
+}}, label: "action refuses wrong AXDescription type")
+let unexpectedPerValueFailure = makeTree(20)
+let failedUnrelatedGroup = FakeAXElement(8013, role: "AXGroup", description: "Mixer",
+                                         identifier: "Live.Group[4]")
+failedUnrelatedGroup.attributeErrors["AXIdentifier"] = .failure
+unexpectedPerValueFailure.children.append(failedUnrelatedGroup)
+try expectRefusal("AX read AXIdentifier failed (-25200)", {{
+    _ = try exactControls(unexpectedPerValueFailure)
+}}, label: "action refuses unknown per-value AX error")
+let benignAbsentAttributes = makeTree(20)
+let ordinaryGroup = FakeAXElement(8006, role: "AXGroup", description: "Mixer",
+                                  identifier: "Live.Group[2]")
+ordinaryGroup.attributeErrors["AXIdentifier"] = .noValue
+ordinaryGroup.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+ordinaryGroup.nullAttributes.insert(kAXDescriptionAttribute)
+benignAbsentAttributes.children.append(ordinaryGroup)
+let controlsWithBenignAbsence = try exactControls(benignAbsentAttributes)
+precondition(controlsWithBenignAbsence.count == 5)
+let reservedIDWithUnsupportedDescription = makeTree(20)
+let missingDescriptionClaim = FakeAXElement(8009, role: "AXGroup", identifier: "Transport.Play")
+missingDescriptionClaim.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+reservedIDWithUnsupportedDescription.children.append(missingDescriptionClaim)
+try expectRefusal("transport control role or identity mismatch", {{
+    _ = try exactControls(reservedIDWithUnsupportedDescription)
+}}, label: "reserved ID plus unsupported description refuses")
+let reservedDescriptionWithUnsupportedIdentifier = makeTree(20)
+let missingIDClaim = FakeAXElement(8010, role: "AXGroup", description: "Play")
+missingIDClaim.attributeErrors["AXIdentifier"] = .attributeUnsupported
+reservedDescriptionWithUnsupportedIdentifier.children.append(missingIDClaim)
+try expectRefusal("transport control role or identity mismatch", {{
+    _ = try exactControls(reservedDescriptionWithUnsupportedIdentifier)
+}}, label: "reserved description plus unsupported ID refuses")
+let observedTitleBar = makeTree(20)
+let closeTitleBarButton = FakeAXElement(8007, role: "AXButton")
+closeTitleBarButton.attributes[kAXSubroleAttribute] = "AXCloseButton"
+closeTitleBarButton.attributes["AXIdentifier"] = NSNull()
+closeTitleBarButton.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+closeTitleBarButton.nullAttributes.insert(kAXDescriptionAttribute)
+observedTitleBar.children.append(closeTitleBarButton)
+let controlsWithObservedTitleBar = try exactControls(observedTitleBar)
+precondition(controlsWithObservedTitleBar.count == 5)
+let unrecognizedButtonWithoutDescription = makeTree(20)
+let opaqueButton = FakeAXElement(8014, role: "AXButton")
+opaqueButton.attributeErrors["AXIdentifier"] = .noValue
+opaqueButton.attributeErrors[kAXDescriptionAttribute] = .attributeUnsupported
+unrecognizedButtonWithoutDescription.children.append(opaqueButton)
+try expectRefusal("AX read AXDescription failed (-25205)", {{
+    _ = try exactControls(unrecognizedButtonWithoutDescription)
+}}, label: "action limits unsupported description exception to known titlebar roles")
+let unsupportedControlIdentifier = makeTree(20)
+findElement(unsupportedControlIdentifier, identifier: "Transport.Play")!.attributeErrors["AXIdentifier"] = .attributeUnsupported
+try expectRefusal("AX read AXIdentifier failed (-25205)", {{
+    _ = try exactControls(unsupportedControlIdentifier)
+}}, label: "action rejects unsupported exact-control identifier")
+let unreadableSubrole = makeTree(20)
+let unclearTitleBar = FakeAXElement(8011, role: "AXButton")
+unclearTitleBar.attributeErrors[kAXSubroleAttribute] = .cannotComplete
+unreadableSubrole.children.append(unclearTitleBar)
+try expectRefusal("AX read AXSubrole failed (-25204)", {{
+    _ = try exactControls(unreadableSubrole)
+}}, label: "action refuses transient titlebar subrole read")
 let incompleteTree = makeTree(20)
 incompleteTree.failingAttributes.insert(kAXChildrenAttribute)
 try expectRefusal("AX read AXChildren failed") {{ _ = try exactControls(incompleteTree) }}
