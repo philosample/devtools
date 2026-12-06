@@ -295,6 +295,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ax_snapshot.add_argument("--max-elements", type=int, default=500)
     ax_snapshot.add_argument("--max-depth", type=int, default=10)
+    mapper = ax_sub.add_parser(
+        "live-mapper",
+        help="resolve the named first-device mapper checkbox; --execute presses it once",
+    )
+    mapper.add_argument("--pid", type=int, required=True)
+    mapper.add_argument("--set", type=Path, required=True)
+    mapper.add_argument("--set-sha256", required=True)
+    mapper.add_argument("--device-title", required=True)
+    mapper.add_argument("--execute", action="store_true")
+    mapper_tab = ax_sub.add_parser(
+        "live-mapper-tab",
+        help="observe the passive Live view around one Tab delivered to the same PID",
+    )
+    mapper_tab.add_argument("--pid", type=int, required=True)
+    mapper_tab.add_argument("--set", type=Path, required=True)
+    mapper_tab.add_argument("--set-sha256", required=True)
+    mapper_tab.add_argument("--mapper-window-title", required=True)
+    mapper_tab.add_argument("--process-launch-date", required=True)
+    mapper_tab.add_argument("--execute", action="store_true")
     ax_verify = ax_sub.add_parser(
         "verify-studio-capture",
         help="assert exact Studio Capture switch values from three saved AX snapshots",
@@ -897,6 +916,33 @@ def main(argv: list[str] | None = None) -> int:
                     max_depth=args.max_depth,
                 )
             )
+            return 0
+        if args.group == "ax" and args.action == "live-mapper":
+            from .live_mapper_gesture import launch_mapper, verify_set_file
+
+            pinned_set = verify_set_file(args.set, args.set_sha256)
+            result = launch_mapper(
+                args.pid,
+                set_url=pinned_set["set_url"],
+                expected_set_sha256=pinned_set["sha256"],
+                device_title=args.device_title,
+                execute=args.execute,
+            )
+            _json_out(result)
+            return 0
+        if args.group == "ax" and args.action == "live-mapper-tab":
+            from .live_mapper_gesture import observe_tab, verify_set_file
+
+            pinned_set = verify_set_file(args.set, args.set_sha256)
+            result = observe_tab(
+                args.pid,
+                set_url=pinned_set["set_url"],
+                expected_set_sha256=pinned_set["sha256"],
+                mapper_window_title=args.mapper_window_title,
+                process_launch_date=args.process_launch_date,
+                execute=args.execute,
+            )
+            _json_out(result)
             return 0
         if args.group == "ax" and args.action == "verify-studio-capture":
             from .live_midi_ax import verify_studio_capture_isolation
