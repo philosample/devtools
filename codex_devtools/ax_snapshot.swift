@@ -133,6 +133,20 @@ func childrenErrorIndicatesLeaf(_ error: Int32?) -> Bool {
     error == AXError.noValue.rawValue
 }
 
+func insertUniqueElement<Element>(
+    _ element: Element,
+    into buckets: inout [CFHashCode: [Element]],
+    hash: (Element) -> CFHashCode,
+    equal: (Element, Element) -> Bool
+) -> Bool {
+    let hashValue = hash(element)
+    if buckets[hashValue]?.contains(where: { equal($0, element) }) == true {
+        return false
+    }
+    buckets[hashValue, default: []].append(element)
+    return true
+}
+
 func main() {
     let options = parseOptions()
     guard AXIsProcessTrusted() else {
@@ -183,12 +197,17 @@ func main() {
             windowRecords[windowIndex] = windowRecord
         }
         var records: [[String: Any]] = []
-        var seen = Set<CFHashCode>()
+        var seen = [CFHashCode: [AXUIElement]]()
         var queue: [(AXUIElement, Int?, Int)] = [(window, nil, 0)]
         while !queue.isEmpty && total < options.maxElements {
             let (element, parent, depth) = queue.removeFirst()
-            let identity = CFHash(element)
-            if !seen.insert(identity).inserted { continue }
+            let inserted = insertUniqueElement(
+                element,
+                into: &seen,
+                hash: { CFHash($0 as CFTypeRef) },
+                equal: { CFEqual($0 as CFTypeRef, $1 as CFTypeRef) }
+            )
+            if !inserted { continue }
             let index = total
             records.append(elementRecord(element, index: index, parent: parent, depth: depth))
             total += 1
