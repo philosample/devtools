@@ -508,6 +508,55 @@ def validate_launcher_receipt(
     return value
 
 
+def tab_pins_from_launcher_receipt(value: object) -> dict:
+    """Extract Tab caller pins from one successful, exact v2 launch receipt."""
+    if not isinstance(value, dict) or value.get("status") != "launched":
+        raise ValueError("Tab requires a successful v2 launcher receipt")
+    target_process = value.get("target_process")
+    mapper = value.get("mapper_window")
+    if not isinstance(target_process, dict) or not isinstance(mapper, dict):
+        raise TypeError("launcher receipt lacks process or mapper identity")
+    pid = target_process.get("pid")
+    launch_date = target_process.get("launch_date")
+    set_url = _file_url(value.get("set_url"))
+    set_sha256 = _expected_sha256(value.get("set_sha256"))
+    if type(pid) is not int or not 1 <= pid <= 2_147_483_647:
+        raise ValueError("launcher receipt has an invalid Live PID")
+    if not isinstance(launch_date, str) or not launch_date:
+        raise ValueError("launcher receipt lacks the exact Live process launch date")
+    mapper_title = mapper.get("title")
+    if mapper_title != "[tr1000_expression_editor]":
+        raise ValueError("launcher receipt lacks the exact mapper title")
+    validate_launcher_receipt(
+        value,
+        pid=pid,
+        set_url=set_url,
+        expected_set_sha256=set_sha256,
+        process_launch_date=launch_date,
+    )
+    return {
+        "pid": pid,
+        "set_url": set_url,
+        "set_sha256": set_sha256,
+        "mapper_window_title": mapper_title,
+        "process_launch_date": launch_date,
+    }
+
+
+def read_launcher_receipt(path: Path) -> dict:
+    """Read and validate the v2 launch receipt used to carry Tab caller pins."""
+    if not isinstance(path, Path):
+        raise TypeError("launcher receipt path must be a pathlib Path")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read launcher receipt: {error}") from error
+    try:
+        return tab_pins_from_launcher_receipt(value)
+    except TypeError as error:
+        raise ValueError(f"invalid launcher receipt: {error}") from error
+
+
 def launch_mapper(
     pid: int,
     *,

@@ -40,11 +40,27 @@ metadata. The before/after window set is compared with `CFEqual`; window number
 and `CFHash` are not identity decisions. If the
 press has an uncertain result, inspect Live before retrying.
 
-Use the returned `target_process.launch_date` and exact mapper title with the
-same Set and PID. The second helper invocation re-resolves the unique title
-under those PID-generation and Set pins. AX handles are not serialized between
-helper invocations, so this does not claim cross-invocation handle continuity.
-The Tab command defaults to no dispatch:
+Save and inspect the successful launch JSON receipt. The Tab CLI can take that
+receipt directly so the Set URL/hash, Live PID/generation, and exact mapper
+title are carried without retyping. Save the launch command's JSON stdout to a
+local receipt file and inspect its successful `launched` result before reuse:
+
+```sh
+python3 -m codex_devtools ax live-mapper-tab \
+  --set "/path/to/row3_v8ui_internal_tab_probe.als" \
+  --launcher-receipt "/path/to/mapper-launch-receipt.json"
+```
+
+The selected local Set path must resolve to the exact URL in the receipt and
+match its SHA-256. The receipt must be a successful v2 `launched` result; an
+uncertain launch or legacy schema is refused. Existing manual pin arguments
+remain available, and when supplied with a receipt all four values must match
+it. The receipt is an unauthenticated pin handoff, not an authorization token:
+`--execute` is still explicit and the helper freshly revalidates the Live process
+generation, Set bytes/document, exact mapper, and mapper-local focus before
+posting a key. AX handles are not serialized between helper invocations, so
+this does not claim cross-invocation handle continuity. The Tab command
+defaults to no dispatch:
 
 ```sh
 python3 -m codex_devtools ax live-mapper-tab \

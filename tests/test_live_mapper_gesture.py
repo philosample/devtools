@@ -114,6 +114,61 @@ def paired_snapshot(*, view, focus=True, owner=True, url=SET_URL):
     }
 
 
+def successful_launcher_receipt(set_path: Path, set_bytes: bytes) -> dict:
+    return {
+        "format": FORMAT,
+        "status": "launched",
+        "read_only": False,
+        "dispatch_count": 1,
+        "action": "AXPress",
+        "set_url": set_path.resolve().as_uri(),
+        "set_sha256": hashlib.sha256(set_bytes).hexdigest(),
+        "target_process": {
+            "pid": PID,
+            "bundle_identifier": "com.ableton.live",
+            "launch_date": LAUNCH_DATE,
+        },
+        "target": {"role": "AXCheckBox", "description": CONTROL_DESCRIPTION},
+        "mapper_window": {"title": MAPPER_TITLE},
+    }
+
+
+def successful_tab_receipt(set_url: str, set_sha256: str) -> dict:
+    def observation():
+        return {
+            "mapper_window": {"title": MAPPER_TITLE},
+            "focused_window": {"same_mapper_cf_equal": True},
+            "focused_element_owner": {"same_mapper_cf_equal": True},
+            "set_window": {"document_url": set_url, "sha256": set_sha256},
+            "main_view": {"role": "AXGroup", "identifier": "SessionView"},
+        }
+
+    return {
+        "format": FORMAT,
+        "status": "paired",
+        "read_only_observation": True,
+        "target": {
+            "pid": PID,
+            "bundle_identifier": "com.ableton.live",
+            "launch_date": LAUNCH_DATE,
+        },
+        "set_sha256": set_sha256,
+        "tab": {
+            "key": "Tab",
+            "count": 1,
+            "destination": "same Live PID",
+            "down_posted": True,
+            "up_posted": True,
+        },
+        "before": observation(),
+        "after": observation(),
+        "focus_preserved": True,
+        "mapper_preserved": True,
+        "mapper_preserved_cf_equal": True,
+        "view_switched": False,
+    }
+
+
 class LiveMapperGestureTests(unittest.TestCase):
     def test_resolves_enabled_checkbox_under_first_device_in_exact_set(self):
         result = resolve_launcher_target(
@@ -753,6 +808,165 @@ class LiveMapperGestureTests(unittest.TestCase):
                 )
         self.assertEqual(json.loads(output.getvalue())["dispatch_count"], 0)
         dispatch.assert_not_called()
+
+    def test_cli_tab_carries_pins_from_successful_launcher_receipt(self):
+        set_bytes = b"exact selected Set bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_path.write_bytes(set_bytes)
+            receipt_path = Path(directory) / "launcher-receipt.json"
+            launch = successful_launcher_receipt(set_path, set_bytes)
+            receipt_path.write_text(json.dumps(launch), encoding="utf-8")
+            output = io.StringIO()
+            native_receipt = successful_tab_receipt(
+                set_path.resolve().as_uri(), launch["set_sha256"]
+            )
+            with (
+                patch(
+                    "codex_devtools.live_mapper_gesture._run_native",
+                    return_value=native_receipt,
+                ) as dispatch,
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "ax",
+                            "live-mapper-tab",
+                            "--set",
+                            str(set_path),
+                            "--launcher-receipt",
+                            str(receipt_path),
+                            "--execute",
+                        ]
+                    ),
+                    0,
+                )
+            argv = dispatch.call_args.args[0]
+            for expected in (
+                str(PID),
+                set_path.resolve().as_uri(),
+                launch["set_sha256"],
+                LAUNCH_DATE,
+                MAPPER_TITLE,
+            ):
+                self.assertIn(expected, argv)
+            self.assertEqual(json.loads(output.getvalue())["status"], "paired")
+
+    def test_cli_tab_manual_pin_form_remains_supported(self):
+        set_bytes = b"exact selected Set bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_path.write_bytes(set_bytes)
+            output = io.StringIO()
+            native_receipt = successful_tab_receipt(
+                set_path.resolve().as_uri(), hashlib.sha256(set_bytes).hexdigest()
+            )
+            with (
+                patch(
+                    "codex_devtools.live_mapper_gesture._run_native",
+                    return_value=native_receipt,
+                ) as dispatch,
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "ax",
+                            "live-mapper-tab",
+                            "--pid",
+                            str(PID),
+                            "--set",
+                            str(set_path),
+                            "--set-sha256",
+                            hashlib.sha256(set_bytes).hexdigest(),
+                            "--mapper-window-title",
+                            MAPPER_TITLE,
+                            "--process-launch-date",
+                            LAUNCH_DATE,
+                            "--execute",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn(LAUNCH_DATE, dispatch.call_args.args[0])
+            self.assertEqual(json.loads(output.getvalue())["status"], "paired")
+
+    def test_cli_tab_receipt_mismatches_and_malformed_inputs_refuse_before_native(
+        self,
+    ):
+        set_bytes = b"exact selected Set bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            set_path = root / "row3-probe.als"
+            set_path.write_bytes(set_bytes)
+            receipt_path = root / "launcher-receipt.json"
+            base_receipt = successful_launcher_receipt(set_path, set_bytes)
+            cases = []
+
+            for label, field, value in (
+                ("schema", "format", "codex-devtools-live-mapper-gesture-v1"),
+                ("uncertain launch", "status", "outcome_unknown"),
+                ("wrong PID type", "pid", str(PID)),
+                ("missing generation", "launch_date", ""),
+                ("wrong Set hash", "set_sha256", "b" * 64),
+            ):
+                receipt = copy.deepcopy(base_receipt)
+                if field in {"pid", "launch_date"}:
+                    receipt["target_process"][field] = value
+                else:
+                    receipt[field] = value
+                cases.append((label, set_path, receipt, []))
+
+            other_set = root / "another-set.als"
+            other_set.write_bytes(set_bytes)
+            cases.append(("different Set URL", other_set, base_receipt, []))
+            missing_mapper = copy.deepcopy(base_receipt)
+            missing_mapper.pop("mapper_window")
+            cases.append(("missing mapper", set_path, missing_mapper, []))
+            cases.append(("non-object receipt", set_path, "not a receipt object", []))
+            for label, override in (
+                ("manual PID", ["--pid", str(PID + 1)]),
+                ("manual Set hash", ["--set-sha256", "c" * 64]),
+                ("manual launch date", ["--process-launch-date", "other"]),
+                ("manual mapper title", ["--mapper-window-title", "other"]),
+            ):
+                complete = [
+                    "--pid",
+                    str(PID),
+                    "--set-sha256",
+                    base_receipt["set_sha256"],
+                    "--process-launch-date",
+                    LAUNCH_DATE,
+                    "--mapper-window-title",
+                    MAPPER_TITLE,
+                ]
+                complete[complete.index(override[0]) + 1] = override[1]
+                cases.append((label, set_path, base_receipt, complete))
+
+            for label, selected_set, receipt, overrides in cases:
+                with self.subTest(case=label):
+                    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                    error = io.StringIO()
+                    args = [
+                        "ax",
+                        "live-mapper-tab",
+                        "--set",
+                        str(selected_set),
+                        "--launcher-receipt",
+                        str(receipt_path),
+                        *overrides,
+                        "--execute",
+                    ]
+                    with (
+                        patch(
+                            "codex_devtools.live_mapper_gesture._run_native"
+                        ) as dispatch,
+                        patch("sys.stderr", error),
+                    ):
+                        self.assertEqual(main(args), 2)
+                    self.assertIn("error:", error.getvalue())
+                    dispatch.assert_not_called()
 
 
 if __name__ == "__main__":
