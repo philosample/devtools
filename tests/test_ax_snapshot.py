@@ -2,6 +2,7 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -29,6 +30,77 @@ def native_result(pid: int) -> subprocess.CompletedProcess:
 
 
 class AxSnapshotTests(unittest.TestCase):
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_hash_bucket_dedup_uses_cfequal_for_colliding_source_elements(self):
+        source = (
+            Path(ax_snapshot.__file__)
+            .with_name("ax_snapshot.swift")
+            .read_text(encoding="utf-8")
+        )
+        helper_start = source.index("func insertUniqueElement<Element>(")
+        helper_end = source.index("\nfunc main()", helper_start)
+        helper = source[helper_start:helper_end]
+        self.assertIn("insertUniqueElement(", source)
+        self.assertIn("hash: { CFHash($0 as CFTypeRef) }", source)
+        self.assertIn("equal: { CFEqual($0 as CFTypeRef, $1 as CFTypeRef) }", source)
+
+        harness = (
+            """import CoreFoundation
+import Foundation
+
+"""
+            + helper
+            + """
+
+final class CollidingElement: NSObject {
+    let identifier: Int
+    init(_ identifier: Int) { self.identifier = identifier }
+    override var hash: Int { 17 }
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? CollidingElement else { return false }
+        return identifier == other.identifier
+    }
+}
+
+let first = CollidingElement(1)
+let second = CollidingElement(2)
+let equalCopy = CollidingElement(1)
+precondition(CFHash(first) == CFHash(second))
+precondition(!CFEqual(first as CFTypeRef, second as CFTypeRef))
+var buckets = [CFHashCode: [CollidingElement]]()
+precondition(insertUniqueElement(first, into: &buckets, hash: { CFHash($0) }, equal: {
+    CFEqual($0 as CFTypeRef, $1 as CFTypeRef)
+}))
+precondition(insertUniqueElement(second, into: &buckets, hash: { CFHash($0) }, equal: {
+    CFEqual($0 as CFTypeRef, $1 as CFTypeRef)
+}))
+precondition(!insertUniqueElement(equalCopy, into: &buckets, hash: { CFHash($0) }, equal: {
+    CFEqual($0 as CFTypeRef, $1 as CFTypeRef)
+}))
+precondition(buckets[17]?.count == 2)
+print("distinct collision retained; equal object deduplicated")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ax-identity-collision.swift"
+            binary_path = Path(directory) / "ax-identity-collision"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn(
+                "distinct collision retained; equal object deduplicated",
+                executed.stdout,
+            )
+
     def test_window_inventory_reads_ax_document_for_exact_set_binding(self):
         source = (
             Path(ax_snapshot.__file__)
