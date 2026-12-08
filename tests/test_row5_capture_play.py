@@ -15,6 +15,7 @@ from codex_devtools.live_transport_control import CLOCK_ID, FORMAT, run_live_tra
 from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
 
 PID = 384
+LISTENER_PID = 9017
 BUNDLE = "com.ableton.live"
 
 
@@ -234,7 +235,7 @@ def row5_assessed_capture(ready, source_uid=7123):
         "ready": dict(ready),
         "native": {
             "runID": ready["run_id"],
-            "processID": PID,
+            "processID": ready.get("process_id", PID),
             "requestedSourceUID": source_uid,
             "source": {"uniqueID": source_uid, "offline": False},
             "clock_id": MONOTONIC_CLOCK_ID,
@@ -316,7 +317,7 @@ def invoke_row5_cli(
         "schema": READY_SCHEMA,
         "run_id": "synthetic-row5-run",
         "source_uid": 7123,
-        "process_id": PID,
+        "process_id": LISTENER_PID,
         "connected": True,
         "clock_id": MONOTONIC_CLOCK_ID,
         "observed_monotonic_nanoseconds": 10_000_000_000,
@@ -2134,6 +2135,12 @@ class Row5CapturePlayTests(unittest.TestCase):
         self.assertTrue(result["capture_run_id_matches"])
         self.assertTrue(result["attempt_id_matches"])
         self.assertEqual(result["ready"]["run_id"], result["capture"]["run_id"])
+        self.assertNotEqual(result["ready"]["process_id"], PID)
+        self.assertEqual(
+            result["capture"]["native"]["processID"],
+            result["ready"]["process_id"],
+        )
+        self.assertEqual(result["transport_outcome"]["transport"]["target"]["pid"], PID)
         self.assertEqual(result["timing"]["status"], "passed")
         self.assertEqual(result["timing"]["play_overlap"]["status"], "observed")
         self.assertTrue(result["timing"]["raw_releases"]["passed"])
@@ -2178,7 +2185,7 @@ class Row5CapturePlayTests(unittest.TestCase):
             capture["native"]["runID"] = "different-native-run"
 
         def native_process_mismatch(capture, _marker):
-            capture["native"]["processID"] = PID + 1
+            capture["native"]["processID"] = LISTENER_PID + 1
 
         def native_source_mismatch(capture, _marker):
             capture["native"]["requestedSourceUID"] = 9002
@@ -2189,6 +2196,12 @@ class Row5CapturePlayTests(unittest.TestCase):
 
         def attempt_mismatch(report):
             report["attempt_id"] = "different-attempt"
+
+        def missing_transition_timestamp(report):
+            report.pop("play_on_observed_monotonic_ns")
+
+        def unverified_play_readback(report):
+            report["play_readback"] = "unverified"
 
         cases = (
             ("empty packets", empty_packets, None, True, True),
@@ -2209,6 +2222,20 @@ class Row5CapturePlayTests(unittest.TestCase):
                 True,
             ),
             ("transport attempt mismatch", None, attempt_mismatch, True, True),
+            (
+                "missing transition timestamp",
+                None,
+                missing_transition_timestamp,
+                True,
+                True,
+            ),
+            (
+                "unverified transport readback",
+                None,
+                unverified_play_readback,
+                True,
+                True,
+            ),
             ("missing capture artifact", None, None, False, True),
             ("missing transport artifact", None, None, True, False),
             ("symlink capture artifact", None, None, True, True, True, False),
@@ -2245,6 +2272,10 @@ class Row5CapturePlayTests(unittest.TestCase):
                     self.assertFalse(result["attempt_id_matches"])
                 if name == "short Row5 tail":
                     self.assertFalse(result["timing"]["tail"]["passed"])
+                if name == "missing transition timestamp":
+                    self.assertEqual(result["timing"]["status"], "incomplete")
+                if name == "unverified transport readback":
+                    self.assertEqual(result["timing"]["status"], "failed")
                 if name == "no Play overlap":
                     self.assertEqual(
                         result["timing"]["play_overlap"]["status"], "missing"

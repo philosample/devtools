@@ -1047,7 +1047,7 @@ def _capture_profile(
                 capture_id_matches
                 and isinstance(native, dict)
                 and native.get("runID") == capture.get("run_id")
-                and native.get("processID") == pid
+                and native.get("processID") == ready.get("process_id")
                 and native.get("requestedSourceUID") == source_uid
                 and isinstance(native.get("source"), dict)
                 and native["source"].get("uniqueID") == source_uid
