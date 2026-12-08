@@ -238,6 +238,8 @@ def assess_one_case_timing(
     bundle_id: str,
     set_path: Path,
     source_uid: int,
+    require_arrangement_start: bool = True,
+    minimum_tail_seconds: int = 1,
 ) -> dict:
     """Require observed transitions and capture tail in the listener clock domain."""
     marker_ns = ready.get("observed_monotonic_nanoseconds")
@@ -282,7 +284,8 @@ def assess_one_case_timing(
     )
     latest_allowed = play_press <= latest
     tail_ns = capture_end - stop_off
-    tail_met = tail_ns >= 1_000_000_000
+    minimum_tail_ns = minimum_tail_seconds * 1_000_000_000
+    tail_met = tail_ns >= minimum_tail_ns
     observed_packets = packets if isinstance(packets, list) else []
     source_matches = all(
         isinstance(packet, dict) and packet.get("sourceUniqueID") == source_uid
@@ -539,6 +542,7 @@ def assess_one_case_timing(
         and type(position_observed_at) is int
         and 0 < position_observed_at <= play_press
     )
+    arrangement_start_matches = position_matches if require_arrangement_start else None
     return {
         "status": "passed"
         if ordered
@@ -551,7 +555,7 @@ def assess_one_case_timing(
         and play_note_release
         and same_clock
         and semantic
-        and position_matches
+        and (position_matches or not require_arrangement_start)
         else "failed",
         "same_monotonic_clock": same_clock,
         "clock_id": MONOTONIC_CLOCK_ID,
@@ -565,7 +569,7 @@ def assess_one_case_timing(
         "latest_play_start_monotonic_ns": latest,
         "play_after_ready_ns": play_press - marker_ns,
         "capture_end_after_stop_ns": tail_ns,
-        "observed_tail_minimum_ns": 1_000_000_000,
+        "observed_tail_minimum_ns": minimum_tail_ns,
         "ordered_capture_play_stop": ordered,
         "latest_start_respected": latest_allowed,
         "tail_minimum_met": tail_met,
@@ -609,11 +613,12 @@ def assess_one_case_timing(
             "stop_off_observed_monotonic_ns": stop_off,
             "capture_end_monotonic_ns": capture_end,
             "duration_ns": tail_ns,
-            "minimum_ns": 1_000_000_000,
+            "minimum_ns": minimum_tail_ns,
             "passed": tail_met,
         },
         "transport_semantics_match": semantic,
-        "arrangement_start_matches": position_matches,
+        "arrangement_start_required": require_arrangement_start,
+        "arrangement_start_matches": arrangement_start_matches,
         "arrangement_position_observed_monotonic_ns": position_observed_at,
     }
 
@@ -992,6 +997,7 @@ def _capture_profile(
                     "status": report.get("status", "failed"),
                     "attempt_id": attempt_id,
                     "run_id": marker["run_id"],
+                    "ready": marker,
                     "ready_monotonic_nanoseconds": marker[
                         "observed_monotonic_nanoseconds"
                     ],
@@ -1027,11 +1033,27 @@ def _capture_profile(
         if capture.get("status") == "captured" and outcome.get("status") == "complete"
         else "failed"
     )
-    if profile_name in {"one-case", "one-case-preflight"}:
+    if profile_name in {"one-case", "one-case-preflight", "row5-stock-random"}:
         ready = capture.get("ready")
-        capture_id_matches = isinstance(ready, dict) and ready.get(
-            "run_id"
-        ) == capture.get("run_id") == outcome.get("run_id")
+        native = capture.get("native")
+        capture_id_matches = (
+            isinstance(ready, dict)
+            and ready == outcome.get("ready")
+            and ready.get("source_uid") == source_uid
+            and ready.get("run_id") == capture.get("run_id") == outcome.get("run_id")
+        )
+        if profile_name == "row5-stock-random":
+            capture_id_matches = (
+                capture_id_matches
+                and isinstance(native, dict)
+                and native.get("runID") == capture.get("run_id")
+                and native.get("processID") == ready.get("process_id")
+                and native.get("requestedSourceUID") == source_uid
+                and isinstance(native.get("source"), dict)
+                and native["source"].get("uniqueID") == source_uid
+                and native["source"].get("offline") is False
+            )
+        require_arrangement_start = profile_name != "row5-stock-random"
         timing = assess_one_case_timing(
             ready or {},
             capture,
@@ -1040,6 +1062,14 @@ def _capture_profile(
             bundle_id=expected_bundle_id,
             set_path=set_path,
             source_uid=source_uid,
+            require_arrangement_start=require_arrangement_start,
+            minimum_tail_seconds=tail_seconds,
+        )
+        report = outcome.get("transport", {})
+        attempt_id_matches = (
+            profile_name != "row5-stock-random"
+            or isinstance(report, dict)
+            and report.get("attempt_id") == attempt_id == outcome.get("attempt_id")
         )
         artifacts = {}
         for artifact_name, artifact_path in (
@@ -1054,10 +1084,34 @@ def _capture_profile(
         artifacts_complete = set(artifacts) == {"capture", "transport"}
         if (
             not capture_id_matches
+            or not attempt_id_matches
             or timing.get("status") != "passed"
             or not artifacts_complete
         ):
             status = "failed"
+        if profile_name == "row5-stock-random":
+            result = {
+                "format": "codex-devtools-row5-capture-play-v1",
+                "status": status,
+                "attempt_id": attempt_id,
+                "profile": {
+                    "play_seconds": play_seconds,
+                    "capture_seconds": capture_seconds,
+                    "tail_seconds": tail_seconds,
+                    "safety_margin_seconds": margin_seconds,
+                    "latest_start_after_ready_seconds": 4,
+                },
+                "ready": ready,
+                "capture_run_id_matches": capture_id_matches,
+                "attempt_id_matches": attempt_id_matches,
+                "capture": capture,
+                "transport_outcome": outcome,
+                "timing": timing,
+                "artifacts": artifacts,
+            }
+            if preflight is not None:
+                result["preflight"] = preflight
+            return result
         result = {
             "format": "codex-devtools-capture-play-v1",
             "status": status,
