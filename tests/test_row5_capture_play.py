@@ -313,6 +313,7 @@ def invoke_row5_cli(
     symlink_capture=False,
     symlink_transport=False,
     external_tamper=None,
+    deep_receipt_json=None,
 ):
     set_path = root / "case.als"
     set_path.write_bytes(b"synthetic Row5 Set identity")
@@ -352,11 +353,7 @@ def invoke_row5_cli(
             tamper_done.set()
             return
         if external_tamper.endswith("-deep"):
-            nesting = "[" * 1_500 + "0" + "]" * 1_500
-            artifact_path.write_text(
-                nesting + " " * (2 * 1024 * 1024 - len(nesting)),
-                encoding="utf-8",
-            )
+            artifact_path.write_text(deep_receipt_json, encoding="utf-8")
             tamper_done.set()
             return
         if external_tamper.endswith("-duplicate"):
@@ -2220,6 +2217,10 @@ class Row5CapturePlayTests(unittest.TestCase):
         )
 
     def test_row5_cli_rejects_post_writer_receipt_changes(self):
+        deep_receipt_json = "[" * 500_000 + "0" + "]" * 500_000
+        with self.assertRaises(RecursionError):
+            json.loads(deep_receipt_json)
+
         for tamper_kind in (
             "capture",
             "transport",
@@ -2239,7 +2240,11 @@ class Row5CapturePlayTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
                     root = Path(temporary)
                     code, result, capture_path, transport_path = invoke_row5_cli(
-                        root, external_tamper=tamper_kind
+                        root,
+                        external_tamper=tamper_kind,
+                        deep_receipt_json=(
+                            deep_receipt_json if tamper_kind.endswith("-deep") else None
+                        ),
                     )
                     artifact_path = (
                         capture_path if artifact_name == "capture" else transport_path
@@ -2279,7 +2284,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                 if tamper_kind.endswith("-oversized"):
                     self.assertEqual(saved_size, MAX_RECEIPT_ARTIFACT_BYTES + 1)
                 if tamper_kind.endswith("-deep"):
-                    self.assertEqual(saved_size, 2 * 1024 * 1024)
+                    self.assertEqual(saved_size, len(deep_receipt_json.encode()))
                 if tamper_kind == "capture":
                     self.assertEqual(
                         result["capture"]["native"]["requestedSourceUID"], 7123
