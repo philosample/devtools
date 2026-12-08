@@ -88,12 +88,22 @@ READY-derived timing boundary. The outer result also includes the validated
 READY marker, capture-run and transport-attempt correlation, separate timing
 checks for packet overlap, raw note releases, in-Play note release and observed
 tail, plus SHA-256 hashes for both paired receipt files. `captured_and_played`
-requires those checks and both regular receipt files to pass; a completed
-capture and transport with missing or unassessable event evidence returns a
-failed result and nonzero CLI status. Row 5 requires its configured five-second
-tail and does not require the one-case profile's Arrangement 1.1.1 start
-position. This is source and offline caller evidence; it does not provide
-native acceptance or prove the expected fixture reached the selected source.
+requires those checks and both bounded, no-follow regular receipt files to
+decode to the same capture and transport data the caller assessed. Each SHA-256
+is computed over that same byte snapshot. The hash identifies bytes read during
+assessment; it cannot prevent later changes to the path, so rehash before later
+use. The 64 MiB read ceiling is an explicit fail-closed post-capture safety cap.
+Variable receipt metadata, including source identity and runtime/version
+strings, has no producer-enforced total size bound, so a sufficiently large
+receipt may be rejected after guarded Play even when capture and transport
+otherwise succeed. Revisit the cap or add a proven preflight bound if the
+receipt schema or producer constraints change. A completed capture and transport
+with missing or unassessable event or artifact evidence returns a failed result
+and nonzero CLI status. Row 5 requires
+its configured five-second tail and does not require the one-case profile's
+Arrangement 1.1.1 start position. This is source and offline caller evidence;
+it does not provide native acceptance or prove the expected fixture reached the
+selected source.
 
 ### One-case guarded capture-play
 

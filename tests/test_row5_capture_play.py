@@ -1,8 +1,11 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import UTC, datetime
@@ -13,6 +16,10 @@ from unittest.mock import patch
 from codex_devtools.cli import main
 from codex_devtools.live_transport_control import CLOCK_ID, FORMAT, run_live_transport
 from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
+from codex_devtools.row5_capture_play import (
+    MAX_RECEIPT_ARTIFACT_BYTES,
+    capture_stock_random,
+)
 
 PID = 384
 LISTENER_PID = 9017
@@ -307,6 +314,8 @@ def invoke_row5_cli(
     write_transport=True,
     symlink_capture=False,
     symlink_transport=False,
+    external_tamper=None,
+    deep_receipt_json=None,
 ):
     set_path = root / "case.als"
     set_path.write_bytes(b"synthetic Row5 Set identity")
@@ -325,6 +334,61 @@ def invoke_row5_cli(
     capture = row5_assessed_capture(marker)
     if mutate_capture is not None:
         mutate_capture(capture, marker)
+    writers_done = threading.Event()
+    tamper_done = threading.Event()
+
+    def external_actor():
+        if not writers_done.wait(5):
+            return
+        artifact_name = external_tamper.split("-", maxsplit=1)[0]
+        artifact_path = {
+            "capture": capture_path,
+            "transport": transport_path,
+        }[artifact_name]
+        if external_tamper.endswith("-fifo"):
+            artifact_path.unlink()
+            os.mkfifo(artifact_path)
+            tamper_done.set()
+            return
+        if external_tamper.endswith("-malformed"):
+            artifact_path.write_text("{not valid JSON", encoding="utf-8")
+            tamper_done.set()
+            return
+        if external_tamper.endswith("-oversized"):
+            with artifact_path.open("r+b") as stream:
+                stream.truncate(MAX_RECEIPT_ARTIFACT_BYTES + 1)
+            tamper_done.set()
+            return
+        if external_tamper.endswith("-deep"):
+            artifact_path.write_text(deep_receipt_json, encoding="utf-8")
+            tamper_done.set()
+            return
+        if external_tamper.endswith("-duplicate"):
+            content = artifact_path.read_text(encoding="utf-8")
+            if artifact_name == "capture":
+                needle = '"status": "captured",'
+            else:
+                needle = '"play_readback": "verified",'
+            content = content.replace(needle, f"{needle}\n  {needle}", 1)
+            artifact_path.write_text(content, encoding="utf-8")
+            tamper_done.set()
+            return
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        if external_tamper == "capture":
+            payload["native"]["requestedSourceUID"] = 9002
+        elif external_tamper == "capture-false":
+            payload["native"]["packets"][1]["bytes"][2] = False
+        elif external_tamper == "transport-false":
+            payload["transport"]["play"] = False
+        else:
+            payload["play_readback"] = "unverified"
+        artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+        tamper_done.set()
+
+    tamper_thread = None
+    if external_tamper is not None:
+        tamper_thread = threading.Thread(target=external_actor, daemon=True)
+        tamper_thread.start()
 
     def capture_source(out, _source_uid, **kwargs):
         kwargs["on_ready"](marker)
@@ -335,6 +399,10 @@ def invoke_row5_cli(
                 out.symlink_to(target)
             else:
                 out.write_text(json.dumps(capture), encoding="utf-8")
+        if external_tamper is not None:
+            writers_done.set()
+            if not tamper_done.wait(5):
+                raise RuntimeError("external artifact mutator did not finish")
         return capture
 
     def run_transport(_pid, **kwargs):
@@ -408,10 +476,44 @@ def invoke_row5_cli(
     return code, json.loads(output.getvalue()), capture_path, transport_path
 
 
-from codex_devtools.row5_capture_play import capture_stock_random
-
-
 class Row5CapturePlayTests(unittest.TestCase):
+    def test_row5_cli_fails_closed_on_fifo_receipts_without_blocking(self):
+        script = """
+import stat
+import sys
+import tempfile
+from pathlib import Path
+sys.path.insert(0, "tests")
+from test_row5_capture_play import invoke_row5_cli
+
+artifact_name = sys.argv[1]
+with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+    code, result, capture_path, transport_path = invoke_row5_cli(
+        Path(temporary), external_tamper=f"{artifact_name}-fifo"
+    )
+    artifact_path = capture_path if artifact_name == "capture" else transport_path
+    assert stat.S_ISFIFO(artifact_path.lstat().st_mode)
+    assert code == 1
+    assert result["status"] == "failed"
+    assert artifact_name not in result["artifacts"]
+"""
+        root = Path(__file__).resolve().parents[1]
+        for artifact_name in ("capture", "transport"):
+            with self.subTest(artifact=artifact_name):
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, artifact_name],
+                    cwd=root,
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                    timeout=8,
+                )
+                self.assertEqual(
+                    completed.returncode,
+                    0,
+                    msg=f"FIFO child failed: {completed.stdout}\n{completed.stderr}",
+                )
+
     def test_timing_decodes_coalesced_messages_and_refuses_unassessable_bytes(self):
         from codex_devtools.row5_capture_play import assess_one_case_timing
 
@@ -2157,6 +2259,101 @@ class Row5CapturePlayTests(unittest.TestCase):
             result["artifacts"]["transport"]["sha256"],
             transport_sha256,
         )
+
+    def test_row5_cli_rejects_post_writer_receipt_changes(self):
+        deep_receipt_json = "[" * 500_000 + "0" + "]" * 500_000
+        with self.assertRaises(RecursionError):
+            json.loads(deep_receipt_json)
+
+        for tamper_kind in (
+            "capture",
+            "transport",
+            "capture-malformed",
+            "transport-malformed",
+            "capture-oversized",
+            "transport-oversized",
+            "capture-false",
+            "transport-false",
+            "capture-duplicate",
+            "transport-duplicate",
+            "capture-deep",
+            "transport-deep",
+        ):
+            artifact_name = tamper_kind.split("-", maxsplit=1)[0]
+            with self.subTest(artifact=tamper_kind):
+                with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+                    root = Path(temporary)
+                    code, result, capture_path, transport_path = invoke_row5_cli(
+                        root,
+                        external_tamper=tamper_kind,
+                        deep_receipt_json=(
+                            deep_receipt_json if tamper_kind.endswith("-deep") else None
+                        ),
+                    )
+                    artifact_path = (
+                        capture_path if artifact_name == "capture" else transport_path
+                    )
+                    saved_artifact = (
+                        None
+                        if tamper_kind.endswith(("-malformed", "-oversized", "-deep"))
+                        else json.loads(artifact_path.read_text(encoding="utf-8"))
+                    )
+                    saved_text = (
+                        artifact_path.read_text(encoding="utf-8")
+                        if tamper_kind.endswith(("-malformed", "-duplicate"))
+                        else None
+                    )
+                    saved_size = (
+                        artifact_path.stat().st_size
+                        if tamper_kind.endswith(("-oversized", "-deep"))
+                        else None
+                    )
+
+                self.assertEqual(code, 1)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["capture"]["status"], "captured")
+                self.assertEqual(result["transport_outcome"]["status"], "complete")
+                self.assertNotIn(artifact_name, result["artifacts"])
+                if tamper_kind.endswith("-malformed"):
+                    self.assertEqual(saved_text, "{not valid JSON")
+                if tamper_kind.endswith("-duplicate"):
+                    self.assertEqual(
+                        saved_text.count(
+                            '"status": "captured"'
+                            if artifact_name == "capture"
+                            else '"play_readback": "verified"'
+                        ),
+                        2,
+                    )
+                if tamper_kind.endswith("-oversized"):
+                    self.assertEqual(saved_size, MAX_RECEIPT_ARTIFACT_BYTES + 1)
+                if tamper_kind.endswith("-deep"):
+                    self.assertEqual(saved_size, len(deep_receipt_json.encode()))
+                if tamper_kind == "capture":
+                    self.assertEqual(
+                        result["capture"]["native"]["requestedSourceUID"], 7123
+                    )
+                    self.assertEqual(
+                        saved_artifact["native"]["requestedSourceUID"], 9002
+                    )
+                elif tamper_kind == "transport":
+                    self.assertEqual(
+                        result["transport_outcome"]["transport"]["play_readback"],
+                        "verified",
+                    )
+                    self.assertEqual(saved_artifact["play_readback"], "unverified")
+                elif tamper_kind == "capture-false":
+                    self.assertEqual(
+                        result["capture"]["native"]["packets"][1]["bytes"][2], 0
+                    )
+                    self.assertIs(
+                        saved_artifact["native"]["packets"][1]["bytes"][2], False
+                    )
+                elif tamper_kind == "transport-false":
+                    self.assertEqual(
+                        result["transport_outcome"]["transport"]["transport"]["play"], 0
+                    )
+                    self.assertIs(saved_artifact["transport"]["play"], False)
 
     def test_row5_cli_fails_closed_on_incomplete_receipts(self):
         def empty_packets(capture, _marker):
