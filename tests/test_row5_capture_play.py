@@ -226,6 +226,187 @@ def row5_transport_inspection(set_path):
     }
 
 
+def row5_assessed_capture(ready, source_uid=7123):
+    return {
+        "status": "captured",
+        "run_id": ready["run_id"],
+        "ready_validated": True,
+        "ready": dict(ready),
+        "native": {
+            "runID": ready["run_id"],
+            "processID": PID,
+            "requestedSourceUID": source_uid,
+            "source": {"uniqueID": source_uid, "offline": False},
+            "clock_id": MONOTONIC_CLOCK_ID,
+            "startedMonotonicNanoseconds": 9_000_000_000,
+            "packetCollectionEndedMonotonicNanoseconds": 37_000_000_000,
+            "packets": [
+                {
+                    "sourceUniqueID": source_uid,
+                    "coreMIDITimestamp": 500,
+                    "observedMonotonicNanoseconds": 12_000_000_000,
+                    "sequence": 1,
+                    "bytes": [0x90, 60, 100],
+                },
+                {
+                    "sourceUniqueID": source_uid,
+                    "coreMIDITimestamp": 501,
+                    "observedMonotonicNanoseconds": 28_000_000_000,
+                    "sequence": 2,
+                    "bytes": [0x80, 60, 0],
+                },
+            ],
+        },
+    }
+
+
+def row5_assessed_transport(set_path, attempt_id):
+    return {
+        "format": FORMAT,
+        "clock_id": MONOTONIC_CLOCK_ID,
+        "status": "complete",
+        "phase": "complete",
+        "action": "play",
+        "read_only": False,
+        "attempt_id": attempt_id,
+        "target": {"pid": PID, "bundle_identifier": BUNDLE},
+        "set_url": set_path.as_uri(),
+        "play_started_at_monotonic_ns": 11_000_000_000,
+        "play_on_observed_monotonic_ns": 11_100_000_000,
+        "stop_pressed_at_monotonic_ns": 27_000_000_000,
+        "stop_off_observed_monotonic_ns": 27_200_000_000,
+        "latest_play_start_monotonic_nanoseconds": 14_000_000_000,
+        "transport_before_stop": {
+            "play": 1,
+            "link": 0,
+            "arrangement_record": 0,
+            "session_record": 0,
+        },
+        "transport": {
+            "play": 0,
+            "link": 0,
+            "arrangement_record": 0,
+            "session_record": 0,
+        },
+        "play_readback": "verified",
+        "stop_play_readback": "verified",
+        "actions": {
+            "play": {"outcome": "known"},
+            "stop": {"outcome": "known"},
+        },
+    }
+
+
+def invoke_row5_cli(
+    root,
+    *,
+    mutate_capture=None,
+    mutate_transport=None,
+    write_capture=True,
+    write_transport=True,
+    symlink_capture=False,
+    symlink_transport=False,
+):
+    set_path = root / "case.als"
+    set_path.write_bytes(b"synthetic Row5 Set identity")
+    capture_path = root / "capture.json"
+    transport_path = root / "transport.json"
+    marker = {
+        "event": "READY",
+        "schema": READY_SCHEMA,
+        "run_id": "synthetic-row5-run",
+        "source_uid": 7123,
+        "process_id": PID,
+        "connected": True,
+        "clock_id": MONOTONIC_CLOCK_ID,
+        "observed_monotonic_nanoseconds": 10_000_000_000,
+    }
+    capture = row5_assessed_capture(marker)
+    if mutate_capture is not None:
+        mutate_capture(capture, marker)
+
+    def capture_source(out, _source_uid, **kwargs):
+        kwargs["on_ready"](marker)
+        if write_capture:
+            if symlink_capture:
+                target = out.with_name("capture-target.json")
+                target.write_text(json.dumps(capture), encoding="utf-8")
+                out.symlink_to(target)
+            else:
+                out.write_text(json.dumps(capture), encoding="utf-8")
+        return capture
+
+    def run_transport(_pid, **kwargs):
+        report = row5_assessed_transport(set_path, kwargs["_attempt_id"])
+        if mutate_transport is not None:
+            mutate_transport(report)
+        if write_transport:
+            if symlink_transport:
+                target = kwargs["receipt_path"].with_name("transport-target.json")
+                target.write_text(json.dumps(report), encoding="utf-8")
+                kwargs["receipt_path"].symlink_to(target)
+            else:
+                kwargs["receipt_path"].write_text(json.dumps(report), encoding="utf-8")
+        return report
+
+    output = StringIO()
+    with (
+        patch(
+            "codex_devtools.row5_capture_play.platform.system", return_value="Darwin"
+        ),
+        patch(
+            "codex_devtools.row5_capture_play._preflight_capture_play",
+            return_value={"status": "passed"},
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.capture_source",
+            side_effect=capture_source,
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+            side_effect=run_transport,
+        ),
+        redirect_stdout(output),
+    ):
+        code = main(
+            [
+                "midi",
+                "row5-capture-play",
+                "--pid",
+                str(PID),
+                "--expected-bundle-id",
+                BUNDLE,
+                "--set",
+                str(set_path),
+                "--expected-output-count",
+                "18",
+                "--source-uid",
+                "7123",
+                "--expected-source-name",
+                "Mock Row5 Capture",
+                "--expected-input-count",
+                "12",
+                "--input-route-name",
+                "Mock Row5 Input",
+                "--expected-track-name",
+                "fixture:row5-full-preflight:seed-anchor",
+                "--expected-output-type",
+                "IAC Driver (Studio Capture)",
+                "--expected-output-channel",
+                "Ch. 10",
+                "--capture-out",
+                str(capture_path),
+                "--transport-receipt",
+                str(transport_path),
+            ]
+        )
+    return code, json.loads(output.getvalue()), capture_path, transport_path
+
+
 from codex_devtools.row5_capture_play import capture_stock_random
 
 
@@ -1883,7 +2064,9 @@ class Row5CapturePlayTests(unittest.TestCase):
                     ("listener", kwargs["seconds"], kwargs["callback_wait_seconds"])
                 )
                 kwargs["on_ready"](marker)
-                return {"status": "captured", "ready_validated": True, "ready": marker}
+                capture = row5_assessed_capture(marker, source_uid)
+                out.write_text(json.dumps(capture), encoding="utf-8")
+                return capture
 
             def run_transport(*args, **kwargs):
                 events.append(("play", kwargs["_ready_monotonic_ns"]))
@@ -1894,7 +2077,9 @@ class Row5CapturePlayTests(unittest.TestCase):
                 self.assertEqual(kwargs["_capture_seconds"], 28)
                 self.assertEqual(kwargs["_tail_seconds"], 5)
                 self.assertEqual(kwargs["_margin_seconds"], 3)
-                return {"status": "complete", "actions": {"play": {"outcome": "known"}}}
+                report = row5_assessed_transport(set_path, kwargs["_attempt_id"])
+                kwargs["receipt_path"].write_text(json.dumps(report), encoding="utf-8")
+                return report
 
             with (
                 patch(
@@ -1936,6 +2121,143 @@ class Row5CapturePlayTests(unittest.TestCase):
             )
             self.assertEqual(events[4][1], marker["observed_monotonic_nanoseconds"])
             self.assertEqual(result["profile"]["latest_start_after_ready_seconds"], 4)
+
+    def test_row5_cli_returns_assessed_receipts_and_hashes(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            code, result, capture_path, transport_path = invoke_row5_cli(root)
+            capture_sha256 = hashlib.sha256(capture_path.read_bytes()).hexdigest()
+            transport_sha256 = hashlib.sha256(transport_path.read_bytes()).hexdigest()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "captured_and_played")
+        self.assertTrue(result["capture_run_id_matches"])
+        self.assertTrue(result["attempt_id_matches"])
+        self.assertEqual(result["ready"]["run_id"], result["capture"]["run_id"])
+        self.assertEqual(result["timing"]["status"], "passed")
+        self.assertEqual(result["timing"]["play_overlap"]["status"], "observed")
+        self.assertTrue(result["timing"]["raw_releases"]["passed"])
+        self.assertTrue(result["timing"]["play_note_release"]["passed"])
+        self.assertTrue(result["timing"]["tail"]["passed"])
+        self.assertEqual(result["timing"]["tail"]["minimum_ns"], 5_000_000_000)
+        self.assertFalse(result["timing"]["arrangement_start_required"])
+        self.assertIsNone(result["timing"]["arrangement_start_matches"])
+        self.assertEqual(
+            result["artifacts"]["capture"]["sha256"],
+            capture_sha256,
+        )
+        self.assertEqual(
+            result["artifacts"]["transport"]["sha256"],
+            transport_sha256,
+        )
+
+    def test_row5_cli_fails_closed_on_incomplete_receipts(self):
+        def empty_packets(capture, _marker):
+            capture["native"]["packets"] = []
+
+        def no_play_overlap(capture, _marker):
+            capture["native"]["packets"][0]["observedMonotonicNanoseconds"] = (
+                10_500_000_000
+            )
+
+        def unbalanced_notes(capture, _marker):
+            capture["native"]["packets"].pop()
+
+        def short_tail(capture, _marker):
+            capture["native"]["packetCollectionEndedMonotonicNanoseconds"] = (
+                32_000_000_000
+            )
+
+        def source_mismatch(capture, _marker):
+            capture["native"]["packets"][0]["sourceUniqueID"] = 9002
+
+        def run_id_mismatch(capture, _marker):
+            capture["run_id"] = "different-run"
+
+        def native_run_id_mismatch(capture, _marker):
+            capture["native"]["runID"] = "different-native-run"
+
+        def native_process_mismatch(capture, _marker):
+            capture["native"]["processID"] = PID + 1
+
+        def native_source_mismatch(capture, _marker):
+            capture["native"]["requestedSourceUID"] = 9002
+
+        def clock_mismatch(capture, marker):
+            marker["clock_id"] = "different-clock"
+            capture["ready"]["clock_id"] = "different-clock"
+
+        def attempt_mismatch(report):
+            report["attempt_id"] = "different-attempt"
+
+        cases = (
+            ("empty packets", empty_packets, None, True, True),
+            ("no Play overlap", no_play_overlap, None, True, True),
+            ("unbalanced raw notes", unbalanced_notes, None, True, True),
+            ("short Row5 tail", short_tail, None, True, True),
+            ("wrong source UID", source_mismatch, None, True, True),
+            ("capture run mismatch", run_id_mismatch, None, True, True),
+            ("native run mismatch", native_run_id_mismatch, None, True, True),
+            ("native process mismatch", native_process_mismatch, None, True, True),
+            ("native source mismatch", native_source_mismatch, None, True, True),
+            ("READY clock mismatch", clock_mismatch, None, True, True),
+            (
+                "callback READY mismatch",
+                lambda _capture, marker: marker.update(run_id="different-callback-run"),
+                None,
+                True,
+                True,
+            ),
+            ("transport attempt mismatch", None, attempt_mismatch, True, True),
+            ("missing capture artifact", None, None, False, True),
+            ("missing transport artifact", None, None, True, False),
+            ("symlink capture artifact", None, None, True, True, True, False),
+            ("symlink transport artifact", None, None, True, True, False, True),
+        )
+        for case in cases:
+            (
+                name,
+                mutate_capture,
+                mutate_transport,
+                write_capture,
+                write_transport,
+                *symlinks,
+            ) = case
+            symlink_capture, symlink_transport = symlinks or (False, False)
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+                    code, result, _, _ = invoke_row5_cli(
+                        Path(temporary),
+                        mutate_capture=mutate_capture,
+                        mutate_transport=mutate_transport,
+                        write_capture=write_capture,
+                        write_transport=write_transport,
+                        symlink_capture=symlink_capture,
+                        symlink_transport=symlink_transport,
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(result["capture"]["status"], "captured")
+                self.assertEqual(result["transport_outcome"]["status"], "complete")
+                self.assertEqual(result["status"], "failed")
+                if name == "capture run mismatch":
+                    self.assertFalse(result["capture_run_id_matches"])
+                if name == "transport attempt mismatch":
+                    self.assertFalse(result["attempt_id_matches"])
+                if name == "short Row5 tail":
+                    self.assertFalse(result["timing"]["tail"]["passed"])
+                if name == "no Play overlap":
+                    self.assertEqual(
+                        result["timing"]["play_overlap"]["status"], "missing"
+                    )
+                if name == "missing capture artifact":
+                    self.assertNotIn("capture", result["artifacts"])
+                if name == "missing transport artifact":
+                    self.assertNotIn("transport", result["artifacts"])
+                if name in {"symlink capture artifact", "symlink transport artifact"}:
+                    key = (
+                        "capture" if name == "symlink capture artifact" else "transport"
+                    )
+                    self.assertNotIn(key, result["artifacts"])
 
     def test_ordinary_row5_runs_real_preflight_and_route_parser_before_listener(self):
         from codex_devtools.live_transport_control import (
@@ -2035,18 +2357,20 @@ class Row5CapturePlayTests(unittest.TestCase):
                         self.assertEqual(_kwargs["_capture_seconds"], 28)
                         self.assertEqual(_kwargs["_tail_seconds"], 5)
                         self.assertEqual(_kwargs["_margin_seconds"], 3)
-                        return {
-                            "status": "complete",
-                            "actions": {
-                                "play": {"outcome": "known"},
-                                "stop": {"outcome": "known"},
-                            },
-                        }
+                        report = row5_assessed_transport(
+                            _set_path, _kwargs["_attempt_id"]
+                        )
+                        _kwargs["receipt_path"].write_text(
+                            json.dumps(report), encoding="utf-8"
+                        )
+                        return report
 
                     def start_listener(_out, _source_uid, *, _events=events, **kwargs):
                         _events.append("listener")
                         kwargs["on_ready"](marker)
-                        return {"status": "captured", "ready": marker}
+                        capture = row5_assessed_capture(marker, _source_uid)
+                        _out.write_text(json.dumps(capture), encoding="utf-8")
+                        return capture
 
                     def compile_helper(
                         source, helper, *, _events=events, _compile=compile_live_helper

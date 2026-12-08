@@ -84,8 +84,15 @@ Settings pane, named route, capture, or MIDI output.
 Both output paths must be new and distinct. The source receipt preserves READY,
 run/PID/source correlation, the exact packet capture and cleanup result; the
 transport receipt preserves the guarded Play and Stop outcome, including the
-READY-derived timing boundary. The combined command result is emitted as JSON.
-This is a source candidate and offline-tested path; it does not itself provide
+READY-derived timing boundary. The outer result also includes the validated
+READY marker, capture-run and transport-attempt correlation, separate timing
+checks for packet overlap, raw note releases, in-Play note release and observed
+tail, plus SHA-256 hashes for both paired receipt files. `captured_and_played`
+requires those checks and both regular receipt files to pass; a completed
+capture and transport with missing or unassessable event evidence returns a
+failed result and nonzero CLI status. Row 5 requires its configured five-second
+tail and does not require the one-case profile's Arrangement 1.1.1 start
+position. This is source and offline caller evidence; it does not provide
 native acceptance or prove the expected fixture reached the selected source.
 
 ### One-case guarded capture-play
