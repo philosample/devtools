@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import UTC, datetime
@@ -13,6 +14,10 @@ from unittest.mock import patch
 from codex_devtools.cli import main
 from codex_devtools.live_transport_control import CLOCK_ID, FORMAT, run_live_transport
 from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
+from codex_devtools.row5_capture_play import (
+    MAX_RECEIPT_ARTIFACT_BYTES,
+    capture_stock_random,
+)
 
 PID = 384
 LISTENER_PID = 9017
@@ -307,6 +312,7 @@ def invoke_row5_cli(
     write_transport=True,
     symlink_capture=False,
     symlink_transport=False,
+    external_tamper=None,
 ):
     set_path = root / "case.als"
     set_path.write_bytes(b"synthetic Row5 Set identity")
@@ -325,6 +331,38 @@ def invoke_row5_cli(
     capture = row5_assessed_capture(marker)
     if mutate_capture is not None:
         mutate_capture(capture, marker)
+    writers_done = threading.Event()
+    tamper_done = threading.Event()
+
+    def external_actor():
+        if not writers_done.wait(5):
+            return
+        artifact_name = external_tamper.split("-", maxsplit=1)[0]
+        artifact_path = {
+            "capture": capture_path,
+            "transport": transport_path,
+        }[artifact_name]
+        if external_tamper.endswith("-malformed"):
+            artifact_path.write_text("{not valid JSON", encoding="utf-8")
+            tamper_done.set()
+            return
+        if external_tamper.endswith("-oversized"):
+            with artifact_path.open("r+b") as stream:
+                stream.truncate(MAX_RECEIPT_ARTIFACT_BYTES + 1)
+            tamper_done.set()
+            return
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        if external_tamper == "capture":
+            payload["native"]["requestedSourceUID"] = 9002
+        else:
+            payload["play_readback"] = "unverified"
+        artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+        tamper_done.set()
+
+    tamper_thread = None
+    if external_tamper is not None:
+        tamper_thread = threading.Thread(target=external_actor, daemon=True)
+        tamper_thread.start()
 
     def capture_source(out, _source_uid, **kwargs):
         kwargs["on_ready"](marker)
@@ -335,6 +373,10 @@ def invoke_row5_cli(
                 out.symlink_to(target)
             else:
                 out.write_text(json.dumps(capture), encoding="utf-8")
+        if external_tamper is not None:
+            writers_done.set()
+            if not tamper_done.wait(5):
+                raise RuntimeError("external artifact mutator did not finish")
         return capture
 
     def run_transport(_pid, **kwargs):
@@ -406,9 +448,6 @@ def invoke_row5_cli(
             ]
         )
     return code, json.loads(output.getvalue()), capture_path, transport_path
-
-
-from codex_devtools.row5_capture_play import capture_stock_random
 
 
 class Row5CapturePlayTests(unittest.TestCase):
@@ -2157,6 +2196,64 @@ class Row5CapturePlayTests(unittest.TestCase):
             result["artifacts"]["transport"]["sha256"],
             transport_sha256,
         )
+
+    def test_row5_cli_rejects_post_writer_receipt_changes(self):
+        for tamper_kind in (
+            "capture",
+            "transport",
+            "capture-malformed",
+            "transport-malformed",
+            "capture-oversized",
+            "transport-oversized",
+        ):
+            artifact_name = tamper_kind.split("-", maxsplit=1)[0]
+            with self.subTest(artifact=tamper_kind):
+                with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+                    root = Path(temporary)
+                    code, result, capture_path, transport_path = invoke_row5_cli(
+                        root, external_tamper=tamper_kind
+                    )
+                    artifact_path = (
+                        capture_path if artifact_name == "capture" else transport_path
+                    )
+                    saved_artifact = (
+                        None
+                        if tamper_kind.endswith(("-malformed", "-oversized"))
+                        else json.loads(artifact_path.read_text(encoding="utf-8"))
+                    )
+                    saved_text = (
+                        artifact_path.read_text(encoding="utf-8")
+                        if tamper_kind.endswith("-malformed")
+                        else None
+                    )
+                    saved_size = (
+                        artifact_path.stat().st_size
+                        if tamper_kind.endswith("-oversized")
+                        else None
+                    )
+
+                self.assertEqual(code, 1)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["capture"]["status"], "captured")
+                self.assertEqual(result["transport_outcome"]["status"], "complete")
+                self.assertNotIn(artifact_name, result["artifacts"])
+                if tamper_kind.endswith("-malformed"):
+                    self.assertEqual(saved_text, "{not valid JSON")
+                if tamper_kind.endswith("-oversized"):
+                    self.assertEqual(saved_size, MAX_RECEIPT_ARTIFACT_BYTES + 1)
+                if tamper_kind == "capture":
+                    self.assertEqual(
+                        result["capture"]["native"]["requestedSourceUID"], 7123
+                    )
+                    self.assertEqual(
+                        saved_artifact["native"]["requestedSourceUID"], 9002
+                    )
+                elif tamper_kind == "transport":
+                    self.assertEqual(
+                        result["transport_outcome"]["transport"]["play_readback"],
+                        "verified",
+                    )
+                    self.assertEqual(saved_artifact["play_readback"], "unverified")
 
     def test_row5_cli_fails_closed_on_incomplete_receipts(self):
         def empty_packets(capture, _marker):

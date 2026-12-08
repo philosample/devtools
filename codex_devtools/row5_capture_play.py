@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import platform
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -19,6 +22,7 @@ from .midi_capture import endpoints as midi_endpoints
 from .midi_source_capture import MONOTONIC_CLOCK_ID, capture_source
 
 MAX_CALLBACK_SECONDS = live_transport_control.NATIVE_TIMEOUT_SECONDS
+MAX_RECEIPT_ARTIFACT_BYTES = 64 * 1024 * 1024
 PROFILES = {
     "row5-stock-random": {
         "play_seconds": 16,
@@ -45,6 +49,50 @@ PROFILES = {
         "require_arrangement_start": True,
     },
 }
+
+
+def _matching_json_artifact_sha256(path: Path, expected: dict) -> str | None:
+    """Hash a regular receipt only when the same bytes decode to the assessed data."""
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_size > MAX_RECEIPT_ARTIFACT_BYTES
+        ):
+            return None
+        chunks = []
+        remaining = MAX_RECEIPT_ARTIFACT_BYTES + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
+        after = os.fstat(descriptor)
+        current = path.lstat()
+        if (
+            len(content) > MAX_RECEIPT_ARTIFACT_BYTES
+            or before.st_size != len(content)
+            or after.st_size != len(content)
+            or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+            or not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino)
+        ):
+            return None
+        if json.loads(content) != expected:
+            return None
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    return hashlib.sha256(content).hexdigest()
 
 
 def _preflight_capture_play(
@@ -1072,11 +1120,21 @@ def _capture_profile(
             and report.get("attempt_id") == attempt_id == outcome.get("attempt_id")
         )
         artifacts = {}
+        expected_artifacts = {"capture": capture, "transport": report}
         for artifact_name, artifact_path in (
             ("capture", capture_out),
             ("transport", transport_receipt),
         ):
-            if artifact_path.is_file() and not artifact_path.is_symlink():
+            if profile_name == "row5-stock-random":
+                digest = _matching_json_artifact_sha256(
+                    artifact_path, expected_artifacts[artifact_name]
+                )
+                if digest is not None:
+                    artifacts[artifact_name] = {
+                        "path": str(artifact_path),
+                        "sha256": digest,
+                    }
+            elif artifact_path.is_file() and not artifact_path.is_symlink():
                 artifacts[artifact_name] = {
                     "path": str(artifact_path),
                     "sha256": hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
