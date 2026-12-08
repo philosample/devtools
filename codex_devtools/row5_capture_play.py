@@ -81,7 +81,7 @@ def _matching_json_artifact_sha256(path: Path, expected: dict) -> str | None:
     """Hash a regular receipt only when the same bytes decode to the assessed data."""
     descriptor = None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         before = os.fstat(descriptor)
         if (
             not stat.S_ISREG(before.st_mode)

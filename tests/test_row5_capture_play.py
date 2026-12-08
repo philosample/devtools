@@ -1,7 +1,9 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -343,6 +345,11 @@ def invoke_row5_cli(
             "capture": capture_path,
             "transport": transport_path,
         }[artifact_name]
+        if external_tamper.endswith("-fifo"):
+            artifact_path.unlink()
+            os.mkfifo(artifact_path)
+            tamper_done.set()
+            return
         if external_tamper.endswith("-malformed"):
             artifact_path.write_text("{not valid JSON", encoding="utf-8")
             tamper_done.set()
@@ -470,6 +477,43 @@ def invoke_row5_cli(
 
 
 class Row5CapturePlayTests(unittest.TestCase):
+    def test_row5_cli_fails_closed_on_fifo_receipts_without_blocking(self):
+        script = """
+import stat
+import sys
+import tempfile
+from pathlib import Path
+sys.path.insert(0, "tests")
+from test_row5_capture_play import invoke_row5_cli
+
+artifact_name = sys.argv[1]
+with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+    code, result, capture_path, transport_path = invoke_row5_cli(
+        Path(temporary), external_tamper=f"{artifact_name}-fifo"
+    )
+    artifact_path = capture_path if artifact_name == "capture" else transport_path
+    assert stat.S_ISFIFO(artifact_path.lstat().st_mode)
+    assert code == 1
+    assert result["status"] == "failed"
+    assert artifact_name not in result["artifacts"]
+"""
+        root = Path(__file__).resolve().parents[1]
+        for artifact_name in ("capture", "transport"):
+            with self.subTest(artifact=artifact_name):
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, artifact_name],
+                    cwd=root,
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                    timeout=8,
+                )
+                self.assertEqual(
+                    completed.returncode,
+                    0,
+                    msg=f"FIFO child failed: {completed.stdout}\n{completed.stderr}",
+                )
+
     def test_timing_decodes_coalesced_messages_and_refuses_unassessable_bytes(self):
         from codex_devtools.row5_capture_play import assess_one_case_timing
 
