@@ -15,6 +15,7 @@ from codex_devtools.cli import main
 from codex_devtools.live_transport_control import CLOCK_ID, FORMAT, run_live_transport
 from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
 from codex_devtools.row5_capture_play import (
+    MAX_CAPTURE_RECEIPT_BOUND_BYTES,
     MAX_RECEIPT_ARTIFACT_BYTES,
     capture_stock_random,
 )
@@ -351,9 +352,23 @@ def invoke_row5_cli(
                 stream.truncate(MAX_RECEIPT_ARTIFACT_BYTES + 1)
             tamper_done.set()
             return
+        if external_tamper.endswith("-duplicate"):
+            content = artifact_path.read_text(encoding="utf-8")
+            if artifact_name == "capture":
+                needle = '"status": "captured",'
+            else:
+                needle = '"play_readback": "verified",'
+            content = content.replace(needle, f"{needle}\n  {needle}", 1)
+            artifact_path.write_text(content, encoding="utf-8")
+            tamper_done.set()
+            return
         payload = json.loads(artifact_path.read_text(encoding="utf-8"))
         if external_tamper == "capture":
             payload["native"]["requestedSourceUID"] = 9002
+        elif external_tamper == "capture-false":
+            payload["native"]["packets"][1]["bytes"][2] = False
+        elif external_tamper == "transport-false":
+            payload["transport"]["play"] = False
         else:
             payload["play_readback"] = "unverified"
         artifact_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -451,6 +466,10 @@ def invoke_row5_cli(
 
 
 class Row5CapturePlayTests(unittest.TestCase):
+    def test_receipt_hash_bound_exceeds_all_supported_capture_limits(self):
+        self.assertEqual(MAX_CAPTURE_RECEIPT_BOUND_BYTES, 47 * 1024 * 1024)
+        self.assertLess(MAX_CAPTURE_RECEIPT_BOUND_BYTES, MAX_RECEIPT_ARTIFACT_BYTES)
+
     def test_timing_decodes_coalesced_messages_and_refuses_unassessable_bytes(self):
         from codex_devtools.row5_capture_play import assess_one_case_timing
 
@@ -2205,6 +2224,10 @@ class Row5CapturePlayTests(unittest.TestCase):
             "transport-malformed",
             "capture-oversized",
             "transport-oversized",
+            "capture-false",
+            "transport-false",
+            "capture-duplicate",
+            "transport-duplicate",
         ):
             artifact_name = tamper_kind.split("-", maxsplit=1)[0]
             with self.subTest(artifact=tamper_kind):
@@ -2223,7 +2246,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                     )
                     saved_text = (
                         artifact_path.read_text(encoding="utf-8")
-                        if tamper_kind.endswith("-malformed")
+                        if tamper_kind.endswith(("-malformed", "-duplicate"))
                         else None
                     )
                     saved_size = (
@@ -2239,6 +2262,15 @@ class Row5CapturePlayTests(unittest.TestCase):
                 self.assertNotIn(artifact_name, result["artifacts"])
                 if tamper_kind.endswith("-malformed"):
                     self.assertEqual(saved_text, "{not valid JSON")
+                if tamper_kind.endswith("-duplicate"):
+                    self.assertEqual(
+                        saved_text.count(
+                            '"status": "captured"'
+                            if artifact_name == "capture"
+                            else '"play_readback": "verified"'
+                        ),
+                        2,
+                    )
                 if tamper_kind.endswith("-oversized"):
                     self.assertEqual(saved_size, MAX_RECEIPT_ARTIFACT_BYTES + 1)
                 if tamper_kind == "capture":
@@ -2254,6 +2286,18 @@ class Row5CapturePlayTests(unittest.TestCase):
                         "verified",
                     )
                     self.assertEqual(saved_artifact["play_readback"], "unverified")
+                elif tamper_kind == "capture-false":
+                    self.assertEqual(
+                        result["capture"]["native"]["packets"][1]["bytes"][2], 0
+                    )
+                    self.assertIs(
+                        saved_artifact["native"]["packets"][1]["bytes"][2], False
+                    )
+                elif tamper_kind == "transport-false":
+                    self.assertEqual(
+                        result["transport_outcome"]["transport"]["transport"]["play"], 0
+                    )
+                    self.assertIs(saved_artifact["transport"]["play"], False)
 
     def test_row5_cli_fails_closed_on_incomplete_receipts(self):
         def empty_packets(capture, _marker):

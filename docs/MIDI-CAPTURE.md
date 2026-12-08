@@ -92,8 +92,11 @@ requires those checks and both bounded, no-follow regular receipt files to
 decode to the same capture and transport data the caller assessed. Each SHA-256
 is computed over that same byte snapshot. The hash identifies bytes read during
 assessment; it cannot prevent later changes to the path, so rehash before later
-use. A completed capture and transport with missing or unassessable event or
-artifact evidence returns a failed result and nonzero CLI status. Row 5 requires
+use. The 64 MiB read ceiling exceeds the conservative 47 MiB JSON bound for the
+source's 65,536-packet and 1 MiB aggregate raw-byte limits; revisit it if those
+producer bounds or the receipt schema grow. A completed capture and transport
+with missing or unassessable event or artifact evidence returns a failed result
+and nonzero CLI status. Row 5 requires
 its configured five-second tail and does not require the one-case profile's
 Arrangement 1.1.1 start position. This is source and offline caller evidence;
 it does not provide native acceptance or prove the expected fixture reached the

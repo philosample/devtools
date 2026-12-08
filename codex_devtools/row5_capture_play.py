@@ -22,6 +22,16 @@ from .midi_capture import endpoints as midi_endpoints
 from .midi_source_capture import MONOTONIC_CLOCK_ID, capture_source
 
 MAX_CALLBACK_SECONDS = live_transport_control.NATIVE_TIMEOUT_SECONDS
+MAX_CAPTURE_RECEIPT_METADATA_BYTES = 4 * 1024 * 1024
+MAX_CAPTURE_PACKET_RECORD_BYTES = 512
+MAX_CAPTURE_RAW_BYTE_JSON_BYTES = 11
+MAX_CAPTURE_RECEIPT_BOUND_BYTES = (
+    MAX_CAPTURE_RECEIPT_METADATA_BYTES
+    + 65_536 * MAX_CAPTURE_PACKET_RECORD_BYTES
+    + 1_048_576 * MAX_CAPTURE_RAW_BYTE_JSON_BYTES
+)
+# Producer limits allow at most 65,536 packets and 1 MiB of raw packet bytes;
+# the conservative 47 MiB serialized bound above fits this 64 MiB read ceiling.
 MAX_RECEIPT_ARTIFACT_BYTES = 64 * 1024 * 1024
 PROFILES = {
     "row5-stock-random": {
@@ -49,6 +59,30 @@ PROFILES = {
         "require_arrangement_start": True,
     },
 }
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"receipt contains duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _json_values_match(actual: object, expected: object) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, dict):
+        return actual.keys() == expected.keys() and all(
+            _json_values_match(actual[key], expected[key]) for key in actual
+        )
+    if isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            _json_values_match(actual_value, expected_value)
+            for actual_value, expected_value in zip(actual, expected, strict=True)
+        )
+    return actual == expected
 
 
 def _matching_json_artifact_sha256(path: Path, expected: dict) -> str | None:
@@ -82,7 +116,8 @@ def _matching_json_artifact_sha256(path: Path, expected: dict) -> str | None:
             or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino)
         ):
             return None
-        if json.loads(content) != expected:
+        actual = json.loads(content, object_pairs_hook=_reject_duplicate_json_keys)
+        if not _json_values_match(actual, expected):
             return None
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
