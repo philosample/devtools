@@ -92,9 +92,12 @@ requires those checks and both bounded, no-follow regular receipt files to
 decode to the same capture and transport data the caller assessed. Each SHA-256
 is computed over that same byte snapshot. The hash identifies bytes read during
 assessment; it cannot prevent later changes to the path, so rehash before later
-use. The 64 MiB read ceiling exceeds the conservative 47 MiB JSON bound for the
-source's 65,536-packet and 1 MiB aggregate raw-byte limits; revisit it if those
-producer bounds or the receipt schema grow. A completed capture and transport
+use. The 64 MiB read ceiling is an explicit fail-closed post-capture safety cap.
+Variable receipt metadata, including source identity and runtime/version
+strings, has no producer-enforced total size bound, so a sufficiently large
+receipt may be rejected after guarded Play even when capture and transport
+otherwise succeed. Revisit the cap or add a proven preflight bound if the
+receipt schema or producer constraints change. A completed capture and transport
 with missing or unassessable event or artifact evidence returns a failed result
 and nonzero CLI status. Row 5 requires
 its configured five-second tail and does not require the one-case profile's

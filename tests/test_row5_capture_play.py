@@ -15,7 +15,6 @@ from codex_devtools.cli import main
 from codex_devtools.live_transport_control import CLOCK_ID, FORMAT, run_live_transport
 from codex_devtools.midi_source_capture import MONOTONIC_CLOCK_ID, READY_SCHEMA
 from codex_devtools.row5_capture_play import (
-    MAX_CAPTURE_RECEIPT_BOUND_BYTES,
     MAX_RECEIPT_ARTIFACT_BYTES,
     capture_stock_random,
 )
@@ -352,6 +351,14 @@ def invoke_row5_cli(
                 stream.truncate(MAX_RECEIPT_ARTIFACT_BYTES + 1)
             tamper_done.set()
             return
+        if external_tamper.endswith("-deep"):
+            nesting = "[" * 1_500 + "0" + "]" * 1_500
+            artifact_path.write_text(
+                nesting + " " * (2 * 1024 * 1024 - len(nesting)),
+                encoding="utf-8",
+            )
+            tamper_done.set()
+            return
         if external_tamper.endswith("-duplicate"):
             content = artifact_path.read_text(encoding="utf-8")
             if artifact_name == "capture":
@@ -466,10 +473,6 @@ def invoke_row5_cli(
 
 
 class Row5CapturePlayTests(unittest.TestCase):
-    def test_receipt_hash_bound_exceeds_all_supported_capture_limits(self):
-        self.assertEqual(MAX_CAPTURE_RECEIPT_BOUND_BYTES, 47 * 1024 * 1024)
-        self.assertLess(MAX_CAPTURE_RECEIPT_BOUND_BYTES, MAX_RECEIPT_ARTIFACT_BYTES)
-
     def test_timing_decodes_coalesced_messages_and_refuses_unassessable_bytes(self):
         from codex_devtools.row5_capture_play import assess_one_case_timing
 
@@ -2228,6 +2231,8 @@ class Row5CapturePlayTests(unittest.TestCase):
             "transport-false",
             "capture-duplicate",
             "transport-duplicate",
+            "capture-deep",
+            "transport-deep",
         ):
             artifact_name = tamper_kind.split("-", maxsplit=1)[0]
             with self.subTest(artifact=tamper_kind):
@@ -2241,7 +2246,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                     )
                     saved_artifact = (
                         None
-                        if tamper_kind.endswith(("-malformed", "-oversized"))
+                        if tamper_kind.endswith(("-malformed", "-oversized", "-deep"))
                         else json.loads(artifact_path.read_text(encoding="utf-8"))
                     )
                     saved_text = (
@@ -2251,7 +2256,7 @@ class Row5CapturePlayTests(unittest.TestCase):
                     )
                     saved_size = (
                         artifact_path.stat().st_size
-                        if tamper_kind.endswith("-oversized")
+                        if tamper_kind.endswith(("-oversized", "-deep"))
                         else None
                     )
 
@@ -2273,6 +2278,8 @@ class Row5CapturePlayTests(unittest.TestCase):
                     )
                 if tamper_kind.endswith("-oversized"):
                     self.assertEqual(saved_size, MAX_RECEIPT_ARTIFACT_BYTES + 1)
+                if tamper_kind.endswith("-deep"):
+                    self.assertEqual(saved_size, 2 * 1024 * 1024)
                 if tamper_kind == "capture":
                     self.assertEqual(
                         result["capture"]["native"]["requestedSourceUID"], 7123

@@ -22,16 +22,8 @@ from .midi_capture import endpoints as midi_endpoints
 from .midi_source_capture import MONOTONIC_CLOCK_ID, capture_source
 
 MAX_CALLBACK_SECONDS = live_transport_control.NATIVE_TIMEOUT_SECONDS
-MAX_CAPTURE_RECEIPT_METADATA_BYTES = 4 * 1024 * 1024
-MAX_CAPTURE_PACKET_RECORD_BYTES = 512
-MAX_CAPTURE_RAW_BYTE_JSON_BYTES = 11
-MAX_CAPTURE_RECEIPT_BOUND_BYTES = (
-    MAX_CAPTURE_RECEIPT_METADATA_BYTES
-    + 65_536 * MAX_CAPTURE_PACKET_RECORD_BYTES
-    + 1_048_576 * MAX_CAPTURE_RAW_BYTE_JSON_BYTES
-)
-# Producer limits allow at most 65,536 packets and 1 MiB of raw packet bytes;
-# the conservative 47 MiB serialized bound above fits this 64 MiB read ceiling.
+# Explicit fail-closed post-capture ceiling; variable receipt metadata has no
+# producer-enforced total size bound, so large receipts can be rejected here.
 MAX_RECEIPT_ARTIFACT_BYTES = 64 * 1024 * 1024
 PROFILES = {
     "row5-stock-random": {
@@ -119,7 +111,14 @@ def _matching_json_artifact_sha256(path: Path, expected: dict) -> str | None:
         actual = json.loads(content, object_pairs_hook=_reject_duplicate_json_keys)
         if not _json_values_match(actual, expected):
             return None
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+    except (
+        OSError,
+        RecursionError,
+        UnicodeError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+    ):
         return None
     finally:
         if descriptor is not None:
