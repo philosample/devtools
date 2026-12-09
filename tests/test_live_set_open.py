@@ -429,8 +429,8 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 "focus": "not_checked",
             },
             {
-                "window_list": "available",
-                "documents": "complete",
+                "window_list": "not_assessed",
+                "documents": "not_assessed",
                 "destination": "recheck_failed",
                 "focus": "not_checked",
             },
@@ -1360,7 +1360,12 @@ class SameProcessSetOpenTests(unittest.TestCase):
             "openDocumentValueState",
             "aggregateOpenDocumentState",
             "openDestinationState",
+            "openObservation",
+            "failedOpenDestinationRecheckObservation",
+            "observationAfterProcessGuard",
             "openFocusObservation",
+            "destinationFocusIsVerified",
+            "openCompletionStatus",
         )
         function = "\n".join(extract(name) for name in names)
         with tempfile.TemporaryDirectory() as temp:
@@ -1379,6 +1384,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 precondition(openWindowListState(readState: "value", isArray: true, count: 0) == "empty")
                 precondition(openWindowListState(readState: "value", isArray: true, count: 1) == "available")
                 precondition(openWindowListState(readState: "unknown", isArray: false, count: 0) == "read_error")
+                precondition(openWindowListState(readState: "value", isArray: true, count: 1) != "empty")
                 precondition(openDocumentValueState(readState: "no_value", isString: false) == "no_value")
                 precondition(openDocumentValueState(readState: "read_error", isString: false) == "read_error")
                 precondition(openDocumentValueState(readState: "unknown", isString: false) == "read_error")
@@ -1396,7 +1402,22 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 precondition(openFocusObservation(isAvailable: false, matches: false) == "unavailable")
                 precondition(openFocusObservation(isAvailable: true, matches: false) == "not_focused")
                 precondition(openFocusObservation(isAvailable: true, matches: true) == "focused")
-                print("open observation read-state classifiers passed")
+                var current = openObservation(windowList: "available", documents: "complete", destination: "one_match", focus: "focused")
+                current = failedOpenDestinationRecheckObservation()
+                precondition(current["window_list"] == "not_assessed")
+                precondition(current["documents"] == "not_assessed")
+                precondition(current["destination"] == "recheck_failed")
+                precondition(current["focus"] == "not_checked")
+                let stale = openObservation(windowList: "available", documents: "complete", destination: "one_match", focus: "focused")
+                precondition(observationAfterProcessGuard(stale, succeeded: false) == nil)
+                precondition(observationAfterProcessGuard(stale, succeeded: true) == stale)
+                precondition(destinationFocusIsVerified("focused"))
+                precondition(!destinationFocusIsVerified("not_focused"))
+                precondition(openCompletionStatus(initialFocusObservation: "focused", finalFocusObservation: "focused", beforeDeadline: true) == "opened")
+                precondition(openCompletionStatus(initialFocusObservation: "focused", finalFocusObservation: "not_focused", beforeDeadline: true) == nil)
+                precondition(openCompletionStatus(initialFocusObservation: "not_focused", finalFocusObservation: "focused", beforeDeadline: true) == nil)
+                precondition(openCompletionStatus(initialFocusObservation: "focused", finalFocusObservation: "focused", beforeDeadline: false) == nil)
+                print("open observation and completion state tests passed")
                 """
             )
             compiled = subprocess.run(
@@ -1411,7 +1432,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(
-                "open observation read-state classifiers passed", result.stdout
+                "open observation and completion state tests passed", result.stdout
             )
 
     def test_swift_mode_reuses_guards_and_has_only_one_save_and_open(self):
@@ -1445,7 +1466,13 @@ class SameProcessSetOpenTests(unittest.TestCase):
         self.assertIn("aggregateOpenDocumentState(", body)
         self.assertIn("openDestinationState(", body)
         self.assertIn('documents: "invalid_value"', body)
-        self.assertIn('lastOpenObservation?["destination"] = "recheck_failed"', body)
+        self.assertIn(
+            "lastOpenObservation = failedOpenDestinationRecheckObservation()", body
+        )
+        self.assertIn("destinationFocusIsVerified(focusObservation)", body)
+        self.assertIn("destinationFocusIsVerified(finalFocusObservation)", body)
+        self.assertIn("openCompletionStatus(", body)
+        self.assertIn('"status": status', body)
         self.assertIn("focusedWindowObservation(app, window)", body)
         self.assertIn("error == .noValue", source)
         self.assertIn("error == .success", source)
@@ -1464,7 +1491,9 @@ class SameProcessSetOpenTests(unittest.TestCase):
         self.assertIn(
             "try requireSameProcess(process, options: options)", process_check
         )
-        self.assertIn("lastOpenObservation = nil", process_check)
+        self.assertIn(
+            "lastOpenObservation = observationAfterProcessGuard(", process_check
+        )
         self.assertIn("throw error", process_check)
         for forbidden in (
             "postChord",

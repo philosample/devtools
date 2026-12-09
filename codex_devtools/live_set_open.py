@@ -28,7 +28,14 @@ OPEN_OBSERVATIONS = frozenset(
 )
 OPEN_OBSERVATION_VALUES = {
     "window_list": frozenset(
-        {"no_value", "read_error", "wrong_type", "empty", "available"}
+        {
+            "not_assessed",
+            "no_value",
+            "read_error",
+            "wrong_type",
+            "empty",
+            "available",
+        }
     ),
     "documents": frozenset(
         {
@@ -68,6 +75,12 @@ def _valid_open_observation(value: object) -> bool:
     document_state = value["documents"]
     destination_state = value["destination"]
     focus_state = value["focus"]
+    if window_state == "not_assessed":
+        return (
+            document_state == "not_assessed"
+            and destination_state == "recheck_failed"
+            and focus_state == "not_checked"
+        )
     if window_state != "available":
         return (
             document_state == "not_assessed"

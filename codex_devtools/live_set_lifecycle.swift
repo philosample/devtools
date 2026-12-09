@@ -645,6 +645,22 @@ func openObservation(
     ]
 }
 
+func failedOpenDestinationRecheckObservation() -> [String: String] {
+    return openObservation(
+        windowList: "not_assessed",
+        documents: "not_assessed",
+        destination: "recheck_failed",
+        focus: "not_checked"
+    )
+}
+
+func observationAfterProcessGuard(
+    _ observation: [String: String]?,
+    succeeded: Bool
+) -> [String: String]? {
+    return succeeded ? observation : nil
+}
+
 func windowsForOpenObservation(_ app: AXUIElement) -> ([AXUIElement]?, String) {
     let (readState, raw) = observedAXAttribute(app, kAXWindowsAttribute as String)
     let elements = raw as? [AXUIElement]
@@ -1104,6 +1120,22 @@ func openFocusObservation(isAvailable: Bool, matches: Bool) -> String {
     return matches ? "focused" : "not_focused"
 }
 
+func destinationFocusIsVerified(_ observation: String) -> Bool {
+    return observation == "focused"
+}
+
+func openCompletionStatus(
+    initialFocusObservation: String,
+    finalFocusObservation: String,
+    beforeDeadline: Bool
+) -> String? {
+    guard destinationFocusIsVerified(initialFocusObservation),
+          destinationFocusIsVerified(finalFocusObservation), beforeDeadline else {
+        return nil
+    }
+    return "opened"
+}
+
 func focusedWindowObservation(_ app: AXUIElement, _ expected: AXUIElement) -> String {
     guard let value = optionalAX(app, kAXFocusedWindowAttribute as String),
           CFGetTypeID(value) == AXUIElementGetTypeID() else {
@@ -1120,7 +1152,10 @@ func requireOpenObservationProcess(_ process: NSRunningApplication, options: Opt
     do {
         try requireSameProcess(process, options: options)
     } catch {
-        lastOpenObservation = nil
+        lastOpenObservation = observationAfterProcessGuard(
+            lastOpenObservation,
+            succeeded: false
+        )
         throw error
     }
 }
@@ -3184,7 +3219,7 @@ func runOpenExisting(_ options: Options) throws -> [String: Any] {
             if let window = matches.first {
                 let focusObservation = focusedWindowObservation(app, window)
                 lastOpenObservation?["focus"] = focusObservation
-                try require(focusObservation == "destination_focus_focused", "exact destination Set is not focused")
+                try require(destinationFocusIsVerified(focusObservation), "exact destination Set is not focused")
                 let openedDestination = try setPin(destination), retainedSource = try setPin(source)
                 try require(sameOpenedDestination(destinationPin, openedDestination) && samePin(retainedSource, expectedSource), "Set bytes/identity changed during open")
                 try requireOpenObservationProcess(process, options: options)
@@ -3194,17 +3229,24 @@ func runOpenExisting(_ options: Options) throws -> [String: Any] {
                 do {
                     finalDestinationWindow = try exactDocumentWindow(app, url: destination)
                 } catch {
-                    lastOpenObservation?["destination"] = "recheck_failed"
-                    lastOpenObservation?["focus"] = "not_checked"
+                    lastOpenObservation = failedOpenDestinationRecheckObservation()
                     throw error
                 }
                 let finalFocusObservation = focusedWindowObservation(app, finalDestinationWindow)
-                if finalFocusObservation != "destination_focus_focused" {
+                if !destinationFocusIsVerified(finalFocusObservation) {
                     lastOpenObservation?["focus"] = finalFocusObservation
                 }
-                try require(finalFocusObservation == "destination_focus_focused", "destination focus changed during file verification")
-                try require(ProcessInfo.processInfo.systemUptime < verifyDeadline, "Set verification deadline expired")
-                return ["format": "codex-devtools-live-set-open-v1", "status": "opened", "read_only": false,
+                try require(destinationFocusIsVerified(finalFocusObservation), "destination focus changed during file verification")
+                let withinDeadline = ProcessInfo.processInfo.systemUptime < verifyDeadline
+                try require(withinDeadline, "Set verification deadline expired")
+                guard let status = openCompletionStatus(
+                    initialFocusObservation: focusObservation,
+                    finalFocusObservation: finalFocusObservation,
+                    beforeDeadline: withinDeadline
+                ) else {
+                    throw LifecycleFailure(phase: phase, message: "destination verification did not satisfy the final open gate")
+                }
+                return ["format": "codex-devtools-live-set-open-v1", "status": status, "read_only": false,
                         "target": ["pid": options.pid, "bundle_identifier": options.bundleID], "same_process": true,
                         "source_set_url": source.absoluteString, "destination_set_url": destination.absoluteString,
                         "source_file": expectedSource, "destination_file": destinationPin,
