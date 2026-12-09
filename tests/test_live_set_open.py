@@ -17,6 +17,7 @@ from codex_devtools.cli import main
 from codex_devtools.live_set_open import (
     ACTION_NAMES,
     FORMAT,
+    OPEN_OBSERVATIONS,
     _backup,
     _read_set,
     run_set_open,
@@ -113,6 +114,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
             self.report(save=True), save_owned_source=True, backup_root=self.backup_root
         )
         self.assertEqual(report["status"], "ready")
+        self.assertNotIn("open_observation", report)
         self.assertEqual(self.source.read_bytes(), before)
         self.assertEqual(list(self.backup_root.iterdir()), [])
         command = self.runner.call_args.args[0]
@@ -124,6 +126,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
     def test_open_without_save_requires_same_pid_and_never_authorizes_save(self):
         result = self.call(self.report(execute=True), execute=True)
         self.assertEqual(result["status"], "opened")
+        self.assertNotIn("open_observation", result)
         self.assertIsNone(result["source_backup"])
         self.assertNotIn("--save-owned-source", self.runner.call_args.args[0])
         self.assertEqual(result["actions"]["save"], "not_attempted")
@@ -332,6 +335,182 @@ class SameProcessSetOpenTests(unittest.TestCase):
             result = run_set_open(PID, **self.options(execute=True))
         self.assertEqual(result["phase"], "native-receipt")
         self.assertEqual(native.call_count, 1)
+
+    def test_open_refusal_observation_is_bounded_and_public_caller_never_retries(self):
+        observations = (
+            {
+                "window_list": "no_value",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "read_error",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "wrong_type",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "empty",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "not_observed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "no_value",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "read_error",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "wrong_type",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "mixed_unreadable",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "invalid_value",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "ambiguous",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "one_match",
+                "focus": "unavailable",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "one_match",
+                "focus": "not_focused",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "one_match",
+                "focus": "focused",
+            },
+            {
+                "window_list": "available",
+                "documents": "mixed_unreadable",
+                "destination": "one_match",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "not_assessed",
+                "documents": "not_assessed",
+                "destination": "recheck_failed",
+                "focus": "not_checked",
+            },
+        )
+        for observation in observations:
+            with self.subTest(observation=observation):
+                self.assertEqual(set(observation), OPEN_OBSERVATIONS)
+                report = self.report(execute=True)
+                report.update(
+                    status="stopped",
+                    phase="verify-opened-existing-set",
+                    error="existing-Set open outcome unknown",
+                    manual_inspection_required=True,
+                    open_observation=observation,
+                )
+                report["actions"]["open"] = "outcome_unknown"
+                result = self.call(report, execute=True)
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual(result["open_observation"], observation)
+                self.assertEqual(result["actions"]["open"], "outcome_unknown")
+                self.assertTrue(result["manual_inspection_required"])
+                self.assertEqual(self.runner.call_count, 1)
+
+    def test_open_refusal_rejects_unbounded_or_misplaced_diagnostic(self):
+        valid_observation = {
+            "window_list": "available",
+            "documents": "complete",
+            "destination": "not_observed",
+            "focus": "not_checked",
+        }
+        malformed = dict(valid_observation, documents="title=" + "x" * 100_000)
+        inconsistent = dict(valid_observation, documents="read_error")
+        for observation, phase, action in (
+            (malformed, "verify-opened-existing-set", "outcome_unknown"),
+            (valid_observation, "open-existing", "outcome_unknown"),
+            (
+                {"url": self.destination.as_uri()},
+                "verify-opened-existing-set",
+                "outcome_unknown",
+            ),
+            (inconsistent, "verify-opened-existing-set", "outcome_unknown"),
+            (valid_observation, "verify-opened-existing-set", "not_attempted"),
+        ):
+            with self.subTest(phase=phase, value_type=type(observation).__name__):
+                report = self.report(execute=True)
+                report.update(
+                    status="stopped",
+                    phase=phase,
+                    error="existing-Set open outcome unknown",
+                    manual_inspection_required=True,
+                    open_observation=observation,
+                )
+                report["actions"]["open"] = action
+                result = self.call(report, execute=True)
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual(result["phase"], "native-receipt")
+                self.assertEqual(result["actions"]["open"], "outcome_unknown")
+                self.assertEqual(self.runner.call_count, 1)
+
+    def test_open_refusal_diagnostic_is_optional_in_legacy_original_receipt(self):
+        from codex_devtools.live_set_open import _validate_original_unknown_open
+
+        common, _, _, _, _ = self._cancel_receipts()
+        receipt = json.loads(common["original_open_receipt"].read_text())
+        _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
+        receipt["open_observation"] = {
+            "window_list": "available",
+            "documents": "complete",
+            "destination": "not_observed",
+            "focus": "not_checked",
+        }
+        _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
+        receipt["open_observation"] = {
+            "window_list": "available",
+            "documents": "no_value",
+            "destination": "not_observed",
+            "focus": "not_checked",
+        }
+        with self.assertRaises(ValueError):
+            _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
 
     def test_cli_is_explicit_and_uses_the_shared_swift_mode(self):
         args = [
@@ -1163,6 +1342,438 @@ class SameProcessSetOpenTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("exact Save Changes signature passed", result.stdout)
 
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler")
+    def test_swift_open_document_observation_classifier(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_set_lifecycle.swift"
+        ).read_text()
+
+        def extract(name):
+            start = source.index(f"func {name}(")
+            end = source.find("\nfunc ", start + 1)
+            return source[start:] if end < 0 else source[start:end]
+
+        names = (
+            "axObservationReadState",
+            "openWindowListState",
+            "openDocumentValueState",
+            "aggregateOpenDocumentState",
+            "openDestinationState",
+            "openObservation",
+            "failedOpenDestinationRecheckObservation",
+            "observationAfterProcessGuard",
+            "openFocusObservation",
+            "destinationFocusIsVerified",
+            "openCompletionStatus",
+        )
+        function = "\n".join(extract(name) for name in names)
+        with tempfile.TemporaryDirectory() as temp:
+            program = Path(temp) / "open-observation.swift"
+            executable = Path(temp) / "open-observation"
+            program.write_text(
+                function
+                + """
+                precondition(axObservationReadState(noValue: true, succeeded: false, hasValue: false) == "no_value")
+                precondition(axObservationReadState(noValue: false, succeeded: false, hasValue: false) == "read_error")
+                precondition(axObservationReadState(noValue: false, succeeded: true, hasValue: false) == "read_error")
+                precondition(axObservationReadState(noValue: false, succeeded: true, hasValue: true) == "value")
+                precondition(openWindowListState(readState: "no_value", isArray: false, count: 0) == "no_value")
+                precondition(openWindowListState(readState: "read_error", isArray: false, count: 0) == "read_error")
+                precondition(openWindowListState(readState: "value", isArray: false, count: 0) == "wrong_type")
+                precondition(openWindowListState(readState: "value", isArray: true, count: 0) == "empty")
+                precondition(openWindowListState(readState: "value", isArray: true, count: 1) == "available")
+                precondition(openWindowListState(readState: "unknown", isArray: false, count: 0) == "read_error")
+                precondition(openWindowListState(readState: "value", isArray: true, count: 1) != "empty")
+                precondition(openDocumentValueState(readState: "no_value", isString: false) == "no_value")
+                precondition(openDocumentValueState(readState: "read_error", isString: false) == "read_error")
+                precondition(openDocumentValueState(readState: "unknown", isString: false) == "read_error")
+                precondition(openDocumentValueState(readState: "value", isString: false) == "wrong_type")
+                precondition(openDocumentValueState(readState: "value", isString: true) == "string")
+                precondition(aggregateOpenDocumentState(noValueCount: 1, readErrorCount: 0, wrongTypeCount: 0) == "no_value")
+                precondition(aggregateOpenDocumentState(noValueCount: 0, readErrorCount: 1, wrongTypeCount: 0) == "read_error")
+                precondition(aggregateOpenDocumentState(noValueCount: 0, readErrorCount: 0, wrongTypeCount: 1) == "wrong_type")
+                precondition(aggregateOpenDocumentState(noValueCount: 1, readErrorCount: 1, wrongTypeCount: 0) == "mixed_unreadable")
+                precondition(aggregateOpenDocumentState(noValueCount: 0, readErrorCount: 0, wrongTypeCount: 0) == "complete")
+                precondition(openDestinationState(documentState: "no_value", matchCount: 0) == "inconclusive")
+                precondition(openDestinationState(documentState: "complete", matchCount: 0) == "not_observed")
+                precondition(openDestinationState(documentState: "complete", matchCount: 1) == "one_match")
+                precondition(openDestinationState(documentState: "complete", matchCount: 2) == "ambiguous")
+                precondition(openFocusObservation(isAvailable: false, matches: false) == "unavailable")
+                precondition(openFocusObservation(isAvailable: true, matches: false) == "not_focused")
+                precondition(openFocusObservation(isAvailable: true, matches: true) == "focused")
+                var current = openObservation(windowList: "available", documents: "complete", destination: "one_match", focus: "focused")
+                current = failedOpenDestinationRecheckObservation()
+                precondition(current["window_list"] == "not_assessed")
+                precondition(current["documents"] == "not_assessed")
+                precondition(current["destination"] == "recheck_failed")
+                precondition(current["focus"] == "not_checked")
+                let stale = openObservation(windowList: "available", documents: "complete", destination: "one_match", focus: "focused")
+                precondition(observationAfterProcessGuard(stale, succeeded: false) == nil)
+                precondition(observationAfterProcessGuard(stale, succeeded: true) == stale)
+                precondition(destinationFocusIsVerified("focused"))
+                precondition(!destinationFocusIsVerified("not_focused"))
+                precondition(openCompletionStatus(initialFocusObservation: "focused", finalFocusObservation: "focused", beforeDeadline: true) == "opened")
+                precondition(openCompletionStatus(initialFocusObservation: "focused", finalFocusObservation: "not_focused", beforeDeadline: true) == nil)
+                precondition(openCompletionStatus(initialFocusObservation: "not_focused", finalFocusObservation: "focused", beforeDeadline: true) == nil)
+                precondition(openCompletionStatus(initialFocusObservation: "focused", finalFocusObservation: "focused", beforeDeadline: false) == nil)
+                print("open observation and completion state tests passed")
+                """
+            )
+            compiled = subprocess.run(
+                ["swiftc", str(program), "-o", str(executable)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run(
+                [str(executable)], check=False, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                "open observation and completion state tests passed", result.stdout
+            )
+
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler")
+    def test_swift_guarded_open_attempt_control_flow_with_fake_boundaries(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_set_lifecycle.swift"
+        ).read_text()
+
+        def extract(name):
+            start = source.index(f"func {name}(")
+            end = source.find("\nfunc ", start + 1)
+            return source[start:] if end < 0 else source[start:end]
+
+        operations = source[
+            source.index("struct ExistingOpenCallback {") : source.index(
+                "func liveExistingOpenOperations("
+            )
+        ]
+        names = (
+            "require",
+            "openDocumentValueState",
+            "aggregateOpenDocumentState",
+            "openDestinationState",
+            "openObservation",
+            "failedOpenDestinationRecheckObservation",
+            "observationAfterProcessGuard",
+            "destinationFocusIsVerified",
+            "openCompletionStatus",
+            "samePin",
+            "sameOpenedDestination",
+            "openActions",
+            "stoppedOpen",
+        )
+        functions = "\n".join(extract(name) for name in names)
+        lifecycle_failure = source[
+            source.index("struct LifecycleFailure: Error {") : source.index(
+                "var phase =", source.index("struct LifecycleFailure: Error {")
+            )
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            program = Path(temp) / "guarded-open.swift"
+            executable = Path(temp) / "guarded-open"
+            program.write_text(
+                """
+                import Foundation
+                struct Options {
+                    var pid = 712
+                    var bundleID = "org.example.Live"
+                    var execute = true
+                    var saveOwnedSource = false
+                    var backupReceipt: String?
+                    var reconcilePendingOpen = false
+                    var expectedGeneration: String?
+                }
+                """
+                + lifecycle_failure
+                + """
+                var phase = "preflight"
+                var openAttempted = false
+                var lastOpenObservation: [String: String]?
+                var sourceSaveVerified = false
+                var saveAttempted = false
+                var focusVerified = false
+                var focusAttempted = false
+                var menuNavigationVerified = false
+                var menuNavigationAttempted = false
+                var uiActionAttempted = false
+                var openSourcePin: [String: Any]?
+                var menuDiagnostics: [String: Any]?
+                """
+                + operations
+                + functions
+                + """
+                let sourceURL = URL(fileURLWithPath: "/tmp/open-source.als")
+                let destinationURL = URL(fileURLWithPath: "/tmp/open-destination.als")
+                let sourcePin: [String: Any] = ["path": sourceURL.path, "sha256": String(repeating: "a", count: 64), "bytes": 10, "device": "1", "inode": "2", "mtime_seconds": 1, "mtime_nanoseconds": 2, "ctime_seconds": 3, "ctime_nanoseconds": 4]
+                let destinationPin: [String: Any] = ["path": destinationURL.path, "sha256": String(repeating: "b", count: 64), "bytes": 20, "device": "1", "inode": "3", "mtime_seconds": 5, "mtime_nanoseconds": 6, "ctime_seconds": 7, "ctime_nanoseconds": 8]
+                let options = Options()
+                final class State {
+                    var openCalls = 0
+                    var processCalls = 0
+                    var setPinCalls = 0
+                    var exactURLCalls = 0
+                    var focusCalls = 0
+                    var now: TimeInterval = 0
+                    var advanceClockOnFocus = false
+                    var callbackPID: Int? = 712
+                    var callbackBundle: String? = "org.example.Live"
+                    var callbackThrows = false
+                    var processFailureAt: Int?
+                    var processAlive = true
+                    var windows: [Int]? = [1]
+                    var windowListState = "available"
+                    var documents: [Int: (String, String?)] = [1: ("value", URL(fileURLWithPath: "/tmp/open-destination.als").absoluteString)]
+                    var blockers: Set<Int> = []
+                    var focuses = ["focused", "focused"]
+                    var recheckThrows = false
+                    var pinMismatch = false
+                    var dialogsThrow = false
+                }
+                func reset() {
+                    phase = "preflight"
+                    openAttempted = false
+                    lastOpenObservation = nil
+                    sourceSaveVerified = false
+                    saveAttempted = false
+                    focusVerified = false
+                    focusAttempted = false
+                    menuNavigationVerified = false
+                    menuNavigationAttempted = false
+                    uiActionAttempted = false
+                    openSourcePin = nil
+                    menuDiagnostics = nil
+                }
+                func operations(_ state: State) -> ExistingOpenOperations<Int> {
+                    ExistingOpenOperations(
+                        open: { timeout in
+                            state.openCalls += 1
+                            precondition(timeout > 0)
+                            if state.callbackThrows {
+                                throw LifecycleFailure(phase: phase, message: "existing-Set open outcome unknown: callback timed out")
+                            }
+                            return ExistingOpenCallback(processIdentifier: state.callbackPID, bundleIdentifier: state.callbackBundle)
+                        },
+                        processIsAlive: { state.processAlive },
+                        requireSameProcess: {
+                            state.processCalls += 1
+                            if state.processFailureAt == state.processCalls {
+                                throw LifecycleFailure(phase: phase, message: "process identity changed")
+                            }
+                        },
+                        ensureNoDialogs: {
+                            if state.dialogsThrow { throw LifecycleFailure(phase: phase, message: "dialog present") }
+                        },
+                        windows: { (state.windows, state.windowListState) },
+                        isBlockingWindow: { state.blockers.contains($0) },
+                        document: { state.documents[$0] ?? ("no_value", nil) },
+                        matchesURL: { raw, expected in raw == expected.absoluteString },
+                        focus: { _ in
+                            defer { state.focusCalls += 1 }
+                            let focus = state.focuses[min(state.focusCalls, state.focuses.count - 1)]
+                            if state.advanceClockOnFocus { state.now += 2 }
+                            return focus
+                        },
+                        setPin: { url in
+                            state.setPinCalls += 1
+                            if state.pinMismatch && url == destinationURL {
+                                return ["path": url.path, "sha256": String(repeating: "c", count: 64)]
+                            }
+                            return url == sourceURL ? sourcePin : destinationPin
+                        },
+                        exactDestinationWindow: { _ in
+                            state.exactURLCalls += 1
+                            if state.recheckThrows { throw LifecycleFailure(phase: phase, message: "exact URL recheck failed") }
+                            return 1
+                        },
+                        uptime: { state.now },
+                        pause: { state.now += 2 }
+                    )
+                }
+                func attempt(_ state: State, deadline: TimeInterval = 20) throws -> [String: Any] {
+                    try runExistingOpenAttempt(
+                        options,
+                        processIdentifier: options.pid,
+                        processBundleIdentifier: options.bundleID,
+                        source: sourceURL,
+                        destination: destinationURL,
+                        expectedSource: sourcePin,
+                        destinationPin: destinationPin,
+                        backupPath: nil,
+                        deadline: deadline,
+                        operations: operations(state)
+                    )
+                }
+                func stopped(_ message: String) -> [String: Any] {
+                    stoppedOpen(options, error: message)
+                }
+                let success = State()
+                reset()
+                let successReceipt = try attempt(success)
+                precondition(successReceipt["status"] as? String == "opened")
+                precondition(successReceipt["same_process"] as? Bool == true)
+                precondition(success.openCalls == 1 && success.processCalls == 2)
+                precondition(success.setPinCalls == 2 && success.exactURLCalls == 1 && success.focusCalls == 2)
+                let pinDrift = State()
+                pinDrift.pinMismatch = true
+                reset()
+                do {
+                    _ = try attempt(pinDrift)
+                    fatalError("Set pin drift unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["phase"] as? String == "verify-opened-existing-set")
+                    precondition(pinDrift.openCalls == 1 && pinDrift.setPinCalls == 2)
+                    precondition(pinDrift.exactURLCalls == 0 && pinDrift.focusCalls == 1)
+                }
+                for (focuses, recheckThrows, expectedObservation) in [
+                    (["not_focused", "focused"], false, "not_focused"),
+                    (["unavailable", "focused"], false, "unavailable"),
+                    (["focused", "not_focused"], false, "not_focused"),
+                    (["focused", "unavailable"], false, "unavailable"),
+                    (["focused", "focused"], true, "recheck_failed")
+                ] {
+                    let state = State()
+                    state.focuses = focuses
+                    state.recheckThrows = recheckThrows
+                    reset()
+                    do {
+                        _ = try attempt(state)
+                        fatalError("refusal case unexpectedly opened")
+                    } catch {
+                        let receipt = stopped(String(describing: error))
+                        precondition(receipt["status"] as? String == "stopped")
+                        precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                        precondition(receipt["manual_inspection_required"] as? Bool == true)
+                        precondition(state.openCalls == 1)
+                        let observation = receipt["open_observation"] as? [String: String]
+                        precondition(observation?["destination"] == expectedObservation || observation?["focus"] == expectedObservation)
+                    }
+                }
+                let wrongProcess = State()
+                wrongProcess.callbackPID = 999
+                let wrongBundle = State()
+                wrongBundle.callbackBundle = "org.example.Other"
+                for state in [wrongProcess, wrongBundle] {
+                    reset()
+                    do {
+                        _ = try attempt(state)
+                        fatalError("wrong process/bundle unexpectedly opened")
+                    } catch {
+                        let receipt = stopped(String(describing: error))
+                        precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                        precondition(state.openCalls == 1 && state.processCalls == 0)
+                    }
+                }
+                let duplicate = State()
+                duplicate.windows = [1, 2]
+                duplicate.documents[2] = duplicate.documents[1]
+                reset()
+                do {
+                    _ = try attempt(duplicate)
+                    fatalError("ambiguous URL unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition((receipt["open_observation"] as? [String: String])?["destination"] == "ambiguous")
+                    precondition(duplicate.openCalls == 1 && duplicate.focusCalls == 0)
+                }
+                let unreadable = State()
+                unreadable.documents[1] = ("read_error", nil)
+                reset()
+                do {
+                    _ = try attempt(unreadable, deadline: 1)
+                    fatalError("unreadable destination unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    let observation = receipt["open_observation"] as? [String: String]
+                    precondition(observation?["documents"] == "read_error")
+                    precondition(observation?["destination"] == "inconclusive")
+                    precondition(unreadable.openCalls == 1)
+                }
+                let nonmatching = State()
+                nonmatching.documents[1] = ("value", URL(fileURLWithPath: "/tmp/other-set.als").absoluteString)
+                reset()
+                do {
+                    _ = try attempt(nonmatching, deadline: 1)
+                    fatalError("nonmatching destination unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    let observation = receipt["open_observation"] as? [String: String]
+                    precondition(observation?["documents"] == "complete")
+                    precondition(observation?["destination"] == "not_observed")
+                    precondition(nonmatching.openCalls == 1 && nonmatching.focusCalls == 0)
+                }
+                let drift = State()
+                drift.processFailureAt = 2
+                reset()
+                do {
+                    _ = try attempt(drift)
+                    fatalError("process drift unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["open_observation"] == nil)
+                    precondition(drift.openCalls == 1 && drift.processCalls == 2)
+                }
+                let timeout = State()
+                timeout.callbackThrows = true
+                reset()
+                do {
+                    _ = try attempt(timeout)
+                    fatalError("callback timeout unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["phase"] as? String == "open-existing")
+                    precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                    precondition(timeout.openCalls == 1)
+                }
+                for kind in ["blocking-window", "dialog"] {
+                    let state = State()
+                    if kind == "blocking-window" { state.blockers = [1] }
+                    if kind == "dialog" { state.dialogsThrow = true }
+                    reset()
+                    do {
+                        _ = try attempt(state)
+                        fatalError("blocker case unexpectedly opened")
+                    } catch {
+                        let receipt = stopped(String(describing: error))
+                        precondition(receipt["status"] as? String == "stopped")
+                        precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                        precondition(state.openCalls == 1)
+                    }
+                }
+                let late = State()
+                late.advanceClockOnFocus = true
+                reset()
+                do {
+                    _ = try attempt(late, deadline: 1)
+                    fatalError("late verification unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["status"] as? String == "stopped")
+                    precondition(late.openCalls == 1 && late.focusCalls == 2)
+                }
+                print("guarded Open attempt control-flow tests passed")
+                """
+            )
+            compiled = subprocess.run(
+                ["swiftc", str(program), "-o", str(executable)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run(
+                [str(executable)], check=False, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, f"{result.stderr}\n{result.stdout}")
+            self.assertIn(
+                "guarded Open attempt control-flow tests passed", result.stdout
+            )
+
     def test_swift_mode_reuses_guards_and_has_only_one_save_and_open(self):
         source = (
             Path(__file__).resolve().parents[1]
@@ -1175,18 +1786,95 @@ class SameProcessSetOpenTests(unittest.TestCase):
         backup = body.index("backupPath = try checkedSourceBackup")
         saved = body.index("saveAttempted = true")
         waited = body.index("try waitForOwnedSourceSaved")
-        opened = body.index("openAttempted = true")
+        attempt = source[
+            source.index("func runExistingOpenAttempt<Window>(") : source.index(
+                "func liveExistingOpenOperations(",
+                source.index("func runExistingOpenAttempt<Window>("),
+            )
+        ]
+        self.assertEqual(attempt.count("openAttempted = true"), 1)
         self.assertLess(backup, saved)
         self.assertLess(saved, waited)
-        self.assertLess(waited, opened)
+        self.assertLess(waited, body.index("return try runExistingOpenAttempt("))
         self.assertEqual(body.count("try press(item)"), 1)
-        self.assertEqual(body.count("NSWorkspace.shared.open"), 1)
-        self.assertIn("configuration.createsNewApplicationInstance = false", body)
-        self.assertIn("opened?.processIdentifier == options.pid", body)
-        self.assertIn("sameSetURL(raw, expected: destination)", body)
+        self.assertNotIn("NSWorkspace.shared.open", body)
         self.assertIn("samePin(beforeOpenSource, expectedSource)", body)
-        self.assertIn("sameOpenedDestination(destinationPin, openedDestination)", body)
         self.assertIn("samePin(beforeOpenDestination, destinationPin)", body)
+        self.assertIn("return try runExistingOpenAttempt(", body)
+        self.assertIn(
+            "lastOpenObservation = failedOpenDestinationRecheckObservation()",
+            attempt,
+        )
+        self.assertIn("destinationFocusIsVerified(focusObservation)", attempt)
+        self.assertIn("destinationFocusIsVerified(finalFocusObservation)", attempt)
+        self.assertIn("openCompletionStatus(", attempt)
+        self.assertIn("callback.processIdentifier == processIdentifier", attempt)
+        self.assertIn(
+            "sameOpenedDestination(destinationPin, openedDestination)", attempt
+        )
+        self.assertIn("samePin(retainedSource, expectedSource)", attempt)
+        self.assertEqual(attempt.count("openAttempted = true"), 1)
+        self.assertIn("openDocumentValueState(", attempt)
+        self.assertIn("aggregateOpenDocumentState(", attempt)
+        self.assertIn("openDestinationState(", attempt)
+        self.assertIn('documents: "invalid_value"', attempt)
+        self.assertIn("error == .noValue", source)
+        self.assertIn("error == .success", source)
+        self.assertIn(
+            "let (readState, raw) = observedAXAttribute(app, kAXWindowsAttribute as String)",
+            source,
+        )
+        self.assertIn("let state = openWindowListState(", source)
+        self.assertIn("let elements = raw as? [AXUIElement]", source)
+        operations = source[
+            source.index("func liveExistingOpenOperations(") : source.index(
+                "func runOpenExisting(",
+                source.index("func liveExistingOpenOperations("),
+            )
+        ]
+        self.assertEqual(operations.count("NSWorkspace.shared.open("), 1)
+        self.assertIn("configuration.createsNewApplicationInstance = false", operations)
+        self.assertIn("sameSetURL($0, expected: $1)", operations)
+        self.assertIn(
+            "observedAXAttribute(\n                window,\n                kAXDocumentAttribute as String",
+            operations,
+        )
+        self.assertIn("func runExistingOpenAttempt<Window>(", source)
+        helper_call = body.index("return try runExistingOpenAttempt(")
+        final_preflight_steps = (
+            'phase = "open-existing-preflight"',
+            "try requireSameProcess(process, options: options)",
+            "try ensureNoDialogs(app)",
+            "let currentSource = try exactDocumentWindow(app, url: source)",
+            'try require(focusedWindowIs(app, currentSource), "owned source window lost focus before open")',
+            "let beforeOpenSource = try setPin(source), beforeOpenDestination = try setPin(destination)",
+            "try require(samePin(beforeOpenSource, expectedSource) && samePin(beforeOpenDestination, destinationPin)",
+            "try requireSameProcess(process, options: options)",
+            "try ensureNoDialogs(app)",
+            "let finalSourceWindow = try exactDocumentWindow(app, url: source)",
+            'try require(focusedWindowIs(app, finalSourceWindow), "owned source focus changed during file verification")',
+            "try require(ProcessInfo.processInfo.systemUptime < deadline",
+        )
+        positions = []
+        cursor = 0
+        for step in final_preflight_steps:
+            position = body.index(step, cursor)
+            positions.append(position)
+            cursor = position + len(step)
+        self.assertLess(positions[-1], helper_call)
+        process_check = source[
+            source.index("func requireOpenObservationProcess(") : source.index(
+                "func focusedWindowIsThrowing(",
+                source.index("func requireOpenObservationProcess("),
+            )
+        ]
+        self.assertIn(
+            "try requireSameProcess(process, options: options)", process_check
+        )
+        self.assertIn(
+            "lastOpenObservation = observationAfterProcessGuard(", process_check
+        )
+        self.assertIn("throw error", process_check)
         for forbidden in (
             "postChord",
             "postKeyStroke",
@@ -1196,6 +1884,15 @@ class SameProcessSetOpenTests(unittest.TestCase):
             "title(window)",
         ):
             self.assertNotIn(forbidden, body)
+        stopped = source[
+            source.index("func stoppedOpen(") : source.index(
+                "let pausedLifecycleFormat", source.index("func stoppedOpen(")
+            )
+        ]
+        self.assertIn('phase == "verify-opened-existing-set"', stopped)
+        self.assertIn('report["open_observation"] = lastOpenObservation', stopped)
+        self.assertNotIn("absoluteString", stopped)
+        self.assertNotIn('"title"', stopped)
         wait = source[
             source.index("func waitForOwnedSourceSaved(") : source.index(
                 "func runSaveReadinessProbe("
