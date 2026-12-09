@@ -43,6 +43,9 @@ If the final exact URL recheck fails after an earlier match, the receipt replace
 that earlier sample with `window_list=not_assessed`,
 `documents=not_assessed`, `destination=recheck_failed`, and `focus=not_checked`;
 it does not reuse a stale match or focus result.
+If the exact URL recheck succeeds but final focus is lost, the receipt retains
+the bounded match summary from the scan and records the final focus state; the
+open remains stopped with an unknown outcome.
 `destination=one_match` with `documents=mixed_unreadable` means one readable
 exact match was observed; uniqueness among windows with unreadable document
 values is unproven. This diagnostic preserves the existing action eligibility.

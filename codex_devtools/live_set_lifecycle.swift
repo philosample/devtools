@@ -3070,6 +3070,289 @@ func runSaveReadinessProbe(_ options: Options) throws -> [String: Any] {
     }
 }
 
+struct ExistingOpenCallback {
+    let processIdentifier: Int?
+    let bundleIdentifier: String?
+}
+
+struct ExistingOpenOperations<Window> {
+    let open: (TimeInterval) throws -> ExistingOpenCallback
+    let processIsAlive: () -> Bool
+    let requireSameProcess: () throws -> Void
+    let ensureNoDialogs: () throws -> Void
+    let windows: () -> ([Window]?, String)
+    let isBlockingWindow: (Window) -> Bool
+    let document: (Window) -> (String, String?)
+    let matchesURL: (String, URL) throws -> Bool
+    let focus: (Window) -> String
+    let setPin: (URL) throws -> [String: Any]
+    let exactDestinationWindow: (URL) throws -> Window
+    let uptime: () -> TimeInterval
+    let pause: () -> Void
+}
+
+func requireExistingOpenProcess(_ check: () throws -> Void) throws {
+    do {
+        try check()
+    } catch {
+        lastOpenObservation = observationAfterProcessGuard(
+            lastOpenObservation,
+            succeeded: false
+        )
+        throw error
+    }
+}
+
+func runExistingOpenAttempt<Window>(
+    _ options: Options,
+    processIdentifier: Int,
+    processBundleIdentifier: String,
+    source: URL,
+    destination: URL,
+    expectedSource: [String: Any],
+    destinationPin: [String: Any],
+    backupPath: String?,
+    deadline: TimeInterval,
+    operations: ExistingOpenOperations<Window>
+) throws -> [String: Any] {
+    phase = "open-existing"
+    openAttempted = true
+    let callback = try operations.open(
+        min(45, max(0, deadline - operations.uptime()))
+    )
+    try require(
+        callback.processIdentifier == processIdentifier
+            && callback.bundleIdentifier == processBundleIdentifier
+            && operations.processIsAlive(),
+        "existing-Set open returned a different process; stopped without cleanup"
+    )
+    phase = "verify-opened-existing-set"
+    lastOpenObservation = nil
+    let verifyDeadline = min(deadline, operations.uptime() + 75)
+    while operations.uptime() < verifyDeadline {
+        try requireExistingOpenProcess(operations.requireSameProcess)
+        lastOpenObservation = nil
+        let windowObservation = operations.windows()
+        if let currentWindows = windowObservation.0 {
+            try require(
+                !currentWindows.contains(where: operations.isBlockingWindow),
+                "unexpected prompt/dialog during Set switch; no interaction attempted"
+            )
+            var noValueCount = 0
+            var readErrorCount = 0
+            var wrongTypeCount = 0
+            var matches: [Window] = []
+            for window in currentWindows {
+                let (readState, raw) = operations.document(window)
+                let valueState = openDocumentValueState(
+                    readState: readState,
+                    isString: raw != nil
+                )
+                if valueState == "no_value" {
+                    noValueCount += 1
+                    continue
+                }
+                if valueState == "read_error" {
+                    readErrorCount += 1
+                    continue
+                }
+                if valueState == "wrong_type" {
+                    wrongTypeCount += 1
+                    continue
+                }
+                guard let raw else {
+                    wrongTypeCount += 1
+                    continue
+                }
+                do {
+                    if try operations.matchesURL(raw, destination) {
+                        matches.append(window)
+                    }
+                } catch {
+                    lastOpenObservation = openObservation(
+                        windowList: "available",
+                        documents: "invalid_value",
+                        destination: "not_assessed",
+                        focus: "not_checked"
+                    )
+                    throw error
+                }
+            }
+            let documentsState = aggregateOpenDocumentState(
+                noValueCount: noValueCount,
+                readErrorCount: readErrorCount,
+                wrongTypeCount: wrongTypeCount
+            )
+            let destinationState = openDestinationState(
+                documentState: documentsState,
+                matchCount: matches.count
+            )
+            lastOpenObservation = openObservation(
+                windowList: "available",
+                documents: documentsState,
+                destination: destinationState,
+                focus: "not_checked"
+            )
+            try require(matches.count <= 1, "ambiguous destination Set URL")
+            if let window = matches.first {
+                let focusObservation = operations.focus(window)
+                lastOpenObservation?["focus"] = focusObservation
+                try require(
+                    destinationFocusIsVerified(focusObservation),
+                    "exact destination Set is not focused"
+                )
+                let openedDestination = try operations.setPin(destination)
+                let retainedSource = try operations.setPin(source)
+                try require(
+                    sameOpenedDestination(destinationPin, openedDestination)
+                        && samePin(retainedSource, expectedSource),
+                    "Set bytes/identity changed during open"
+                )
+                try requireExistingOpenProcess(operations.requireSameProcess)
+                try operations.ensureNoDialogs()
+                let matchedObservation = lastOpenObservation
+                lastOpenObservation = nil
+                let finalDestinationWindow: Window
+                do {
+                    finalDestinationWindow = try operations.exactDestinationWindow(
+                        destination
+                    )
+                } catch {
+                    lastOpenObservation = failedOpenDestinationRecheckObservation()
+                    throw error
+                }
+                let finalFocusObservation = operations.focus(finalDestinationWindow)
+                if !destinationFocusIsVerified(finalFocusObservation) {
+                    var finalObservation = matchedObservation
+                    finalObservation?["focus"] = finalFocusObservation
+                    lastOpenObservation = finalObservation
+                }
+                try require(
+                    destinationFocusIsVerified(finalFocusObservation),
+                    "destination focus changed during file verification"
+                )
+                let withinDeadline = operations.uptime() < verifyDeadline
+                try require(withinDeadline, "Set verification deadline expired")
+                guard let status = openCompletionStatus(
+                    initialFocusObservation: focusObservation,
+                    finalFocusObservation: finalFocusObservation,
+                    beforeDeadline: withinDeadline
+                ) else {
+                    throw LifecycleFailure(
+                        phase: phase,
+                        message: "destination verification did not satisfy the final open gate"
+                    )
+                }
+                return [
+                    "format": "codex-devtools-live-set-open-v1",
+                    "status": status,
+                    "read_only": false,
+                    "target": [
+                        "pid": options.pid,
+                        "bundle_identifier": options.bundleID
+                    ],
+                    "same_process": true,
+                    "source_set_url": source.absoluteString,
+                    "destination_set_url": destination.absoluteString,
+                    "source_file": expectedSource,
+                    "destination_file": destinationPin,
+                    "destination_file_after_open": openedDestination,
+                    "destination_metadata_delta": samePin(
+                        destinationPin,
+                        openedDestination
+                    ) ? [] : ["ctime"],
+                    "save_owned_source": options.saveOwnedSource,
+                    "backup_receipt": options.backupReceipt as Any? ?? NSNull(),
+                    "backup_file": backupPath as Any? ?? NSNull(),
+                    "actions": openActions(readOnly: false),
+                    "evidence_limit": "same-process AX document URL plus exact file bytes/identity; SDK/LOM handles must be invalidated, and M4L path/state/silence require independent proof"
+                ]
+            }
+        } else {
+            lastOpenObservation = openObservation(
+                windowList: windowObservation.1,
+                documents: "not_assessed",
+                destination: "not_assessed",
+                focus: "not_checked"
+            )
+        }
+        operations.pause()
+    }
+    throw LifecycleFailure(
+        phase: phase,
+        message: "existing-Set open outcome unknown: exact destination AX URL was not observed"
+    )
+}
+
+func liveExistingOpenOperations(
+    _ process: NSRunningApplication,
+    _ app: AXUIElement,
+    _ options: Options,
+    source: URL,
+    destination: URL,
+    expectedSource: [String: Any],
+    destinationPin: [String: Any],
+    appURL: URL
+) -> ExistingOpenOperations<AXUIElement> {
+    ExistingOpenOperations(
+        open: { timeout in
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = false
+            var opened: NSRunningApplication?
+            var openError: Error?
+            let semaphore = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.open(
+                [destination],
+                withApplicationAt: appURL,
+                configuration: configuration
+            ) { application, error in
+                opened = application
+                openError = error
+                semaphore.signal()
+            }
+            if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+                throw LifecycleFailure(
+                    phase: phase,
+                    message: "existing-Set open outcome unknown: callback timed out"
+                )
+            }
+            if let openError {
+                throw LifecycleFailure(
+                    phase: phase,
+                    message: "existing-Set open failed: \(openError.localizedDescription)"
+                )
+            }
+            return ExistingOpenCallback(
+                processIdentifier: opened.map { Int($0.processIdentifier) },
+                bundleIdentifier: opened?.bundleIdentifier
+            )
+        },
+        processIsAlive: { !process.isTerminated },
+        requireSameProcess: { try requireSameProcess(process, options: options) },
+        ensureNoDialogs: { try ensureNoDialogs(app) },
+        windows: { windowsForOpenObservation(app) },
+        isBlockingWindow: { isBlockingWindow($0) },
+        document: { window in
+            let (readState, value) = observedAXAttribute(
+                window,
+                kAXDocumentAttribute as String
+            )
+            return (readState, value as? String)
+        },
+        matchesURL: { try sameSetURL($0, expected: $1) },
+        focus: { focusedWindowObservation(app, $0) },
+        setPin: { try setPin($0) },
+        exactDestinationWindow: { try exactDocumentWindow(app, url: $0) },
+        uptime: { ProcessInfo.processInfo.systemUptime },
+        pause: {
+            RunLoop.current.run(
+                mode: .default,
+                before: Date().addingTimeInterval(0.1)
+            )
+        }
+    )
+}
+
 func runOpenExisting(_ options: Options) throws -> [String: Any] {
     phase = "preflight"
     initialPID = Int(options.pid); initialBundleID = options.bundleID
@@ -3140,134 +3423,28 @@ func runOpenExisting(_ options: Options) throws -> [String: Any] {
     let finalSourceWindow = try exactDocumentWindow(app, url: source)
     try require(focusedWindowIs(app, finalSourceWindow), "owned source focus changed during file verification")
     try require(ProcessInfo.processInfo.systemUptime < deadline, "same-process operation deadline exceeded before open")
-    phase = "open-existing"
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.createsNewApplicationInstance = false
-    var opened: NSRunningApplication?, openError: Error?
-    let semaphore = DispatchSemaphore(value: 0)
-    openAttempted = true
-    NSWorkspace.shared.open([destination], withApplicationAt: appURL, configuration: configuration) { application, error in
-        opened = application; openError = error; semaphore.signal()
-    }
-    if semaphore.wait(timeout: .now() + min(45, max(0, deadline - ProcessInfo.processInfo.systemUptime))) == .timedOut {
-        throw LifecycleFailure(phase: phase, message: "existing-Set open outcome unknown: callback timed out")
-    }
-    if let openError { throw LifecycleFailure(phase: phase, message: "existing-Set open failed: \(openError.localizedDescription)") }
-    try require(opened?.processIdentifier == options.pid && opened?.bundleIdentifier == options.bundleID && !process.isTerminated,
-                "existing-Set open returned a different process; stopped without cleanup")
-    phase = "verify-opened-existing-set"
-    lastOpenObservation = nil
-    let verifyDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 75)
-    while ProcessInfo.processInfo.systemUptime < verifyDeadline {
-        try requireOpenObservationProcess(process, options: options)
-        lastOpenObservation = nil
-        let windowObservation = windowsForOpenObservation(app)
-        if let currentWindows = windowObservation.0 {
-            try require(!currentWindows.contains { isBlockingWindow($0) }, "unexpected prompt/dialog during Set switch; no interaction attempted")
-            var noValueCount = 0, readErrorCount = 0, wrongTypeCount = 0
-            var matches: [AXUIElement] = []
-            for window in currentWindows {
-                let (readState, value) = observedAXAttribute(window, kAXDocumentAttribute as String)
-                let valueState = openDocumentValueState(
-                    readState: readState,
-                    isString: value as? String != nil
-                )
-                if valueState == "no_value" {
-                    noValueCount += 1
-                    continue
-                }
-                if valueState == "read_error" {
-                    readErrorCount += 1
-                    continue
-                }
-                if valueState == "wrong_type" {
-                    wrongTypeCount += 1
-                    continue
-                }
-                guard let raw = value as? String else {
-                    wrongTypeCount += 1
-                    continue
-                }
-                do {
-                    if try sameSetURL(raw, expected: destination) { matches.append(window) }
-                } catch {
-                    lastOpenObservation = openObservation(
-                        windowList: "available",
-                        documents: "invalid_value",
-                        destination: "not_assessed",
-                        focus: "not_checked"
-                    )
-                    throw error
-                }
-            }
-            let documentsState = aggregateOpenDocumentState(
-                noValueCount: noValueCount,
-                readErrorCount: readErrorCount,
-                wrongTypeCount: wrongTypeCount
-            )
-            let destinationState = openDestinationState(
-                documentState: documentsState,
-                matchCount: matches.count
-            )
-            lastOpenObservation = openObservation(
-                windowList: "available",
-                documents: documentsState,
-                destination: destinationState,
-                focus: "not_checked"
-            )
-            try require(matches.count <= 1, "ambiguous destination Set URL")
-            if let window = matches.first {
-                let focusObservation = focusedWindowObservation(app, window)
-                lastOpenObservation?["focus"] = focusObservation
-                try require(destinationFocusIsVerified(focusObservation), "exact destination Set is not focused")
-                let openedDestination = try setPin(destination), retainedSource = try setPin(source)
-                try require(sameOpenedDestination(destinationPin, openedDestination) && samePin(retainedSource, expectedSource), "Set bytes/identity changed during open")
-                try requireOpenObservationProcess(process, options: options)
-                try ensureNoDialogs(app)
-                lastOpenObservation = nil
-                let finalDestinationWindow: AXUIElement
-                do {
-                    finalDestinationWindow = try exactDocumentWindow(app, url: destination)
-                } catch {
-                    lastOpenObservation = failedOpenDestinationRecheckObservation()
-                    throw error
-                }
-                let finalFocusObservation = focusedWindowObservation(app, finalDestinationWindow)
-                if !destinationFocusIsVerified(finalFocusObservation) {
-                    lastOpenObservation?["focus"] = finalFocusObservation
-                }
-                try require(destinationFocusIsVerified(finalFocusObservation), "destination focus changed during file verification")
-                let withinDeadline = ProcessInfo.processInfo.systemUptime < verifyDeadline
-                try require(withinDeadline, "Set verification deadline expired")
-                guard let status = openCompletionStatus(
-                    initialFocusObservation: focusObservation,
-                    finalFocusObservation: finalFocusObservation,
-                    beforeDeadline: withinDeadline
-                ) else {
-                    throw LifecycleFailure(phase: phase, message: "destination verification did not satisfy the final open gate")
-                }
-                return ["format": "codex-devtools-live-set-open-v1", "status": status, "read_only": false,
-                        "target": ["pid": options.pid, "bundle_identifier": options.bundleID], "same_process": true,
-                        "source_set_url": source.absoluteString, "destination_set_url": destination.absoluteString,
-                        "source_file": expectedSource, "destination_file": destinationPin,
-                        "destination_file_after_open": openedDestination,
-                        "destination_metadata_delta": samePin(destinationPin, openedDestination) ? [] : ["ctime"],
-                        "save_owned_source": options.saveOwnedSource,
-                        "backup_receipt": options.backupReceipt as Any? ?? NSNull(), "backup_file": backupPath as Any? ?? NSNull(),
-                        "actions": openActions(readOnly: false),
-                        "evidence_limit": "same-process AX document URL plus exact file bytes/identity; SDK/LOM handles must be invalidated, and M4L path/state/silence require independent proof"]
-            }
-        } else {
-            lastOpenObservation = openObservation(
-                windowList: windowObservation.1,
-                documents: "not_assessed",
-                destination: "not_assessed",
-                focus: "not_checked"
-            )
-        }
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
-    }
-    throw LifecycleFailure(phase: phase, message: "existing-Set open outcome unknown: exact destination AX URL was not observed")
+    let operations = liveExistingOpenOperations(
+        process,
+        app,
+        options,
+        source: source,
+        destination: destination,
+        expectedSource: expectedSource,
+        destinationPin: destinationPin,
+        appURL: appURL
+    )
+    return try runExistingOpenAttempt(
+        options,
+        processIdentifier: Int(options.pid),
+        processBundleIdentifier: options.bundleID,
+        source: source,
+        destination: destination,
+        expectedSource: expectedSource,
+        destinationPin: destinationPin,
+        backupPath: backupPath,
+        deadline: deadline,
+        operations: operations
+    )
 }
 
 func openActions(readOnly: Bool) -> [String: String] {

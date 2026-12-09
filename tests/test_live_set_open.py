@@ -1435,6 +1435,345 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 "open observation and completion state tests passed", result.stdout
             )
 
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler")
+    def test_swift_guarded_open_attempt_control_flow_with_fake_boundaries(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_set_lifecycle.swift"
+        ).read_text()
+
+        def extract(name):
+            start = source.index(f"func {name}(")
+            end = source.find("\nfunc ", start + 1)
+            return source[start:] if end < 0 else source[start:end]
+
+        operations = source[
+            source.index("struct ExistingOpenCallback {") : source.index(
+                "func liveExistingOpenOperations("
+            )
+        ]
+        names = (
+            "require",
+            "openDocumentValueState",
+            "aggregateOpenDocumentState",
+            "openDestinationState",
+            "openObservation",
+            "failedOpenDestinationRecheckObservation",
+            "observationAfterProcessGuard",
+            "destinationFocusIsVerified",
+            "openCompletionStatus",
+            "samePin",
+            "sameOpenedDestination",
+            "openActions",
+            "stoppedOpen",
+        )
+        functions = "\n".join(extract(name) for name in names)
+        lifecycle_failure = source[
+            source.index("struct LifecycleFailure: Error {") : source.index(
+                "var phase =", source.index("struct LifecycleFailure: Error {")
+            )
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            program = Path(temp) / "guarded-open.swift"
+            executable = Path(temp) / "guarded-open"
+            program.write_text(
+                """
+                import Foundation
+                struct Options {
+                    var pid = 712
+                    var bundleID = "org.example.Live"
+                    var execute = true
+                    var saveOwnedSource = false
+                    var backupReceipt: String?
+                    var reconcilePendingOpen = false
+                    var expectedGeneration: String?
+                }
+                """
+                + lifecycle_failure
+                + """
+                var phase = "preflight"
+                var openAttempted = false
+                var lastOpenObservation: [String: String]?
+                var sourceSaveVerified = false
+                var saveAttempted = false
+                var focusVerified = false
+                var focusAttempted = false
+                var menuNavigationVerified = false
+                var menuNavigationAttempted = false
+                var uiActionAttempted = false
+                var openSourcePin: [String: Any]?
+                var menuDiagnostics: [String: Any]?
+                """
+                + operations
+                + functions
+                + """
+                let sourceURL = URL(fileURLWithPath: "/tmp/open-source.als")
+                let destinationURL = URL(fileURLWithPath: "/tmp/open-destination.als")
+                let sourcePin: [String: Any] = ["path": sourceURL.path, "sha256": String(repeating: "a", count: 64), "bytes": 10, "device": "1", "inode": "2", "mtime_seconds": 1, "mtime_nanoseconds": 2, "ctime_seconds": 3, "ctime_nanoseconds": 4]
+                let destinationPin: [String: Any] = ["path": destinationURL.path, "sha256": String(repeating: "b", count: 64), "bytes": 20, "device": "1", "inode": "3", "mtime_seconds": 5, "mtime_nanoseconds": 6, "ctime_seconds": 7, "ctime_nanoseconds": 8]
+                let options = Options()
+                final class State {
+                    var openCalls = 0
+                    var processCalls = 0
+                    var setPinCalls = 0
+                    var exactURLCalls = 0
+                    var focusCalls = 0
+                    var now: TimeInterval = 0
+                    var advanceClockOnFocus = false
+                    var callbackPID: Int? = 712
+                    var callbackBundle: String? = "org.example.Live"
+                    var callbackThrows = false
+                    var processFailureAt: Int?
+                    var processAlive = true
+                    var windows: [Int]? = [1]
+                    var windowListState = "available"
+                    var documents: [Int: (String, String?)] = [1: ("value", URL(fileURLWithPath: "/tmp/open-destination.als").absoluteString)]
+                    var blockers: Set<Int> = []
+                    var focuses = ["focused", "focused"]
+                    var recheckThrows = false
+                    var pinMismatch = false
+                    var dialogsThrow = false
+                }
+                func reset() {
+                    phase = "preflight"
+                    openAttempted = false
+                    lastOpenObservation = nil
+                    sourceSaveVerified = false
+                    saveAttempted = false
+                    focusVerified = false
+                    focusAttempted = false
+                    menuNavigationVerified = false
+                    menuNavigationAttempted = false
+                    uiActionAttempted = false
+                    openSourcePin = nil
+                    menuDiagnostics = nil
+                }
+                func operations(_ state: State) -> ExistingOpenOperations<Int> {
+                    ExistingOpenOperations(
+                        open: { timeout in
+                            state.openCalls += 1
+                            precondition(timeout > 0)
+                            if state.callbackThrows {
+                                throw LifecycleFailure(phase: phase, message: "existing-Set open outcome unknown: callback timed out")
+                            }
+                            return ExistingOpenCallback(processIdentifier: state.callbackPID, bundleIdentifier: state.callbackBundle)
+                        },
+                        processIsAlive: { state.processAlive },
+                        requireSameProcess: {
+                            state.processCalls += 1
+                            if state.processFailureAt == state.processCalls {
+                                throw LifecycleFailure(phase: phase, message: "process identity changed")
+                            }
+                        },
+                        ensureNoDialogs: {
+                            if state.dialogsThrow { throw LifecycleFailure(phase: phase, message: "dialog present") }
+                        },
+                        windows: { (state.windows, state.windowListState) },
+                        isBlockingWindow: { state.blockers.contains($0) },
+                        document: { state.documents[$0] ?? ("no_value", nil) },
+                        matchesURL: { raw, expected in raw == expected.absoluteString },
+                        focus: { _ in
+                            defer { state.focusCalls += 1 }
+                            let focus = state.focuses[min(state.focusCalls, state.focuses.count - 1)]
+                            if state.advanceClockOnFocus { state.now += 2 }
+                            return focus
+                        },
+                        setPin: { url in
+                            state.setPinCalls += 1
+                            if state.pinMismatch && url == destinationURL {
+                                return ["path": url.path, "sha256": String(repeating: "c", count: 64)]
+                            }
+                            return url == sourceURL ? sourcePin : destinationPin
+                        },
+                        exactDestinationWindow: { _ in
+                            state.exactURLCalls += 1
+                            if state.recheckThrows { throw LifecycleFailure(phase: phase, message: "exact URL recheck failed") }
+                            return 1
+                        },
+                        uptime: { state.now },
+                        pause: { state.now += 2 }
+                    )
+                }
+                func attempt(_ state: State, deadline: TimeInterval = 20) throws -> [String: Any] {
+                    try runExistingOpenAttempt(
+                        options,
+                        processIdentifier: options.pid,
+                        processBundleIdentifier: options.bundleID,
+                        source: sourceURL,
+                        destination: destinationURL,
+                        expectedSource: sourcePin,
+                        destinationPin: destinationPin,
+                        backupPath: nil,
+                        deadline: deadline,
+                        operations: operations(state)
+                    )
+                }
+                func stopped(_ message: String) -> [String: Any] {
+                    stoppedOpen(options, error: message)
+                }
+                let success = State()
+                reset()
+                let successReceipt = try attempt(success)
+                precondition(successReceipt["status"] as? String == "opened")
+                precondition(successReceipt["same_process"] as? Bool == true)
+                precondition(success.openCalls == 1 && success.processCalls == 2)
+                precondition(success.setPinCalls == 2 && success.exactURLCalls == 1 && success.focusCalls == 2)
+                let pinDrift = State()
+                pinDrift.pinMismatch = true
+                reset()
+                do {
+                    _ = try attempt(pinDrift)
+                    fatalError("Set pin drift unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["phase"] as? String == "verify-opened-existing-set")
+                    precondition(pinDrift.openCalls == 1 && pinDrift.setPinCalls == 2)
+                    precondition(pinDrift.exactURLCalls == 0 && pinDrift.focusCalls == 1)
+                }
+                for (focuses, recheckThrows, expectedObservation) in [
+                    (["not_focused", "focused"], false, "not_focused"),
+                    (["unavailable", "focused"], false, "unavailable"),
+                    (["focused", "not_focused"], false, "not_focused"),
+                    (["focused", "unavailable"], false, "unavailable"),
+                    (["focused", "focused"], true, "recheck_failed")
+                ] {
+                    let state = State()
+                    state.focuses = focuses
+                    state.recheckThrows = recheckThrows
+                    reset()
+                    do {
+                        _ = try attempt(state)
+                        fatalError("refusal case unexpectedly opened")
+                    } catch {
+                        let receipt = stopped(String(describing: error))
+                        precondition(receipt["status"] as? String == "stopped")
+                        precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                        precondition(receipt["manual_inspection_required"] as? Bool == true)
+                        precondition(state.openCalls == 1)
+                        let observation = receipt["open_observation"] as? [String: String]
+                        precondition(observation?["destination"] == expectedObservation || observation?["focus"] == expectedObservation)
+                    }
+                }
+                let wrongProcess = State()
+                wrongProcess.callbackPID = 999
+                let wrongBundle = State()
+                wrongBundle.callbackBundle = "org.example.Other"
+                for state in [wrongProcess, wrongBundle] {
+                    reset()
+                    do {
+                        _ = try attempt(state)
+                        fatalError("wrong process/bundle unexpectedly opened")
+                    } catch {
+                        let receipt = stopped(String(describing: error))
+                        precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                        precondition(state.openCalls == 1 && state.processCalls == 0)
+                    }
+                }
+                let duplicate = State()
+                duplicate.windows = [1, 2]
+                duplicate.documents[2] = duplicate.documents[1]
+                reset()
+                do {
+                    _ = try attempt(duplicate)
+                    fatalError("ambiguous URL unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition((receipt["open_observation"] as? [String: String])?["destination"] == "ambiguous")
+                    precondition(duplicate.openCalls == 1 && duplicate.focusCalls == 0)
+                }
+                let unreadable = State()
+                unreadable.documents[1] = ("read_error", nil)
+                reset()
+                do {
+                    _ = try attempt(unreadable, deadline: 1)
+                    fatalError("unreadable destination unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    let observation = receipt["open_observation"] as? [String: String]
+                    precondition(observation?["documents"] == "read_error")
+                    precondition(observation?["destination"] == "inconclusive")
+                    precondition(unreadable.openCalls == 1)
+                }
+                let nonmatching = State()
+                nonmatching.documents[1] = ("value", URL(fileURLWithPath: "/tmp/other-set.als").absoluteString)
+                reset()
+                do {
+                    _ = try attempt(nonmatching, deadline: 1)
+                    fatalError("nonmatching destination unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    let observation = receipt["open_observation"] as? [String: String]
+                    precondition(observation?["documents"] == "complete")
+                    precondition(observation?["destination"] == "not_observed")
+                    precondition(nonmatching.openCalls == 1 && nonmatching.focusCalls == 0)
+                }
+                let drift = State()
+                drift.processFailureAt = 2
+                reset()
+                do {
+                    _ = try attempt(drift)
+                    fatalError("process drift unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["open_observation"] == nil)
+                    precondition(drift.openCalls == 1 && drift.processCalls == 2)
+                }
+                let timeout = State()
+                timeout.callbackThrows = true
+                reset()
+                do {
+                    _ = try attempt(timeout)
+                    fatalError("callback timeout unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["phase"] as? String == "open-existing")
+                    precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                    precondition(timeout.openCalls == 1)
+                }
+                for kind in ["blocking-window", "dialog"] {
+                    let state = State()
+                    if kind == "blocking-window" { state.blockers = [1] }
+                    if kind == "dialog" { state.dialogsThrow = true }
+                    reset()
+                    do {
+                        _ = try attempt(state)
+                        fatalError("blocker case unexpectedly opened")
+                    } catch {
+                        let receipt = stopped(String(describing: error))
+                        precondition(receipt["status"] as? String == "stopped")
+                        precondition((receipt["actions"] as? [String: String])?["open"] == "outcome_unknown")
+                        precondition(state.openCalls == 1)
+                    }
+                }
+                let late = State()
+                late.advanceClockOnFocus = true
+                reset()
+                do {
+                    _ = try attempt(late, deadline: 1)
+                    fatalError("late verification unexpectedly opened")
+                } catch {
+                    let receipt = stopped(String(describing: error))
+                    precondition(receipt["status"] as? String == "stopped")
+                    precondition(late.openCalls == 1 && late.focusCalls == 2)
+                }
+                print("guarded Open attempt control-flow tests passed")
+                """
+            )
+            compiled = subprocess.run(
+                ["swiftc", str(program), "-o", str(executable)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run(
+                [str(executable)], check=False, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, f"{result.stderr}\n{result.stdout}")
+            self.assertIn(
+                "guarded Open attempt control-flow tests passed", result.stdout
+            )
+
     def test_swift_mode_reuses_guards_and_has_only_one_save_and_open(self):
         source = (
             Path(__file__).resolve().parents[1]
@@ -1447,33 +1786,38 @@ class SameProcessSetOpenTests(unittest.TestCase):
         backup = body.index("backupPath = try checkedSourceBackup")
         saved = body.index("saveAttempted = true")
         waited = body.index("try waitForOwnedSourceSaved")
-        opened = body.index("openAttempted = true")
+        attempt = source[
+            source.index("func runExistingOpenAttempt<Window>(") : source.index(
+                "func liveExistingOpenOperations(",
+                source.index("func runExistingOpenAttempt<Window>("),
+            )
+        ]
+        self.assertEqual(attempt.count("openAttempted = true"), 1)
         self.assertLess(backup, saved)
         self.assertLess(saved, waited)
-        self.assertLess(waited, opened)
+        self.assertLess(waited, body.index("return try runExistingOpenAttempt("))
         self.assertEqual(body.count("try press(item)"), 1)
-        self.assertEqual(body.count("NSWorkspace.shared.open"), 1)
-        self.assertIn("configuration.createsNewApplicationInstance = false", body)
-        self.assertIn("opened?.processIdentifier == options.pid", body)
-        self.assertIn("sameSetURL(raw, expected: destination)", body)
+        self.assertNotIn("NSWorkspace.shared.open", body)
         self.assertIn("samePin(beforeOpenSource, expectedSource)", body)
-        self.assertIn("sameOpenedDestination(destinationPin, openedDestination)", body)
         self.assertIn("samePin(beforeOpenDestination, destinationPin)", body)
+        self.assertIn("return try runExistingOpenAttempt(", body)
         self.assertIn(
-            "observedAXAttribute(window, kAXDocumentAttribute as String)", body
+            "lastOpenObservation = failedOpenDestinationRecheckObservation()",
+            attempt,
         )
-        self.assertIn("openDocumentValueState(", body)
-        self.assertIn("aggregateOpenDocumentState(", body)
-        self.assertIn("openDestinationState(", body)
-        self.assertIn('documents: "invalid_value"', body)
+        self.assertIn("destinationFocusIsVerified(focusObservation)", attempt)
+        self.assertIn("destinationFocusIsVerified(finalFocusObservation)", attempt)
+        self.assertIn("openCompletionStatus(", attempt)
+        self.assertIn("callback.processIdentifier == processIdentifier", attempt)
         self.assertIn(
-            "lastOpenObservation = failedOpenDestinationRecheckObservation()", body
+            "sameOpenedDestination(destinationPin, openedDestination)", attempt
         )
-        self.assertIn("destinationFocusIsVerified(focusObservation)", body)
-        self.assertIn("destinationFocusIsVerified(finalFocusObservation)", body)
-        self.assertIn("openCompletionStatus(", body)
-        self.assertIn('"status": status', body)
-        self.assertIn("focusedWindowObservation(app, window)", body)
+        self.assertIn("samePin(retainedSource, expectedSource)", attempt)
+        self.assertEqual(attempt.count("openAttempted = true"), 1)
+        self.assertIn("openDocumentValueState(", attempt)
+        self.assertIn("aggregateOpenDocumentState(", attempt)
+        self.assertIn("openDestinationState(", attempt)
+        self.assertIn('documents: "invalid_value"', attempt)
         self.assertIn("error == .noValue", source)
         self.assertIn("error == .success", source)
         self.assertIn(
@@ -1482,6 +1826,42 @@ class SameProcessSetOpenTests(unittest.TestCase):
         )
         self.assertIn("let state = openWindowListState(", source)
         self.assertIn("let elements = raw as? [AXUIElement]", source)
+        operations = source[
+            source.index("func liveExistingOpenOperations(") : source.index(
+                "func runOpenExisting(",
+                source.index("func liveExistingOpenOperations("),
+            )
+        ]
+        self.assertEqual(operations.count("NSWorkspace.shared.open("), 1)
+        self.assertIn("configuration.createsNewApplicationInstance = false", operations)
+        self.assertIn("sameSetURL($0, expected: $1)", operations)
+        self.assertIn(
+            "observedAXAttribute(\n                window,\n                kAXDocumentAttribute as String",
+            operations,
+        )
+        self.assertIn("func runExistingOpenAttempt<Window>(", source)
+        helper_call = body.index("return try runExistingOpenAttempt(")
+        final_preflight_steps = (
+            'phase = "open-existing-preflight"',
+            "try requireSameProcess(process, options: options)",
+            "try ensureNoDialogs(app)",
+            "let currentSource = try exactDocumentWindow(app, url: source)",
+            'try require(focusedWindowIs(app, currentSource), "owned source window lost focus before open")',
+            "let beforeOpenSource = try setPin(source), beforeOpenDestination = try setPin(destination)",
+            "try require(samePin(beforeOpenSource, expectedSource) && samePin(beforeOpenDestination, destinationPin)",
+            "try requireSameProcess(process, options: options)",
+            "try ensureNoDialogs(app)",
+            "let finalSourceWindow = try exactDocumentWindow(app, url: source)",
+            'try require(focusedWindowIs(app, finalSourceWindow), "owned source focus changed during file verification")',
+            "try require(ProcessInfo.processInfo.systemUptime < deadline",
+        )
+        positions = []
+        cursor = 0
+        for step in final_preflight_steps:
+            position = body.index(step, cursor)
+            positions.append(position)
+            cursor = position + len(step)
+        self.assertLess(positions[-1], helper_call)
         process_check = source[
             source.index("func requireOpenObservationProcess(") : source.index(
                 "func focusedWindowIsThrowing(",
