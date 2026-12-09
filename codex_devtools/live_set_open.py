@@ -20,18 +20,73 @@ MAX_OPERATION_RECEIPT_BYTES = 64 * 1024
 ACTION_NAMES = ("focus", "menu_navigation", "save_as_menu", "save", "quit", "open")
 OPEN_OBSERVATIONS = frozenset(
     {
-        "window_list_empty",
-        "window_list_unavailable",
-        "document_unavailable",
-        "document_value_invalid",
-        "destination_url_not_observed",
-        "destination_url_ambiguous",
-        "destination_recheck_failed",
-        "destination_focus_unavailable",
-        "destination_focus_not_focused",
-        "destination_focus_focused",
+        "window_list",
+        "documents",
+        "destination",
+        "focus",
     }
 )
+OPEN_OBSERVATION_VALUES = {
+    "window_list": frozenset(
+        {"no_value", "read_error", "wrong_type", "empty", "available"}
+    ),
+    "documents": frozenset(
+        {
+            "not_assessed",
+            "complete",
+            "no_value",
+            "read_error",
+            "wrong_type",
+            "mixed_unreadable",
+            "invalid_value",
+        }
+    ),
+    "destination": frozenset(
+        {
+            "not_assessed",
+            "inconclusive",
+            "not_observed",
+            "one_match",
+            "ambiguous",
+            "recheck_failed",
+        }
+    ),
+    "focus": frozenset({"not_checked", "unavailable", "not_focused", "focused"}),
+}
+
+
+def _valid_open_observation(value: object) -> bool:
+    if not isinstance(value, dict) or set(value) != OPEN_OBSERVATIONS:
+        return False
+    if any(
+        not isinstance(value[field], str)
+        or value[field] not in OPEN_OBSERVATION_VALUES[field]
+        for field in OPEN_OBSERVATIONS
+    ):
+        return False
+    window_state = value["window_list"]
+    document_state = value["documents"]
+    destination_state = value["destination"]
+    focus_state = value["focus"]
+    if window_state != "available":
+        return (
+            document_state == "not_assessed"
+            and destination_state == "not_assessed"
+            and focus_state == "not_checked"
+        )
+    if document_state == "not_assessed":
+        return False
+    if document_state == "invalid_value":
+        return destination_state == "not_assessed" and focus_state == "not_checked"
+    if destination_state == "not_observed" and document_state != "complete":
+        return False
+    if destination_state == "inconclusive" and document_state == "complete":
+        return False
+    if destination_state == "not_assessed":
+        return False
+    if destination_state == "recheck_failed" and focus_state != "not_checked":
+        return False
+    return focus_state == "not_checked" or destination_state == "one_match"
 
 
 def _read_set(path: Path, expected: str) -> tuple[bytes, dict]:
@@ -197,10 +252,7 @@ def _validate_original_unknown_open(receipt: dict, *, pid: int, bundle: str) -> 
         or actions.get("quit") != "not_attempted"
         or (
             "open_observation" in receipt
-            and (
-                not isinstance(receipt.get("open_observation"), str)
-                or receipt["open_observation"] not in OPEN_OBSERVATIONS
-            )
+            and not _valid_open_observation(receipt["open_observation"])
         )
     ):
         raise ValueError(
@@ -607,8 +659,8 @@ def run_set_open(
                 raise ValueError("read-only Set preflight reports actions")
             if "open_observation" in report and (
                 report.get("phase") != "verify-opened-existing-set"
-                or not isinstance(report.get("open_observation"), str)
-                or report["open_observation"] not in OPEN_OBSERVATIONS
+                or actions.get("open") != "outcome_unknown"
+                or not _valid_open_observation(report["open_observation"])
             ):
                 raise ValueError("stopped Set-open observation is invalid or unbounded")
             report["source_backup"] = backup

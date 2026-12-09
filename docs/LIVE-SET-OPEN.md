@@ -31,18 +31,20 @@ The caller must inspect and reconcile that pending operation before another acti
 
 If execution stops after the Open callback while verifying the destination,
 the stopped receipt may include `open_observation` when a sample was collected
-after a successful same-process guard. It is a fixed value describing that
-verification read: `window_list_empty`, `window_list_unavailable`,
-`document_unavailable`, `document_value_invalid`,
-`destination_url_not_observed`, `destination_url_ambiguous`,
-`destination_recheck_failed`, or one of `destination_focus_unavailable`,
-`destination_focus_not_focused`, and `destination_focus_focused`. It contains
-no AX titles, document URLs, window
-identifiers, or arbitrary app text. This diagnostic does not change the exact
-destination check, the polling deadline, or the `outcome_unknown`/manual
-inspection requirement, and it does not justify a retry. Legacy v1 receipts
-without this optional field remain accepted. A later snapshot cannot be used
-to infer the exact AX state during an earlier open attempt.
+after a successful same-process guard. This fixed-schema object has four enum
+fields: `window_list` (`no_value`, `read_error`, `wrong_type`, `empty`,
+`available`), `documents` (`not_assessed`, `complete`, `no_value`, `read_error`,
+`wrong_type`, `mixed_unreadable`, `invalid_value`), `destination`
+(`not_assessed`, `inconclusive`, `not_observed`, `one_match`, `ambiguous`,
+`recheck_failed`), and `focus` (`not_checked`, `unavailable`, `not_focused`,
+`focused`). `not_observed` means every document value decoded and none matched;
+zero matches with an unreadable or unsupported document is `inconclusive`.
+The object contains no AX titles, document URLs, window identifiers, counts, or
+arbitrary app text. This diagnostic does not change the exact destination
+check, the polling deadline, or the `outcome_unknown`/manual inspection
+requirement, and it does not justify a retry. Legacy v1 receipts without this
+optional field remain accepted. A later snapshot cannot be used to infer the
+exact AX state during an earlier open attempt.
 
 ## Reconcile one already-open Save Changes dialog
 

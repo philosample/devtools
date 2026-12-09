@@ -337,9 +337,107 @@ class SameProcessSetOpenTests(unittest.TestCase):
         self.assertEqual(native.call_count, 1)
 
     def test_open_refusal_observation_is_bounded_and_public_caller_never_retries(self):
-        observations = tuple(sorted(OPEN_OBSERVATIONS))
+        observations = (
+            {
+                "window_list": "no_value",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "read_error",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "wrong_type",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "empty",
+                "documents": "not_assessed",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "not_observed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "no_value",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "read_error",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "wrong_type",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "mixed_unreadable",
+                "destination": "inconclusive",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "invalid_value",
+                "destination": "not_assessed",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "ambiguous",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "one_match",
+                "focus": "unavailable",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "one_match",
+                "focus": "not_focused",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "one_match",
+                "focus": "focused",
+            },
+            {
+                "window_list": "available",
+                "documents": "mixed_unreadable",
+                "destination": "one_match",
+                "focus": "not_checked",
+            },
+            {
+                "window_list": "available",
+                "documents": "complete",
+                "destination": "recheck_failed",
+                "focus": "not_checked",
+            },
+        )
         for observation in observations:
             with self.subTest(observation=observation):
+                self.assertEqual(set(observation), OPEN_OBSERVATIONS)
                 report = self.report(execute=True)
                 report.update(
                     status="stopped",
@@ -357,13 +455,24 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 self.assertEqual(self.runner.call_count, 1)
 
     def test_open_refusal_rejects_unbounded_or_misplaced_diagnostic(self):
-        for observation, phase in (
+        valid_observation = {
+            "window_list": "available",
+            "documents": "complete",
+            "destination": "not_observed",
+            "focus": "not_checked",
+        }
+        malformed = dict(valid_observation, documents="title=" + "x" * 100_000)
+        inconsistent = dict(valid_observation, documents="read_error")
+        for observation, phase, action in (
+            (malformed, "verify-opened-existing-set", "outcome_unknown"),
+            (valid_observation, "open-existing", "outcome_unknown"),
             (
-                "destination_url_not_observed" + "x" * 100_000,
+                {"url": self.destination.as_uri()},
                 "verify-opened-existing-set",
+                "outcome_unknown",
             ),
-            ("destination_url_not_observed", "open-existing"),
-            ({"url": self.destination.as_uri()}, "verify-opened-existing-set"),
+            (inconsistent, "verify-opened-existing-set", "outcome_unknown"),
+            (valid_observation, "verify-opened-existing-set", "not_attempted"),
         ):
             with self.subTest(phase=phase, value_type=type(observation).__name__):
                 report = self.report(execute=True)
@@ -374,7 +483,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
                     manual_inspection_required=True,
                     open_observation=observation,
                 )
-                report["actions"]["open"] = "outcome_unknown"
+                report["actions"]["open"] = action
                 result = self.call(report, execute=True)
                 self.assertEqual(result["status"], "stopped")
                 self.assertEqual(result["phase"], "native-receipt")
@@ -387,9 +496,19 @@ class SameProcessSetOpenTests(unittest.TestCase):
         common, _, _, _, _ = self._cancel_receipts()
         receipt = json.loads(common["original_open_receipt"].read_text())
         _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
-        receipt["open_observation"] = "destination_url_not_observed"
+        receipt["open_observation"] = {
+            "window_list": "available",
+            "documents": "complete",
+            "destination": "not_observed",
+            "focus": "not_checked",
+        }
         _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
-        receipt["open_observation"] = "file:///unrelated/window.als"
+        receipt["open_observation"] = {
+            "window_list": "available",
+            "documents": "no_value",
+            "destination": "not_observed",
+            "focus": "not_checked",
+        }
         with self.assertRaises(ValueError):
             _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
 
@@ -1229,25 +1348,55 @@ class SameProcessSetOpenTests(unittest.TestCase):
             Path(__file__).resolve().parents[1]
             / "codex_devtools/live_set_lifecycle.swift"
         ).read_text()
-        start = source.index("func openDocumentObservation(")
-        end = source.index("\nfunc lexicalPath(", start)
-        focus_start = source.index("func openFocusObservation(")
-        focus_end = source.index("\nfunc focusedWindowObservation(", focus_start)
-        function = source[start:end] + "\n" + source[focus_start:focus_end]
+
+        def extract(name):
+            start = source.index(f"func {name}(")
+            end = source.find("\nfunc ", start + 1)
+            return source[start:] if end < 0 else source[start:end]
+
+        names = (
+            "axObservationReadState",
+            "openWindowListState",
+            "openDocumentValueState",
+            "aggregateOpenDocumentState",
+            "openDestinationState",
+            "openFocusObservation",
+        )
+        function = "\n".join(extract(name) for name in names)
         with tempfile.TemporaryDirectory() as temp:
             program = Path(temp) / "open-observation.swift"
             executable = Path(temp) / "open-observation"
             program.write_text(
                 function
                 + """
-                precondition(openDocumentObservation(hasReadableDocument: false, destinationMatchCount: 0) == "document_unavailable")
-                precondition(openDocumentObservation(hasReadableDocument: true, destinationMatchCount: 0) == "destination_url_not_observed")
-                precondition(openDocumentObservation(hasReadableDocument: true, destinationMatchCount: 2) == "destination_url_ambiguous")
-                precondition(openDocumentObservation(hasReadableDocument: true, destinationMatchCount: 1) == nil)
-                precondition(openFocusObservation(isAvailable: false, matches: false) == "destination_focus_unavailable")
-                precondition(openFocusObservation(isAvailable: true, matches: false) == "destination_focus_not_focused")
-                precondition(openFocusObservation(isAvailable: true, matches: true) == "destination_focus_focused")
-                print("open observation classifier passed")
+                precondition(axObservationReadState(noValue: true, succeeded: false, hasValue: false) == "no_value")
+                precondition(axObservationReadState(noValue: false, succeeded: false, hasValue: false) == "read_error")
+                precondition(axObservationReadState(noValue: false, succeeded: true, hasValue: false) == "read_error")
+                precondition(axObservationReadState(noValue: false, succeeded: true, hasValue: true) == "value")
+                precondition(openWindowListState(readState: "no_value", isArray: false, count: 0) == "no_value")
+                precondition(openWindowListState(readState: "read_error", isArray: false, count: 0) == "read_error")
+                precondition(openWindowListState(readState: "value", isArray: false, count: 0) == "wrong_type")
+                precondition(openWindowListState(readState: "value", isArray: true, count: 0) == "empty")
+                precondition(openWindowListState(readState: "value", isArray: true, count: 1) == "available")
+                precondition(openWindowListState(readState: "unknown", isArray: false, count: 0) == "read_error")
+                precondition(openDocumentValueState(readState: "no_value", isString: false) == "no_value")
+                precondition(openDocumentValueState(readState: "read_error", isString: false) == "read_error")
+                precondition(openDocumentValueState(readState: "unknown", isString: false) == "read_error")
+                precondition(openDocumentValueState(readState: "value", isString: false) == "wrong_type")
+                precondition(openDocumentValueState(readState: "value", isString: true) == "string")
+                precondition(aggregateOpenDocumentState(noValueCount: 1, readErrorCount: 0, wrongTypeCount: 0) == "no_value")
+                precondition(aggregateOpenDocumentState(noValueCount: 0, readErrorCount: 1, wrongTypeCount: 0) == "read_error")
+                precondition(aggregateOpenDocumentState(noValueCount: 0, readErrorCount: 0, wrongTypeCount: 1) == "wrong_type")
+                precondition(aggregateOpenDocumentState(noValueCount: 1, readErrorCount: 1, wrongTypeCount: 0) == "mixed_unreadable")
+                precondition(aggregateOpenDocumentState(noValueCount: 0, readErrorCount: 0, wrongTypeCount: 0) == "complete")
+                precondition(openDestinationState(documentState: "no_value", matchCount: 0) == "inconclusive")
+                precondition(openDestinationState(documentState: "complete", matchCount: 0) == "not_observed")
+                precondition(openDestinationState(documentState: "complete", matchCount: 1) == "one_match")
+                precondition(openDestinationState(documentState: "complete", matchCount: 2) == "ambiguous")
+                precondition(openFocusObservation(isAvailable: false, matches: false) == "unavailable")
+                precondition(openFocusObservation(isAvailable: true, matches: false) == "not_focused")
+                precondition(openFocusObservation(isAvailable: true, matches: true) == "focused")
+                print("open observation read-state classifiers passed")
                 """
             )
             compiled = subprocess.run(
@@ -1261,7 +1410,9 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 [str(executable)], check=False, capture_output=True, text=True
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("open observation classifier passed", result.stdout)
+            self.assertIn(
+                "open observation read-state classifiers passed", result.stdout
+            )
 
     def test_swift_mode_reuses_guards_and_has_only_one_save_and_open(self):
         source = (
@@ -1287,14 +1438,23 @@ class SameProcessSetOpenTests(unittest.TestCase):
         self.assertIn("samePin(beforeOpenSource, expectedSource)", body)
         self.assertIn("sameOpenedDestination(destinationPin, openedDestination)", body)
         self.assertIn("samePin(beforeOpenDestination, destinationPin)", body)
-        self.assertIn("lastOpenObservation = openDocumentObservation(", body)
-        self.assertIn('"destination_url_not_observed"', source)
-        self.assertIn('lastOpenObservation = "document_value_invalid"', body)
-        self.assertIn('"window_list_empty"', source)
-        self.assertIn('"window_list_unavailable"', source)
-        self.assertIn('"destination_url_ambiguous"', source)
-        self.assertIn('lastOpenObservation = "destination_recheck_failed"', body)
+        self.assertIn(
+            "observedAXAttribute(window, kAXDocumentAttribute as String)", body
+        )
+        self.assertIn("openDocumentValueState(", body)
+        self.assertIn("aggregateOpenDocumentState(", body)
+        self.assertIn("openDestinationState(", body)
+        self.assertIn('documents: "invalid_value"', body)
+        self.assertIn('lastOpenObservation?["destination"] = "recheck_failed"', body)
         self.assertIn("focusedWindowObservation(app, window)", body)
+        self.assertIn("error == .noValue", source)
+        self.assertIn("error == .success", source)
+        self.assertIn(
+            "let (readState, raw) = observedAXAttribute(app, kAXWindowsAttribute as String)",
+            source,
+        )
+        self.assertIn("let state = openWindowListState(", source)
+        self.assertIn("let elements = raw as? [AXUIElement]", source)
         process_check = source[
             source.index("func requireOpenObservationProcess(") : source.index(
                 "func focusedWindowIsThrowing(",
