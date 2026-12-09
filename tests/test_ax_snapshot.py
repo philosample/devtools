@@ -266,7 +266,7 @@ print("distinct collision retained; equal object deduplicated")
         helper = source[helper_start:helper_end]
         self.assertIn("equal: sameAXElement", source)
         self.assertIn("func sameAXElement<Element: AnyObject>", source)
-        self.assertIn("sameAXElement(lhs, rhs)", source)
+        self.assertNotIn("func sameAXUIElement(", source)
         self.assertIn(
             "if let exactWindowTitle = options.windowTitle, selected.count == 1", source
         )

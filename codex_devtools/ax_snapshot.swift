@@ -276,10 +276,6 @@ func readAXUIElementReference(_ element: AXUIElement, attribute: String) -> AXEl
     return decodeAXElementReference(value: value, axError: axError, decodeElement: decodeAXUIElementReference)
 }
 
-func sameAXUIElement(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool {
-    sameAXElement(lhs, rhs)
-}
-
 func focusRelationRecord(
     app: AXUIElement,
     selectedWindow: AXUIElement,
