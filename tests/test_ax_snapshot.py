@@ -254,22 +254,97 @@ print("distinct collision retained; equal object deduplicated")
         self.assertIn("axValue(window, kAXDocumentAttribute as String)", source)
         self.assertIn('windowRecord["document"] = bounded', source)
 
-    def test_no_value_from_children_attribute_is_classified_as_leaf(self):
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_axchildren_decoder_preserves_unknowns_and_depth_limits(self):
         source = (
             Path(ax_snapshot.__file__)
             .with_name("ax_snapshot.swift")
             .read_text(encoding="utf-8")
         )
-        self.assertIn(
-            "func childrenErrorIndicatesLeaf(_ error: Int32?) -> Bool {\n"
-            "    error == AXError.noValue.rawValue\n"
-            "}",
-            source,
+        helper_start = source.index("struct ChildrenRead<Element>")
+        helper_end = source.index("\nfunc children(_ element", helper_start)
+        helper = source[helper_start:helper_end]
+        self.assertIn("return decodeChildren(value: value, error: error)", source)
+        self.assertEqual(source.count("applyChildrenRead("), 2)
+        self.assertIn('"children_unverified": anyChildrenUnverified', source)
+
+        harness = (
+            """import ApplicationServices
+import Foundation
+
+"""
+            + helper
+            + """
+
+let child = NSObject()
+let noValue = AXError.noValue.rawValue
+let unsupported = AXError.attributeUnsupported.rawValue
+let otherError: Int32 = -25200
+
+func check(_ read: ChildrenRead<NSObject>, state: String, error: Int32?,
+           depth: Int, maxDepth: Int, unverified: Bool, truncatedExpected: Bool,
+           elementCount: Int) {
+    var record: [String: Any] = [:]
+    var truncated = false
+    var childrenUnverified = false
+    let elements = applyChildrenRead(read, depth: depth, maxDepth: maxDepth,
+                                     to: &record, truncated: &truncated,
+                                     childrenUnverified: &childrenUnverified)
+    precondition(read.state == state)
+    precondition(read.error == error)
+    precondition(childrenUnverified == unverified)
+    precondition(truncated == truncatedExpected)
+    precondition((record["children_state"] as? String) == state)
+    precondition((record["children_error"] as? Int32) == error)
+    precondition(elements.count == elementCount)
+}
+
+check(decodeChildren(value: [child], error: nil, decodeArray: { $0 as? [NSObject] }),
+      state: "array", error: nil, depth: 0, maxDepth: 2,
+      unverified: false, truncatedExpected: false, elementCount: 1)
+check(decodeChildren(value: [], error: nil, decodeArray: { $0 as? [NSObject] }),
+      state: "array", error: nil, depth: 2, maxDepth: 2,
+      unverified: false, truncatedExpected: false, elementCount: 0)
+check(decodeChildren(value: [child], error: nil, decodeArray: { $0 as? [NSObject] }),
+      state: "array", error: nil, depth: 2, maxDepth: 2,
+      unverified: true, truncatedExpected: true, elementCount: 1)
+check(decodeChildren(value: nil, error: nil, decodeArray: { $0 as? [NSObject] }),
+      state: "malformed", error: -1, depth: 0, maxDepth: 2,
+      unverified: true, truncatedExpected: true, elementCount: 0)
+check(decodeChildren(value: "not an AX array", error: nil, decodeArray: { $0 as? [NSObject] }),
+      state: "malformed", error: -1, depth: 0, maxDepth: 2,
+      unverified: true, truncatedExpected: true, elementCount: 0)
+check(decodeChildren(value: nil, error: unsupported, decodeArray: { $0 as? [NSObject] }),
+      state: "error", error: unsupported, depth: 0, maxDepth: 2,
+      unverified: true, truncatedExpected: true, elementCount: 0)
+check(decodeChildren(value: nil, error: otherError, decodeArray: { $0 as? [NSObject] }),
+      state: "error", error: otherError, depth: 0, maxDepth: 2,
+      unverified: true, truncatedExpected: true, elementCount: 0)
+check(decodeChildren(value: nil, error: noValue, decodeArray: { $0 as? [NSObject] }),
+      state: "no_value", error: noValue, depth: 2, maxDepth: 2,
+      unverified: true, truncatedExpected: false, elementCount: 0)
+print("AXChildren unverified states and depth limits preserved")
+"""
         )
-        self.assertIn(
-            "childrenError != nil && !childrenErrorIndicatesLeaf(childrenError)",
-            source,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ax-children-boundary.swift"
+            binary_path = Path(directory) / "ax-children-boundary"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn(
+                "AXChildren unverified states and depth limits preserved",
+                executed.stdout,
+            )
 
     def test_cli_serializes_native_snapshot(self):
         expected = {

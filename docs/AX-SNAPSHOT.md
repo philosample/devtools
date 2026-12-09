@@ -33,8 +33,9 @@ must not be guessed from a window title. Attribute-specific AX errors are
 recorded instead of silently treating failed reads as a control value. Strings are limited to 512
 UTF-8 bytes; windows are capped at 64, element count defaults to 500 (hard
 maximum 2048), and tree depth defaults to 10 (hard maximum 32). The
-`bounds.windows_truncated` and `bounds.truncated` fields signal when either cap
-omitted windows or reachable descendants.
+`bounds.windows_truncated` and `bounds.truncated` signal omitted windows or
+reachable descendants. `bounds.children_unverified` separately marks child
+enumeration that could not establish a fully known tree.
 When an exact-title match falls outside the 64-window inventory, the command
 refuses instead of returning a tree without the corresponding window metadata
 and `AXDocument` pin.
@@ -48,8 +49,9 @@ python3 -m codex_devtools ax snapshot --pid "$LIVE_PID" \
 ```
 
 Within that selected mapper tree, `focused: true` is the AXFocused descendant
-reported for that node; inspect `attribute_errors.focused` and both truncation
-flags before interpreting missing results. This snapshot does not send a key,
+reported for that node; inspect `attribute_errors.focused`, both truncation
+flags, and `bounds.children_unverified` before interpreting missing results.
+This snapshot does not send a key,
 prove a traversal step, or reconcile the app-global focused element with the
 mapper-local tree. Compare it with any app-global owner evidence separately.
 
@@ -66,7 +68,8 @@ The versioned top-level shape is:
   "bounds": {"max_elements": 500, "max_depth": 10, "max_windows": 64,
               "windows_observed": 1, "window_count": 1,
               "windows_truncated": false, "elements_observed": 1,
-              "truncated": false, "window_title_filter": "Settings"},
+              "truncated": false, "children_unverified": false,
+              "window_title_filter": "Settings"},
   "windows": [{"index": 0, "title": "Settings", "document": "file:///.../selected.als"}],
   "trees": [{"window_index": 0, "elements": [
     {"index": 0, "depth": 0, "role": "window", "title": "Settings",
@@ -85,8 +88,20 @@ the one snapshot, with parent references expressed as `parent_index`.
 If the focused attribute is unavailable or unsupported, the node has no
 `focused` boolean, its `focused_state` distinguishes the condition, and any AX
 error code is preserved in `attribute_errors`.
-For `AXChildren`, `kAXErrorNoValue` is retained as `children_error` metadata and
-treated as a leaf. Other child-read errors leave the tree marked truncated.
+Every element records `children_state`: `array` means an actual AXChildren array
+was returned, `no_value` means AX returned `kAXErrorNoValue`, `error` means a
+different AX read error, and `malformed` means success returned nil or a value
+that could not be decoded as an AXUIElement array. The original AX error code is
+retained under `children_error`; `-1` is a malformed-result sentinel, not an AX
+error. Only `error` and `malformed` set legacy `bounds.truncated`; `no_value`
+preserves the existing `truncated` behavior but is not proof of a leaf and sets
+`bounds.children_unverified`. A nonempty array cut off at the depth limit also
+sets both truncation and the strict unverified aggregate. Require both
+`bounds.truncated == false` and `bounds.children_unverified == false` before
+making any new complete-tree or focus-uniqueness claim. Older callers that only
+check `truncated` keep their existing behavior; they do not thereby prove
+strict tree completeness. For `AXFocused`, unknown/error and tree-unverified
+states never count as false or as unique focus evidence.
 
 The command requires `AXIsProcessTrusted()` to already be true. It never calls
 the permission-prompting API. Each out-of-process AX message has a two-second
