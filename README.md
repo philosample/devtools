@@ -28,6 +28,17 @@ Max. Native Accessibility and CoreMIDI commands require macOS and the prerequisi
 in their runbooks. Commands that write artifacts, control apps, send MIDI, or merge
 pull requests have dedicated arguments and validation described below.
 
+The row 3 TR Expression launcher and paired Tab observer are documented in
+[`docs/LIVE-MAPPER-GESTURE.md`](docs/LIVE-MAPPER-GESTURE.md). The launcher
+defaults to a read-only preflight; `--execute` performs one AXPress only after
+the exact Live Set path and SHA-256, first-device ancestry, enabled checkbox
+role and unique description match. The native helper rechecks the Set bytes
+before acting. Its receipt supplies the floating mapper identity for the
+paired observer. That command also defaults to preflight; `--execute` posts one
+Tab to the same Live PID while reading, without activating, the mapper focus and
+underlying Session/Arrangement view before and after. These commands need a
+coordinated native operator and are not an offline or hardware acceptance.
+
 Capture one exact visible window to a new file without activating or changing the
 application. The command requires the owning PID and exact OS window title, checks
 Screen Recording permission without prompting, and returns a JSON receipt with

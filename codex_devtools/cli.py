@@ -295,6 +295,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ax_snapshot.add_argument("--max-elements", type=int, default=500)
     ax_snapshot.add_argument("--max-depth", type=int, default=10)
+    mapper = ax_sub.add_parser(
+        "live-mapper",
+        help="resolve the named first-device mapper checkbox; --execute presses it once",
+    )
+    mapper.add_argument("--pid", type=int, required=True)
+    mapper.add_argument("--set", type=Path, required=True)
+    mapper.add_argument("--set-sha256", required=True)
+    mapper.add_argument("--device-title", required=True)
+    mapper.add_argument("--execute", action="store_true")
+    mapper_tab = ax_sub.add_parser(
+        "live-mapper-tab",
+        help="observe the passive Live view around one Tab delivered to the same PID",
+    )
+    mapper_tab.add_argument("--pid", type=int)
+    mapper_tab.add_argument("--set", type=Path, required=True)
+    mapper_tab.add_argument("--set-sha256")
+    mapper_tab.add_argument("--mapper-window-title")
+    mapper_tab.add_argument("--process-launch-date")
+    mapper_tab.add_argument(
+        "--launcher-receipt",
+        type=Path,
+        help="derive exact Set and Live process pins from a successful v2 launch receipt",
+    )
+    mapper_tab.add_argument("--execute", action="store_true")
     ax_verify = ax_sub.add_parser(
         "verify-studio-capture",
         help="assert exact Studio Capture switch values from three saved AX snapshots",
@@ -897,6 +921,79 @@ def main(argv: list[str] | None = None) -> int:
                     max_depth=args.max_depth,
                 )
             )
+            return 0
+        if args.group == "ax" and args.action == "live-mapper":
+            from .live_mapper_gesture import launch_mapper, verify_set_file
+
+            pinned_set = verify_set_file(args.set, args.set_sha256)
+            result = launch_mapper(
+                args.pid,
+                set_url=pinned_set["set_url"],
+                expected_set_sha256=pinned_set["sha256"],
+                device_title=args.device_title,
+                execute=args.execute,
+            )
+            _json_out(result)
+            return 0
+        if args.group == "ax" and args.action == "live-mapper-tab":
+            from .live_mapper_gesture import (
+                observe_tab,
+                read_launcher_receipt,
+                verify_set_file,
+            )
+
+            supplied_pins = (
+                args.pid,
+                args.set_sha256,
+                args.mapper_window_title,
+                args.process_launch_date,
+            )
+            if args.launcher_receipt is not None:
+                pins = read_launcher_receipt(args.launcher_receipt)
+                if any(value is not None for value in supplied_pins):
+                    if not all(value is not None for value in supplied_pins):
+                        raise ValueError(
+                            "receipt mode accepts no manual pins or all four pins"
+                        )
+                    if supplied_pins != (
+                        pins["pid"],
+                        pins["set_sha256"],
+                        pins["mapper_window_title"],
+                        pins["process_launch_date"],
+                    ):
+                        raise ValueError(
+                            "manual Tab pins differ from the launcher receipt"
+                        )
+                pid = pins["pid"]
+                expected_set_sha256 = pins["set_sha256"]
+                mapper_window_title = pins["mapper_window_title"]
+                process_launch_date = pins["process_launch_date"]
+                pinned_set = verify_set_file(args.set, expected_set_sha256)
+                if pinned_set["set_url"] != pins["set_url"]:
+                    raise ValueError(
+                        "selected Set path differs from the launcher receipt URL"
+                    )
+                set_url = pins["set_url"]
+            else:
+                if any(value is None for value in supplied_pins):
+                    raise ValueError(
+                        "Tab requires --pid, --set-sha256, --mapper-window-title, and --process-launch-date or --launcher-receipt"
+                    )
+                pid = args.pid
+                expected_set_sha256 = args.set_sha256
+                mapper_window_title = args.mapper_window_title
+                process_launch_date = args.process_launch_date
+                pinned_set = verify_set_file(args.set, expected_set_sha256)
+                set_url = pinned_set["set_url"]
+            result = observe_tab(
+                pid,
+                set_url=set_url,
+                expected_set_sha256=expected_set_sha256,
+                mapper_window_title=mapper_window_title,
+                process_launch_date=process_launch_date,
+                execute=args.execute,
+            )
+            _json_out(result)
             return 0
         if args.group == "ax" and args.action == "verify-studio-capture":
             from .live_midi_ax import verify_studio_capture_isolation

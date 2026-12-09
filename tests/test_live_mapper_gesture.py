@@ -1,0 +1,977 @@
+import copy
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from codex_devtools.cli import main
+from codex_devtools.live_mapper_gesture import (
+    CONTROL_DESCRIPTION,
+    FORMAT,
+    launch_mapper,
+    resolve_launcher_target,
+    resolve_paired_observation,
+    validate_launcher_receipt,
+    validate_tab_receipt,
+)
+
+PID = 84769
+SET_URL = "file:///tmp/row3-probe.als"
+DEVICE_TITLE = "TR-1000 Expression Row3 V8UI Tab Probe"
+MAPPER_ID = "[tr1000_expression_editor]"
+MAPPER_TITLE = MAPPER_ID
+LAUNCH_DATE = "2026-12-03T12:00:00.000Z"
+SET_SHA256 = "a" * 64
+
+
+def launcher_snapshot(
+    *, url=SET_URL, role="AXCheckBox", enabled=True, device_title=DEVICE_TITLE
+):
+    elements = [
+        {
+            "index": 0,
+            "depth": 0,
+            "role": "AXWindow",
+            "identity": "set-window-id",
+        },
+        {
+            "index": 1,
+            "parent_index": 0,
+            "depth": 1,
+            "role": "AXGroup",
+            "identifier": "TrackView.Device[0]",
+            "title": device_title,
+            "identity": "first-device-id",
+        },
+        {
+            "index": 2,
+            "parent_index": 1,
+            "depth": 2,
+            "role": role,
+            "description": CONTROL_DESCRIPTION,
+            "enabled": enabled,
+            "identity": "mapper-checkbox-id",
+        },
+    ]
+    return {
+        "format": "codex-devtools-ax-snapshot-v1",
+        "status": "observed",
+        "read_only": True,
+        "target": {
+            "pid": PID,
+            "bundle_identifier": "com.ableton.live",
+            "launch_date": LAUNCH_DATE,
+        },
+        "bounds": {
+            "truncated": False,
+            "windows_truncated": False,
+            "window_count": 1,
+            "windows_observed": 1,
+        },
+        "windows": [
+            {
+                "index": 0,
+                "title": "row3-probe",
+                "identity": "set-window-id",
+                "document": url,
+            }
+        ],
+        "trees": [{"window_index": 0, "elements": elements}],
+    }
+
+
+def paired_snapshot(*, view, focus=True, owner=True, url=SET_URL):
+    return {
+        "format": "codex-devtools-ax-snapshot-v1",
+        "status": "observed",
+        "read_only": True,
+        "observed_at_utc": "2026-12-03T20:00:00.000Z",
+        "target": {
+            "pid": PID,
+            "bundle_identifier": "com.ableton.live",
+            "launch_date": LAUNCH_DATE,
+        },
+        "bounds": {"truncated": False},
+        "trees": [{"elements": [{"depth": 0, "role": "AXWindow"}]}],
+        "paired_observation": {
+            "focused_window": {"same_mapper_cf_equal": focus, "title": MAPPER_TITLE},
+            "focused_element_owner": {"same_mapper_cf_equal": owner},
+            "mapper_window": {"title": MAPPER_TITLE},
+            "set_window": {"identity": "set-id", "document_url": url},
+            "main_view": {
+                "role": "AXGroup",
+                "identifier": view,
+                "identity": f"{view}-accessibility-id",
+            },
+        },
+    }
+
+
+def successful_launcher_receipt(set_path: Path, set_bytes: bytes) -> dict:
+    return {
+        "format": FORMAT,
+        "status": "launched",
+        "read_only": False,
+        "dispatch_count": 1,
+        "action": "AXPress",
+        "set_url": set_path.resolve().as_uri(),
+        "set_sha256": hashlib.sha256(set_bytes).hexdigest(),
+        "target_process": {
+            "pid": PID,
+            "bundle_identifier": "com.ableton.live",
+            "launch_date": LAUNCH_DATE,
+        },
+        "target": {"role": "AXCheckBox", "description": CONTROL_DESCRIPTION},
+        "mapper_window": {"title": MAPPER_TITLE},
+    }
+
+
+def successful_tab_receipt(set_url: str, set_sha256: str) -> dict:
+    def observation():
+        return {
+            "mapper_window": {"title": MAPPER_TITLE},
+            "focused_window": {"same_mapper_cf_equal": True},
+            "focused_element_owner": {"same_mapper_cf_equal": True},
+            "set_window": {"document_url": set_url, "sha256": set_sha256},
+            "main_view": {"role": "AXGroup", "identifier": "SessionView"},
+        }
+
+    return {
+        "format": FORMAT,
+        "status": "paired",
+        "read_only_observation": True,
+        "target": {
+            "pid": PID,
+            "bundle_identifier": "com.ableton.live",
+            "launch_date": LAUNCH_DATE,
+        },
+        "set_sha256": set_sha256,
+        "tab": {
+            "key": "Tab",
+            "count": 1,
+            "destination": "same Live PID",
+            "down_posted": True,
+            "up_posted": True,
+        },
+        "before": observation(),
+        "after": observation(),
+        "focus_preserved": True,
+        "mapper_preserved": True,
+        "mapper_preserved_cf_equal": True,
+        "view_switched": False,
+    }
+
+
+class LiveMapperGestureTests(unittest.TestCase):
+    def test_resolves_enabled_checkbox_under_first_device_in_exact_set(self):
+        result = resolve_launcher_target(
+            launcher_snapshot(), pid=PID, set_url=SET_URL, device_title=DEVICE_TITLE
+        )
+        self.assertEqual(result["set_url"], SET_URL)
+        self.assertEqual(result["device"]["identifier"], "TrackView.Device[0]")
+        self.assertEqual(result["control"]["description"], CONTROL_DESCRIPTION)
+        self.assertTrue(result["control"]["enabled"])
+
+    def test_wrong_document_refuses_before_native_dispatch(self):
+        with (
+            patch(
+                "codex_devtools.live_mapper_gesture.snapshot",
+                return_value=launcher_snapshot(url="file:///tmp/other.als"),
+            ),
+            patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+            self.assertRaisesRegex(ValueError, "exact Set URL"),
+        ):
+            launch_mapper(
+                PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                device_title=DEVICE_TITLE,
+                execute=True,
+            )
+        dispatch.assert_not_called()
+
+    def test_current_main_window_table_refuses_missing_duplicate_and_conflicting_set_records(
+        self,
+    ):
+        missing_document = launcher_snapshot()
+        del missing_document["windows"][0]["document"]
+
+        duplicate_document = launcher_snapshot()
+        duplicate_tree = copy.deepcopy(duplicate_document["trees"][0])
+        duplicate_tree["window_index"] = 1
+        duplicate_tree["elements"][0]["identity"] = "second-set-window-id"
+        duplicate_document["trees"].append(duplicate_tree)
+        duplicate_document["windows"].append(
+            {
+                "index": 1,
+                "title": "duplicate Set window",
+                "identity": "second-set-window-id",
+                "document": SET_URL,
+            }
+        )
+        duplicate_document["bounds"].update(window_count=2, windows_observed=2)
+
+        conflicting_identity = launcher_snapshot()
+        conflicting_identity["windows"][0]["identity"] = "different-window-id"
+
+        incomplete_table = launcher_snapshot()
+        incomplete_table["bounds"]["window_count"] = 2
+
+        missing_tree = launcher_snapshot()
+        missing_tree["trees"][0]["elements"] = []
+
+        for value in (
+            missing_document,
+            duplicate_document,
+            conflicting_identity,
+            incomplete_table,
+            missing_tree,
+        ):
+            with (
+                self.subTest(value=value),
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot", return_value=value
+                ),
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                self.assertRaises(ValueError),
+            ):
+                launch_mapper(
+                    PID,
+                    set_url=SET_URL,
+                    expected_set_sha256=SET_SHA256,
+                    device_title=DEVICE_TITLE,
+                    execute=True,
+                )
+            dispatch.assert_not_called()
+
+    def test_ambiguous_name_refuses_before_native_dispatch(self):
+        value = launcher_snapshot()
+        extra = copy.deepcopy(value["trees"][0]["elements"][2])
+        extra.update(index=3, parent_index=1, identity="duplicate-control")
+        value["trees"][0]["elements"].append(extra)
+        with (
+            patch("codex_devtools.live_mapper_gesture.snapshot", return_value=value),
+            patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+            self.assertRaisesRegex(ValueError, "exactly once"),
+        ):
+            launch_mapper(
+                PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                device_title=DEVICE_TITLE,
+                execute=True,
+            )
+        dispatch.assert_not_called()
+
+    def test_authoring_edit_role_refuses_before_native_dispatch(self):
+        with (
+            patch(
+                "codex_devtools.live_mapper_gesture.snapshot",
+                return_value=launcher_snapshot(role="AXButton"),
+            ),
+            patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+            self.assertRaisesRegex(ValueError, "not an enabled AXCheckBox"),
+        ):
+            launch_mapper(
+                PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                device_title=DEVICE_TITLE,
+                execute=True,
+            )
+        dispatch.assert_not_called()
+
+    def test_max_authoring_process_refuses_before_native_dispatch(self):
+        value = launcher_snapshot()
+        value["target"]["bundle_identifier"] = "com.cycling74.Max"
+        with (
+            patch("codex_devtools.live_mapper_gesture.snapshot", return_value=value),
+            patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+            self.assertRaisesRegex(ValueError, "exact Live PID"),
+        ):
+            launch_mapper(
+                PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                device_title=DEVICE_TITLE,
+                execute=True,
+            )
+        dispatch.assert_not_called()
+
+    def test_wrong_ancestry_or_disabled_checkbox_refuses(self):
+        second_device = launcher_snapshot()
+        second_device["trees"][0]["elements"][1]["identifier"] = "TrackView.Device[1]"
+        for value in (
+            launcher_snapshot(device_title="Different first device"),
+            second_device,
+            launcher_snapshot(enabled=False),
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                resolve_launcher_target(
+                    value, pid=PID, set_url=SET_URL, device_title=DEVICE_TITLE
+                )
+
+    def test_pair_distinguishes_main_view_switch_while_focus_stays_on_mapper(self):
+        result = resolve_paired_observation(
+            paired_snapshot(view="SessionView"),
+            paired_snapshot(view="ArrangementView"),
+            pid=PID,
+            set_url=SET_URL,
+            mapper_window_title=MAPPER_TITLE,
+        )
+        self.assertEqual(result["format"], FORMAT)
+        self.assertTrue(result["view_switched"])
+        self.assertEqual(result["tab"]["count"], 1)
+        self.assertEqual(
+            result["before"]["focused_window"]["same_mapper_cf_equal"],
+            result["after"]["focused_window"]["same_mapper_cf_equal"],
+        )
+
+    def test_pair_reports_no_switch_for_unchanged_main_view(self):
+        result = resolve_paired_observation(
+            paired_snapshot(view="SessionView"),
+            paired_snapshot(view="SessionView"),
+            pid=PID,
+            set_url=SET_URL,
+            mapper_window_title=MAPPER_TITLE,
+        )
+        self.assertFalse(result["view_switched"])
+
+    def test_pair_refuses_when_focused_element_is_owned_by_the_set(self):
+        with self.assertRaisesRegex(ValueError, "not owned by the exact mapper"):
+            resolve_paired_observation(
+                paired_snapshot(view="SessionView", owner=False),
+                paired_snapshot(view="SessionView", owner=False),
+                pid=PID,
+                set_url=SET_URL,
+                mapper_window_title=MAPPER_TITLE,
+            )
+
+    def test_pair_refuses_when_focused_element_owner_is_unreadable(self):
+        before = paired_snapshot(view="SessionView")
+        del before["paired_observation"]["focused_element_owner"]
+        with self.assertRaisesRegex(ValueError, "not owned by the exact mapper"):
+            resolve_paired_observation(
+                before,
+                paired_snapshot(view="SessionView"),
+                pid=PID,
+                set_url=SET_URL,
+                mapper_window_title=MAPPER_TITLE,
+            )
+
+    def test_pair_refuses_process_generation_drift(self):
+        after = paired_snapshot(view="SessionView")
+        after["target"]["launch_date"] = "2026-12-03T12:00:01.000Z"
+        with self.assertRaisesRegex(ValueError, "process generation changed"):
+            resolve_paired_observation(
+                paired_snapshot(view="SessionView"),
+                after,
+                pid=PID,
+                set_url=SET_URL,
+                mapper_window_title=MAPPER_TITLE,
+            )
+
+    def test_actual_launcher_caller_accepts_unsupported_number_receipt(self):
+        receipt = {
+            "format": FORMAT,
+            "status": "launched",
+            "read_only": False,
+            "dispatch_count": 1,
+            "action": "AXPress",
+            "set_url": SET_URL,
+            "set_sha256": SET_SHA256,
+            "target_process": {
+                "pid": PID,
+                "bundle_identifier": "com.ableton.live",
+                "launch_date": LAUNCH_DATE,
+            },
+            "target": {"role": "AXCheckBox", "description": CONTROL_DESCRIPTION},
+            "mapper_window": {
+                "title": MAPPER_TITLE,
+                "window_number": {"status": "unsupported"},
+            },
+        }
+        with (
+            patch(
+                "codex_devtools.live_mapper_gesture.snapshot",
+                return_value=launcher_snapshot(),
+            ),
+            patch(
+                "codex_devtools.live_mapper_gesture._run_native", return_value=receipt
+            ) as dispatch,
+        ):
+            result = launch_mapper(
+                PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                device_title=DEVICE_TITLE,
+                execute=True,
+            )
+        self.assertEqual(
+            result["mapper_window"]["window_number"]["status"], "unsupported"
+        )
+        self.assertIn("--process-launch-date", dispatch.call_args.args[0])
+        self.assertIn(LAUNCH_DATE, dispatch.call_args.args[0])
+
+    def test_swift_identity_and_owner_gates_precede_tab_dispatch(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("CFEqual(lhs as CFTypeRef, rhs as CFTypeRef)", source)
+        self.assertIn("equal($0, candidate)", source)
+        self.assertIn(
+            "raw.allSatisfy({ role($0) == (kAXWindowRole as String) })", source
+        )
+        self.assertIn("matches.count == 1", source)
+        self.assertIn(
+            "windowsBefore.contains(where: { text($0, kAXTitleAttribute as String) == mapperWindowTitle })",
+            source,
+        )
+        self.assertIn("newWindows.count == 1", source)
+        self.assertIn("uniqueNewMapper(before: windowsBefore", source)
+        self.assertIn(
+            'if result == .attributeUnsupported { return ["status": "unsupported"] }',
+            source,
+        )
+        self.assertNotIn("windowsBefore.contains(number)", source)
+        owner_gate = source.index(
+            "focused UI element is not owned by the exact mapper window"
+        )
+        tab_dispatch = source.index("keyDown.postToPid(options.pid)")
+        self.assertLess(owner_gate, tab_dispatch)
+        self.assertNotIn("CFHash(focus)", source)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "AppKit identity contract requires macOS",
+    )
+    def test_swift_shared_identity_predicates_with_colliding_hashes(self):
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        )
+        result = subprocess.run(
+            ["/usr/bin/swift", str(script), "--identity-contract-test"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["status"], "passed")
+        self.assertEqual(receipt["cases"], 12)
+        self.assertTrue(receipt["cfhash_equal_cfequal_distinct"])
+        self.assertTrue(receipt["same_title_replacement_refused"])
+        self.assertEqual(receipt["native_ax_calls"], 0)
+
+    def test_native_tab_receipt_allows_distinguishing_view_change(self):
+        def observation(view):
+            return {
+                "mapper_window": {"title": MAPPER_TITLE},
+                "focused_window": {"same_mapper_cf_equal": True, "title": MAPPER_TITLE},
+                "focused_element_owner": {"same_mapper_cf_equal": True},
+                "set_window": {
+                    "identity": "set",
+                    "document_url": SET_URL,
+                    "sha256": SET_SHA256,
+                },
+                "main_view": {"role": "AXGroup", "identifier": view, "identity": view},
+            }
+
+        receipt = {
+            "format": FORMAT,
+            "status": "paired",
+            "read_only_observation": True,
+            "target": {
+                "pid": PID,
+                "bundle_identifier": "com.ableton.live",
+                "launch_date": LAUNCH_DATE,
+            },
+            "set_sha256": SET_SHA256,
+            "tab": {
+                "key": "Tab",
+                "count": 1,
+                "destination": "same Live PID",
+                "down_posted": True,
+                "up_posted": True,
+            },
+            "before": observation("SessionView"),
+            "after": observation("ArrangementView"),
+            "focus_preserved": True,
+            "mapper_preserved": True,
+            "mapper_preserved_cf_equal": True,
+            "view_switched": True,
+        }
+        self.assertIs(
+            validate_tab_receipt(
+                receipt,
+                pid=PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                mapper_window_title=MAPPER_TITLE,
+                process_launch_date=LAUNCH_DATE,
+            ),
+            receipt,
+        )
+        legacy_shape = dict(receipt)
+        legacy_shape.pop("mapper_preserved_cf_equal")
+        with self.assertRaisesRegex(ValueError, "requested Live PID"):
+            validate_tab_receipt(
+                legacy_shape,
+                pid=PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                mapper_window_title=MAPPER_TITLE,
+                process_launch_date=LAUNCH_DATE,
+            )
+
+    def test_native_tab_receipt_rejects_focus_identity_contradicting_flag(self):
+        def observation(view, focus=True):
+            return {
+                "mapper_window": {"title": MAPPER_TITLE},
+                "focused_window": {
+                    "same_mapper_cf_equal": focus,
+                    "title": MAPPER_TITLE,
+                },
+                "focused_element_owner": {"same_mapper_cf_equal": focus},
+                "set_window": {
+                    "identity": "set",
+                    "document_url": SET_URL,
+                    "sha256": SET_SHA256,
+                },
+                "main_view": {"role": "AXGroup", "identifier": view, "identity": view},
+            }
+
+        receipt = {
+            "format": FORMAT,
+            "status": "paired",
+            "read_only_observation": True,
+            "target": {
+                "pid": PID,
+                "bundle_identifier": "com.ableton.live",
+                "launch_date": LAUNCH_DATE,
+            },
+            "set_sha256": SET_SHA256,
+            "tab": {
+                "key": "Tab",
+                "count": 1,
+                "destination": "same Live PID",
+                "down_posted": True,
+                "up_posted": True,
+            },
+            "before": observation("SessionView"),
+            "after": observation("ArrangementView", focus="another-window"),
+            "focus_preserved": True,
+            "mapper_preserved": True,
+            "mapper_preserved_cf_equal": True,
+            "view_switched": True,
+        }
+        cases = (
+            (
+                "after focus contradicts flag",
+                receipt,
+                "focus_preserved flag contradicts",
+            ),
+            (
+                "both focus IDs miss mapper",
+                {
+                    **receipt,
+                    "before": observation("SessionView", focus="another-window"),
+                    "after": observation("ArrangementView", focus="another-window"),
+                },
+                "pre-gesture focused window is not CFEqual",
+            ),
+        )
+        for label, contradictory, message in cases:
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
+                validate_tab_receipt(
+                    contradictory,
+                    pid=PID,
+                    set_url=SET_URL,
+                    expected_set_sha256=SET_SHA256,
+                    mapper_window_title=MAPPER_TITLE,
+                    process_launch_date=LAUNCH_DATE,
+                )
+
+    def test_launcher_receipt_carries_exact_press_and_new_mapper_id(self):
+        receipt = {
+            "format": FORMAT,
+            "status": "launched",
+            "read_only": False,
+            "dispatch_count": 1,
+            "action": "AXPress",
+            "set_url": SET_URL,
+            "set_sha256": SET_SHA256,
+            "target_process": {
+                "pid": PID,
+                "bundle_identifier": "com.ableton.live",
+                "launch_date": LAUNCH_DATE,
+            },
+            "target": {"role": "AXCheckBox", "description": CONTROL_DESCRIPTION},
+            "mapper_window": {"title": MAPPER_TITLE},
+        }
+        self.assertIs(
+            validate_launcher_receipt(
+                receipt,
+                pid=PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                process_launch_date=LAUNCH_DATE,
+            ),
+            receipt,
+        )
+
+    def test_same_title_distinct_handle_receipt_reports_replacement(self):
+        def observation(view):
+            return {
+                "mapper_window": {"title": MAPPER_TITLE},
+                "focused_window": {"same_mapper_cf_equal": True},
+                "focused_element_owner": {"same_mapper_cf_equal": True},
+                "set_window": {
+                    "document_url": SET_URL,
+                    "sha256": SET_SHA256,
+                },
+                "main_view": {"role": "AXGroup", "identifier": view},
+            }
+
+        receipt = {
+            "format": FORMAT,
+            "status": "focus_changed",
+            "read_only_observation": True,
+            "target": {
+                "pid": PID,
+                "bundle_identifier": "com.ableton.live",
+                "launch_date": LAUNCH_DATE,
+            },
+            "set_sha256": SET_SHA256,
+            "tab": {
+                "key": "Tab",
+                "count": 1,
+                "destination": "same Live PID",
+                "down_posted": True,
+                "up_posted": True,
+            },
+            "before": observation("SessionView"),
+            "after": observation("SessionView"),
+            "focus_preserved": False,
+            "mapper_preserved": False,
+            "mapper_preserved_cf_equal": False,
+            "view_switched": False,
+        }
+        self.assertIs(
+            validate_tab_receipt(
+                receipt,
+                pid=PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                mapper_window_title=MAPPER_TITLE,
+                process_launch_date=LAUNCH_DATE,
+            ),
+            receipt,
+        )
+
+    def test_v1_receipt_marker_is_rejected_after_v2_schema_change(self):
+        receipt = {
+            "format": "codex-devtools-live-mapper-gesture-v1",
+            "status": "launched",
+            "read_only": False,
+            "dispatch_count": 1,
+            "action": "AXPress",
+            "set_url": SET_URL,
+            "set_sha256": SET_SHA256,
+            "target_process": {
+                "pid": PID,
+                "bundle_identifier": "com.ableton.live",
+                "launch_date": LAUNCH_DATE,
+            },
+            "target": {"role": "AXCheckBox", "description": CONTROL_DESCRIPTION},
+            "mapper_window": {"title": MAPPER_TITLE},
+        }
+        with self.assertRaisesRegex(ValueError, "does not bind one AXPress"):
+            validate_launcher_receipt(
+                receipt,
+                pid=PID,
+                set_url=SET_URL,
+                expected_set_sha256=SET_SHA256,
+                process_launch_date=LAUNCH_DATE,
+            )
+
+    def test_native_tab_source_posts_one_tab_after_pre_observation_without_activation(
+        self,
+    ):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        ).read_text(encoding="utf-8")
+        before = source.index("let beforeObservation = try observation(options)")
+        tab_down = source.index("keyDown.postToPid(options.pid)")
+        tab_up = source.index("keyUp.postToPid(options.pid)")
+        after = source.index(
+            "afterObservation = try observation(options, requireMapperFocus: false)"
+        )
+        mapper_compare = source.index(
+            "mapperHandlePreserved(before: beforeObservation.mapper, after: afterObservation.mapper)"
+        )
+        self.assertLess(before, tab_down)
+        self.assertLess(tab_down, tab_up)
+        self.assertLess(tab_up, after)
+        self.assertLess(after, mapper_compare)
+        self.assertNotIn(".activate()", source)
+        self.assertNotIn("AXRaise", source)
+
+    def test_snapshot_reader_exposes_set_document_in_window_table(self):
+        source = (
+            Path(__file__).resolve().parents[1] / "codex_devtools/ax_snapshot.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn('windowRecord["document"] = bounded', source)
+        self.assertIn("axValue(window, kAXDocumentAttribute as String)", source)
+
+    def test_cli_rejects_set_hash_mismatch_before_snapshot_or_native_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_path.write_bytes(b"a different Set")
+            error = io.StringIO()
+            with (
+                patch("codex_devtools.live_mapper_gesture.snapshot") as read,
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                patch("sys.stderr", error),
+            ):
+                result = main(
+                    [
+                        "ax",
+                        "live-mapper",
+                        "--pid",
+                        str(PID),
+                        "--set",
+                        str(set_path),
+                        "--set-sha256",
+                        SET_SHA256,
+                        "--device-title",
+                        DEVICE_TITLE,
+                        "--execute",
+                    ]
+                )
+            self.assertEqual(result, 2)
+            self.assertIn("differ from the expected SHA-256", error.getvalue())
+            read.assert_not_called()
+            dispatch.assert_not_called()
+
+    def test_pair_rejects_focus_change_or_wrong_document(self):
+        cases = (
+            paired_snapshot(view="SessionView", focus="other-window"),
+            paired_snapshot(view="SessionView", url="file:///tmp/wrong.als"),
+        )
+        for after in cases:
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                resolve_paired_observation(
+                    paired_snapshot(view="SessionView"),
+                    after,
+                    pid=PID,
+                    set_url=SET_URL,
+                    mapper_window_title=MAPPER_TITLE,
+                )
+
+    def test_cli_uses_current_main_window_table_shape_and_defaults_to_preflight(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_path.touch()
+            with (
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot",
+                    return_value=launcher_snapshot(url=set_path.resolve().as_uri()),
+                ),
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "ax",
+                            "live-mapper",
+                            "--pid",
+                            str(PID),
+                            "--set",
+                            str(set_path),
+                            "--set-sha256",
+                            hashlib.sha256(b"").hexdigest(),
+                            "--device-title",
+                            DEVICE_TITLE,
+                        ]
+                    ),
+                    0,
+                )
+        self.assertEqual(json.loads(output.getvalue())["dispatch_count"], 0)
+        dispatch.assert_not_called()
+
+    def test_cli_tab_carries_pins_from_successful_launcher_receipt(self):
+        set_bytes = b"exact selected Set bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_path.write_bytes(set_bytes)
+            receipt_path = Path(directory) / "launcher-receipt.json"
+            launch = successful_launcher_receipt(set_path, set_bytes)
+            receipt_path.write_text(json.dumps(launch), encoding="utf-8")
+            output = io.StringIO()
+            native_receipt = successful_tab_receipt(
+                set_path.resolve().as_uri(), launch["set_sha256"]
+            )
+            with (
+                patch(
+                    "codex_devtools.live_mapper_gesture._run_native",
+                    return_value=native_receipt,
+                ) as dispatch,
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "ax",
+                            "live-mapper-tab",
+                            "--set",
+                            str(set_path),
+                            "--launcher-receipt",
+                            str(receipt_path),
+                            "--execute",
+                        ]
+                    ),
+                    0,
+                )
+            argv = dispatch.call_args.args[0]
+            for expected in (
+                str(PID),
+                set_path.resolve().as_uri(),
+                launch["set_sha256"],
+                LAUNCH_DATE,
+                MAPPER_TITLE,
+            ):
+                self.assertIn(expected, argv)
+            self.assertEqual(json.loads(output.getvalue())["status"], "paired")
+
+    def test_cli_tab_manual_pin_form_remains_supported(self):
+        set_bytes = b"exact selected Set bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_path.write_bytes(set_bytes)
+            output = io.StringIO()
+            native_receipt = successful_tab_receipt(
+                set_path.resolve().as_uri(), hashlib.sha256(set_bytes).hexdigest()
+            )
+            with (
+                patch(
+                    "codex_devtools.live_mapper_gesture._run_native",
+                    return_value=native_receipt,
+                ) as dispatch,
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "ax",
+                            "live-mapper-tab",
+                            "--pid",
+                            str(PID),
+                            "--set",
+                            str(set_path),
+                            "--set-sha256",
+                            hashlib.sha256(set_bytes).hexdigest(),
+                            "--mapper-window-title",
+                            MAPPER_TITLE,
+                            "--process-launch-date",
+                            LAUNCH_DATE,
+                            "--execute",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn(LAUNCH_DATE, dispatch.call_args.args[0])
+            self.assertEqual(json.loads(output.getvalue())["status"], "paired")
+
+    def test_cli_tab_receipt_mismatches_and_malformed_inputs_refuse_before_native(
+        self,
+    ):
+        set_bytes = b"exact selected Set bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            set_path = root / "row3-probe.als"
+            set_path.write_bytes(set_bytes)
+            receipt_path = root / "launcher-receipt.json"
+            base_receipt = successful_launcher_receipt(set_path, set_bytes)
+            cases = []
+
+            for label, field, value in (
+                ("schema", "format", "codex-devtools-live-mapper-gesture-v1"),
+                ("uncertain launch", "status", "outcome_unknown"),
+                ("wrong PID type", "pid", str(PID)),
+                ("missing generation", "launch_date", ""),
+                ("wrong Set hash", "set_sha256", "b" * 64),
+            ):
+                receipt = copy.deepcopy(base_receipt)
+                if field in {"pid", "launch_date"}:
+                    receipt["target_process"][field] = value
+                else:
+                    receipt[field] = value
+                cases.append((label, set_path, receipt, []))
+
+            other_set = root / "another-set.als"
+            other_set.write_bytes(set_bytes)
+            cases.append(("different Set URL", other_set, base_receipt, []))
+            missing_mapper = copy.deepcopy(base_receipt)
+            missing_mapper.pop("mapper_window")
+            cases.append(("missing mapper", set_path, missing_mapper, []))
+            cases.append(("non-object receipt", set_path, "not a receipt object", []))
+            for label, override in (
+                ("manual PID", ["--pid", str(PID + 1)]),
+                ("manual Set hash", ["--set-sha256", "c" * 64]),
+                ("manual launch date", ["--process-launch-date", "other"]),
+                ("manual mapper title", ["--mapper-window-title", "other"]),
+            ):
+                complete = [
+                    "--pid",
+                    str(PID),
+                    "--set-sha256",
+                    base_receipt["set_sha256"],
+                    "--process-launch-date",
+                    LAUNCH_DATE,
+                    "--mapper-window-title",
+                    MAPPER_TITLE,
+                ]
+                complete[complete.index(override[0]) + 1] = override[1]
+                cases.append((label, set_path, base_receipt, complete))
+
+            for label, selected_set, receipt, overrides in cases:
+                with self.subTest(case=label):
+                    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                    error = io.StringIO()
+                    args = [
+                        "ax",
+                        "live-mapper-tab",
+                        "--set",
+                        str(selected_set),
+                        "--launcher-receipt",
+                        str(receipt_path),
+                        *overrides,
+                        "--execute",
+                    ]
+                    with (
+                        patch(
+                            "codex_devtools.live_mapper_gesture._run_native"
+                        ) as dispatch,
+                        patch("sys.stderr", error),
+                    ):
+                        self.assertEqual(main(args), 2)
+                    self.assertIn("error:", error.getvalue())
+                    dispatch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
