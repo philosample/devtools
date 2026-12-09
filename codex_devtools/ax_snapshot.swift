@@ -165,6 +165,8 @@ func elementRecord(_ element: AXUIElement, index: Int, parent: Int?, depth: Int)
 struct ChildrenRead<Element> {
     let elements: [Element]
     let error: Int32?
+    let countError: Int32?
+    let count: Int?
     let state: String
     let unverified: Bool
     let truncated: Bool
@@ -173,18 +175,30 @@ struct ChildrenRead<Element> {
 func decodeChildren<Element>(
     value: Any?,
     error: Int32?,
+    countError: Int32? = nil,
+    count: Int? = nil,
     decodeArray: (Any) -> [Element]?
 ) -> ChildrenRead<Element> {
     if let error {
         if error == AXError.noValue.rawValue {
-            return ChildrenRead(elements: [], error: error, state: "no_value", unverified: true, truncated: false)
+            if countError == AXError.success.rawValue && count == 0 {
+                return ChildrenRead(elements: [], error: error, countError: countError,
+                                    count: count, state: "counted_empty",
+                                    unverified: false, truncated: false)
+            }
+            return ChildrenRead(elements: [], error: error, countError: countError,
+                                count: count, state: "no_value",
+                                unverified: true, truncated: false)
         }
-        return ChildrenRead(elements: [], error: error, state: "error", unverified: true, truncated: true)
+        return ChildrenRead(elements: [], error: error, countError: nil, count: nil,
+                            state: "error", unverified: true, truncated: true)
     }
     guard let value, let elements = decodeArray(value) else {
-        return ChildrenRead(elements: [], error: -1, state: "malformed", unverified: true, truncated: true)
+        return ChildrenRead(elements: [], error: -1, countError: nil, count: nil,
+                            state: "malformed", unverified: true, truncated: true)
     }
-    return ChildrenRead(elements: elements, error: nil, state: "array", unverified: false, truncated: false)
+    return ChildrenRead(elements: elements, error: nil, countError: nil, count: nil,
+                        state: "array", unverified: false, truncated: false)
 }
 
 struct AXElementReferenceRead<Element> {
@@ -308,6 +322,8 @@ func applyChildrenRead<Element>(
 ) -> [Element] {
     record["children_state"] = result.state
     if let error = result.error { record["children_error"] = error }
+    if let error = result.countError { record["children_count_error"] = error }
+    if let count = result.count { record["children_count"] = count }
     if result.truncated { truncated = true }
     if result.unverified { childrenUnverified = true }
     if depth >= maxDepth && !result.elements.isEmpty {
@@ -319,6 +335,18 @@ func applyChildrenRead<Element>(
 
 func children(_ element: AXUIElement) -> ChildrenRead<AXUIElement> {
     let (value, error) = axValue(element, kAXChildrenAttribute as String)
+    if error == AXError.noValue.rawValue {
+        var count: CFIndex = 0
+        let countError = AXUIElementGetAttributeValueCount(
+            element, kAXChildrenAttribute as CFString, &count
+        )
+        return decodeChildren(
+            value: value,
+            error: error,
+            countError: countError.rawValue,
+            count: countError == .success ? Int(count) : nil
+        ) { $0 as? [AXUIElement] }
+    }
     return decodeChildren(value: value, error: error) { $0 as? [AXUIElement] }
 }
 

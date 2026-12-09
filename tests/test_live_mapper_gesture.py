@@ -71,6 +71,7 @@ def launcher_snapshot(
         },
         "bounds": {
             "truncated": False,
+            "children_unverified": False,
             "windows_truncated": False,
             "window_count": 1,
             "windows_observed": 1,
@@ -178,6 +179,44 @@ class LiveMapperGestureTests(unittest.TestCase):
         self.assertEqual(result["device"]["identifier"], "TrackView.Device[0]")
         self.assertEqual(result["control"]["description"], CONTROL_DESCRIPTION)
         self.assertTrue(result["control"]["enabled"])
+
+    def test_actual_launcher_refuses_missing_or_unverified_children_before_native(self):
+        for children_unverified in (True, None):
+            value = launcher_snapshot()
+            if children_unverified is None:
+                value["bounds"].pop("children_unverified")
+            else:
+                value["bounds"]["children_unverified"] = children_unverified
+            with (
+                self.subTest(children_unverified=children_unverified),
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot", return_value=value
+                ),
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                self.assertRaisesRegex(ValueError, "children must be verified"),
+            ):
+                launch_mapper(
+                    PID,
+                    set_url=SET_URL,
+                    expected_set_sha256=SET_SHA256,
+                    device_title=DEVICE_TITLE,
+                    execute=True,
+                )
+            dispatch.assert_not_called()
+
+    def test_paired_observation_does_not_require_launcher_tree_completeness(self):
+        before = paired_snapshot(view="SessionView")
+        after = paired_snapshot(view="ArrangementView")
+        before["bounds"]["children_unverified"] = True
+        after["bounds"]["children_unverified"] = True
+        result = resolve_paired_observation(
+            before,
+            after,
+            pid=PID,
+            set_url=SET_URL,
+            mapper_window_title=MAPPER_TITLE,
+        )
+        self.assertTrue(result["view_switched"])
 
     def test_wrong_document_refuses_before_native_dispatch(self):
         with (
@@ -448,6 +487,57 @@ class LiveMapperGestureTests(unittest.TestCase):
         tab_dispatch = source.index("keyDown.postToPid(options.pid)")
         self.assertLess(owner_gate, tab_dispatch)
         self.assertNotIn("CFHash(focus)", source)
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_swift_no_value_children_accepts_only_successful_zero_count(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        ).read_text(encoding="utf-8")
+        helper_start = source.index("func noValueChildrenCountProvesEmpty(")
+        helper_end = source.index("\nfunc children(", helper_start)
+        helper = source[helper_start:helper_end]
+        children_start = source.index("func children(")
+        descendants_start = source.index("\nfunc descendants(", children_start)
+        children = source[children_start:descendants_start]
+        descendants = source[
+            descendants_start : source.index("\nfunc setURL(", descendants_start)
+        ]
+        self.assertIn("AXUIElementGetAttributeValueCount(", children)
+        self.assertIn("noValueChildrenCountProvesEmpty(", children)
+        self.assertIn(
+            "seen.contains(where: { sameElement($0, node.element) })", descendants
+        )
+        self.assertIn("for child in try children(node.element)", descendants)
+
+        harness = (
+            "import ApplicationServices\nimport Foundation\n"
+            + helper
+            + """
+precondition(noValueChildrenCountProvesEmpty(countError: AXError.success.rawValue, count: 0))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.success.rawValue, count: 1))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.success.rawValue, count: -1))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.noValue.rawValue, count: 0))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.cannotComplete.rawValue, count: 0))
+print("AXChildren noValue leaf requires successful zero count")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "mapper-counted-leaf.swift"
+            binary_path = Path(directory) / "mapper-counted-leaf"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn("successful zero count", executed.stdout)
 
     @unittest.skipUnless(
         sys.platform == "darwin",

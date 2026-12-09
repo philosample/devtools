@@ -165,12 +165,28 @@ func role(_ element: AXUIElement) -> String? { text(element, kAXRoleAttribute as
 func identifier(_ element: AXUIElement) -> String? { text(element, "AXIdentifier") }
 func sameElement(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { cfHandleEqual(lhs, rhs) }
 func identity(_ element: AXUIElement) -> String { String(CFHash(element)) } // display only; never equality proof
+func noValueChildrenCountProvesEmpty(countError: Int32, count: Int) -> Bool {
+    countError == AXError.success.rawValue && count == 0
+}
+
 func children(_ element: AXUIElement) throws -> [AXUIElement] {
     AXUIElementSetMessagingTimeout(element, 2.0)
     var value: CFTypeRef?
     let result = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
     if result == .success, let elements = value as? [AXUIElement] { return elements }
-    if result == .noValue { return [] }
+    if result == .noValue {
+        var count: CFIndex = 0
+        let countResult = AXUIElementGetAttributeValueCount(
+            element, kAXChildrenAttribute as CFString, &count
+        )
+        guard noValueChildrenCountProvesEmpty(
+            countError: countResult.rawValue,
+            count: Int(count)
+        ) else {
+            throw NSError(domain: "Mapper", code: 19, userInfo: [NSLocalizedDescriptionKey: "AXChildren noValue is unverified (count error \(countResult.rawValue), count \(count)); refusing incomplete mapper ancestry"])
+        }
+        return []
+    }
     throw NSError(domain: "Mapper", code: 19, userInfo: [NSLocalizedDescriptionKey: "cannot fully inspect AX ancestry; child read returned \(result.rawValue)"])
 }
 
