@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -303,6 +303,169 @@ def row5_assessed_transport(set_path, attempt_id):
             "stop": {"outcome": "known"},
         },
     }
+
+
+def invoke_one_case_cli(root, *, profile_name="one-case", external_tamper=None):
+    set_path = root / "one-case.als"
+    set_path.write_bytes(b"synthetic one-case Set identity")
+    capture_path = root / "capture.json"
+    transport_path = root / "transport.json"
+    marker = {
+        "event": "READY",
+        "schema": READY_SCHEMA,
+        "run_id": "synthetic-one-case-run",
+        "source_uid": 7123,
+        "process_id": LISTENER_PID,
+        "connected": True,
+        "clock_id": MONOTONIC_CLOCK_ID,
+        "observed_monotonic_nanoseconds": 10_000_000_000,
+    }
+    capture = row5_assessed_capture(marker)
+    capture["native"]["packets"][1]["observedMonotonicNanoseconds"] = 12_500_000_000
+    capture["native"]["packetCollectionEndedMonotonicNanoseconds"] = 40_000_000_000
+    writers_done = threading.Event()
+    tamper_done = threading.Event()
+    transport_report = None
+
+    def external_actor():
+        if not writers_done.wait(5):
+            return
+        artifact_path = {
+            "capture": capture_path,
+            "transport": transport_path,
+        }[external_tamper]
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        if external_tamper == "capture":
+            payload["native"]["requestedSourceUID"] = 9002
+        else:
+            payload["play_readback"] = "unverified"
+        artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+        tamper_done.set()
+
+    tamper_thread = None
+    if external_tamper is not None:
+        tamper_thread = threading.Thread(target=external_actor, daemon=True)
+        tamper_thread.start()
+
+    def run_transport(_pid, **kwargs):
+        nonlocal transport_report
+        if kwargs.get("action") != "play":
+            return {
+                "status": "observed",
+                "action": "inspect",
+                "read_only": True,
+                "guarded_action_eligible": True,
+                "set_url": set_path.as_uri(),
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "transport": {
+                    "play": 0,
+                    "link": 0,
+                    "arrangement_record": 0,
+                    "session_record": 0,
+                },
+            }
+        transport_report = row5_assessed_transport(set_path, "synthetic-attempt")
+        transport_report.update(
+            {
+                "play_started_at_monotonic_ns": 11_000_000_000,
+                "play_on_observed_monotonic_ns": 11_000_001_000,
+                "stop_pressed_at_monotonic_ns": 13_000_000_000,
+                "stop_off_observed_monotonic_ns": 13_000_001_000,
+                "latest_play_start_monotonic_nanoseconds": 14_000_000_000,
+                "arrangement_start": {
+                    "bars": 1,
+                    "beats": 1,
+                    "subdivisions": 1,
+                    "observed_at_monotonic_ns": 10_900_000_000,
+                },
+            }
+        )
+        kwargs["receipt_path"].write_text(
+            json.dumps(transport_report), encoding="utf-8"
+        )
+        return transport_report
+
+    def capture_source(out, _source_uid, **kwargs):
+        kwargs["on_ready"](marker)
+        out.write_text(json.dumps(capture), encoding="utf-8")
+        writers_done.set()
+        if external_tamper is not None and not tamper_done.wait(5):
+            raise RuntimeError("external one-case artifact mutator did not finish")
+        return capture
+
+    arguments = [
+        "midi",
+        "capture-play",
+        "--profile",
+        profile_name,
+        "--pid",
+        str(PID),
+        "--expected-bundle-id",
+        BUNDLE,
+        "--set",
+        str(set_path),
+        "--expected-output-count",
+        "18",
+        "--source-uid",
+        "7123",
+        "--capture-out",
+        str(capture_path),
+        "--transport-receipt",
+        str(transport_path),
+    ]
+    if profile_name == "one-case-preflight":
+        arguments.extend(
+            [
+                "--expected-source-name",
+                "Mock IAC",
+                "--expected-input-count",
+                "12",
+                "--input-route-name",
+                "Mock Input",
+                "--expected-track-name",
+                "fixture:one-case:seed-anchor",
+                "--expected-output-type",
+                "IAC Driver (Studio Capture)",
+                "--expected-output-channel",
+                "Ch. 10",
+            ]
+        )
+    output = StringIO()
+    with (
+        patch(
+            "codex_devtools.row5_capture_play.platform.system", return_value="Darwin"
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.capture_source",
+            side_effect=capture_source,
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.live_transport_control.run_live_transport",
+            side_effect=run_transport,
+        ),
+        (
+            patch(
+                "codex_devtools.row5_capture_play._preflight_capture_play",
+                return_value={"status": "passed"},
+            )
+            if profile_name == "one-case-preflight"
+            else nullcontext()
+        ),
+        redirect_stdout(output),
+    ):
+        code = main(arguments)
+    return (
+        code,
+        json.loads(output.getvalue()),
+        capture_path,
+        transport_path,
+        capture,
+        transport_report,
+    )
 
 
 def invoke_row5_cli(
@@ -2030,6 +2193,77 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
         self.assertEqual(raised.exception.code, 0)
         self.assertIn("--profile {one-case,one-case-preflight}", help_output.getvalue())
 
+    def test_one_case_cli_requires_receipts_to_match_assessed_objects(self):
+        for profile_name in ("one-case", "one-case-preflight"):
+            for external_tamper in (None, "capture", "transport"):
+                with (
+                    self.subTest(
+                        profile=profile_name, artifact=external_tamper or "unchanged"
+                    ),
+                    tempfile.TemporaryDirectory(dir="/private/tmp") as temporary,
+                ):
+                    (
+                        code,
+                        result,
+                        capture_path,
+                        transport_path,
+                        assessed_capture,
+                        assessed_transport,
+                    ) = invoke_one_case_cli(
+                        Path(temporary),
+                        profile_name=profile_name,
+                        external_tamper=external_tamper,
+                    )
+                    artifacts = result["artifacts"]
+                    self.assertEqual(result["timing"]["status"], "passed")
+                    self.assertEqual(result["profile"]["name"], profile_name)
+                    self.assertEqual(result["profile"]["play_seconds"], 2)
+                    self.assertEqual(result["profile"]["capture_seconds"], 24)
+                    self.assertEqual(result["profile"]["tail_seconds"], 1)
+                    self.assertEqual(result["profile"]["stop_ack_allowance_seconds"], 2)
+                    self.assertTrue(result["timing"]["arrangement_start_required"])
+                    if external_tamper is None:
+                        self.assertEqual(code, 0)
+                        self.assertEqual(result["status"], "captured_and_played")
+                        for name, path, expected in (
+                            ("capture", capture_path, assessed_capture),
+                            ("transport", transport_path, assessed_transport),
+                        ):
+                            self.assertEqual(
+                                artifacts[name]["sha256"],
+                                hashlib.sha256(path.read_bytes()).hexdigest(),
+                            )
+                            self.assertEqual(
+                                json.loads(path.read_text(encoding="utf-8")),
+                                expected,
+                            )
+                    else:
+                        self.assertEqual(code, 1)
+                        self.assertEqual(result["status"], "failed")
+                        self.assertEqual(result["capture"], assessed_capture)
+                        self.assertEqual(
+                            result["transport_outcome"]["transport"],
+                            assessed_transport,
+                        )
+                        self.assertNotIn(external_tamper, artifacts)
+                        other_artifact = (
+                            "transport" if external_tamper == "capture" else "capture"
+                        )
+                        self.assertIn(other_artifact, artifacts)
+                        path = (
+                            capture_path
+                            if external_tamper == "capture"
+                            else transport_path
+                        )
+                        expected = (
+                            assessed_capture
+                            if external_tamper == "capture"
+                            else assessed_transport
+                        )
+                        self.assertNotEqual(
+                            json.loads(path.read_text(encoding="utf-8")), expected
+                        )
+
     def test_preflight_cli_routes_exact_case_track_and_output_expectations(self):
         output = StringIO()
         with (
@@ -2833,7 +3067,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
                         "stop": {"outcome": "known"},
                     },
                 }
-                kwargs["receipt_path"].write_text("offline transport artifact")
+                kwargs["receipt_path"].write_text(json.dumps(report))
                 return report
 
             with (

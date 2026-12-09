@@ -195,6 +195,18 @@ note-release balance only covers complete three-byte channel note messages in
 this captured window; it does not prove a note could not remain active outside
 the window.
 
+All three guarded profiles (`one-case`, `one-case-preflight` and
+`row5-stock-random`) report `captured_and_played` only when both separate receipt
+files are no-follow, nonblocking regular files under the 64 MiB safety cap,
+decode as unambiguous JSON, and match the exact capture and transport objects
+used by the caller's assessment. Each SHA-256 is computed from that same byte
+snapshot. The 64 MiB ceiling is a post-capture fail-closed safety cap; source
+identity and runtime/version metadata have no proven total producer byte bound,
+so a large receipt may be rejected after guarded Play even when capture and
+transport otherwise succeeded. A digest identifies the bytes read during
+assessment and cannot prevent later path changes; rehash saved artifacts before
+later use.
+
 Each new run directory contains the original `.mmon`, `preflight.mmon`, parsed `events.json`/`events.csv`, and `receipt.json`. After MIDI Monitor closes the capture document, the CLI waits up to 30 seconds for a parseable save with a `streamSettings` mapping, a `portInputStream` list, all stream lists disconnected, and bytes unchanged for 0.5 seconds. A still-connected, malformed, unreadable, or changing document fails capture; it is never accepted as a completed capture. The receipt's capture hash is tied to the stable bytes that passed this validation, and a later file change causes failure. The receipt records configured and resolved source settings/IDs, requested interval, buffer size, elapsed time, app version when available, and SHA-256 hashes for the template, AppleScript adapter, native capture, preflight, and exports. Failure receipts hash any partial artifacts that were saved. Output directories and export files are created exclusively; existing paths are refused.
 
 `midi report` always prints the `.mmon` file hash, parser source hash, native document version and event count. Pass `--receipt` for a run-directory receipt to verify the exact capture bytes and path, event count, matching configured/resolved source identities, and either that the saved source settings still match them or that every validated stream list in the saved capture is empty. Receipt status `inconclusive` remains inspectable but causes report exit 1; receipt mismatches and malformed evidence exit 2. Reports without a receipt remain useful for historical captures but cannot prove the capture's source identity. `--expect` requires at least one explicit event-count rule; empty rules are rejected so a vacuous assertion cannot pass. Report exits 1 when an expectation fails. A full buffer produces an inconclusive capture result (exit 1); adapter or configuration failures exit 2. Partial evidence is retained on failure; the test document may remain open. A successful capture is not automatically a passing behavioral test. Use expectations requiring positive event counts when silence is not expected.
