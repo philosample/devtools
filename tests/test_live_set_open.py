@@ -1509,8 +1509,14 @@ class SameProcessSetOpenTests(unittest.TestCase):
                 + """
                 let sourceURL = URL(fileURLWithPath: "/tmp/open-source.als")
                 let destinationURL = URL(fileURLWithPath: "/tmp/open-destination.als")
-                let sourcePin: [String: Any] = ["path": sourceURL.path, "sha256": String(repeating: "a", count: 64), "bytes": 10, "device": "1", "inode": "2", "mtime_seconds": 1, "mtime_nanoseconds": 2, "ctime_seconds": 3, "ctime_nanoseconds": 4]
-                let destinationPin: [String: Any] = ["path": destinationURL.path, "sha256": String(repeating: "b", count: 64), "bytes": 20, "device": "1", "inode": "3", "mtime_seconds": 5, "mtime_nanoseconds": 6, "ctime_seconds": 7, "ctime_nanoseconds": 8]
+                let sourcePin: [String: Any] = ["path": sourceURL.path, "sha256": String(repeating: "a", count: 64), "bytes": NSNumber(value: Int64(10)), "device": "1", "inode": "2", "mtime_seconds": NSNumber(value: Int64(1)), "mtime_nanoseconds": NSNumber(value: Int64(2)), "ctime_seconds": NSNumber(value: Int64(3)), "ctime_nanoseconds": NSNumber(value: Int64(4))]
+                let destinationPin: [String: Any] = ["path": destinationURL.path, "sha256": String(repeating: "b", count: 64), "bytes": NSNumber(value: Int64(20)), "device": "1", "inode": "3", "mtime_seconds": NSNumber(value: Int64(5)), "mtime_nanoseconds": NSNumber(value: Int64(6)), "ctime_seconds": NSNumber(value: Int64(7)), "ctime_nanoseconds": NSNumber(value: Int64(8))]
+                func jsonRoundTrip(_ pin: [String: Any]) -> [String: Any] {
+                    let data = try! JSONSerialization.data(withJSONObject: pin, options: [.sortedKeys])
+                    return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+                }
+                precondition(samePin(sourcePin, jsonRoundTrip(sourcePin)), "source pin must match JSONSerialization representation")
+                precondition(samePin(destinationPin, jsonRoundTrip(destinationPin)), "destination pin must match JSONSerialization representation")
                 let options = Options()
                 final class State {
                     var openCalls = 0
