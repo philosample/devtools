@@ -14,8 +14,19 @@ The PID is required and is echoed with the running process name and bundle ID.
 The optional window filter is an exact title and must match one window. The
 JSON contains the timestamp, every reported window title, and a breadth-first
 tree for the selected window(s). Each tree record includes role, subrole, title,
-description, identifier, help, scalar value, enabled state, depth and parent
-index where available. The top-level `windows` inventory also includes each
+description, identifier, help, scalar value, enabled state, `AXFocused` state,
+depth and parent index where available. `focused: true` is the AX attribute read
+on that tree node; for a uniquely selected exact mapper-window tree it exposes
+which descendant Live reports as focused within that window. It is a passive
+AX observation and does not establish that a keyboard event caused focus, that
+the separate app-global `AXFocusedUIElement` belongs to the same window, or
+that keyboard traversal is qualified. Unsupported/no-value/read errors remain
+visible as a typed `focused_state` plus the raw `attribute_errors.focused` AX
+code. A successful nil or AX no-value result is `absent`; unsupported is
+`unsupported`; other read failures are `error`; malformed non-CFBoolean values
+are `unknown_type` with error `-1`. Only CFBoolean values produce `focused:
+true` or `false`; numeric 0/1 is not coerced. The top-level
+`windows` inventory also includes each
 window's `AXDocument` value when exposed, so a caller can bind an observation
 to an exact open Set path. Missing or failed document reads are recorded and
 must not be guessed from a window title. Attribute-specific AX errors are
@@ -24,6 +35,23 @@ UTF-8 bytes; windows are capped at 64, element count defaults to 500 (hard
 maximum 2048), and tree depth defaults to 10 (hard maximum 32). The
 `bounds.windows_truncated` and `bounds.truncated` fields signal when either cap
 omitted windows or reachable descendants.
+When an exact-title match falls outside the 64-window inventory, the command
+refuses instead of returning a tree without the corresponding window metadata
+and `AXDocument` pin.
+
+For a passive mapper-local focus observation, the ordinary snapshot caller can
+select the exact floating mapper window and read its bounded tree:
+
+```sh
+python3 -m codex_devtools ax snapshot --pid "$LIVE_PID" \
+  --window-title "[tr1000_expression_editor]" --max-elements 2048 --max-depth 32
+```
+
+Within that selected mapper tree, `focused: true` is the AXFocused descendant
+reported for that node; inspect `attribute_errors.focused` and both truncation
+flags before interpreting missing results. This snapshot does not send a key,
+prove a traversal step, or reconcile the app-global focused element with the
+mapper-local tree. Compare it with any app-global owner evidence separately.
 
 The versioned top-level shape is:
 
@@ -42,15 +70,21 @@ The versioned top-level shape is:
   "windows": [{"index": 0, "title": "Settings", "document": "file:///.../selected.als"}],
   "trees": [{"window_index": 0, "elements": [
     {"index": 0, "depth": 0, "role": "window", "title": "Settings",
-     "description": "...", "value": false, "enabled": true}
+     "description": "...", "value": false, "enabled": true,
+     "focused": false, "focused_state": "false"}
   ]}]
 }
 ```
 
-Optional AX attributes are omitted when unavailable. AX errors appear under
-`attribute_errors` or `children_error`; strings omitted from the example can be
-truncated and are named in `truncated_attributes`. Element indexes are local to
+Optional AX attributes are omitted when unavailable. `focused_state` is always
+present for a read of `AXFocused`, including `absent`, `unsupported`, `error`,
+or `unknown_type`; exact AX errors appear under `attribute_errors`. Other AX
+errors appear under `attribute_errors` or `children_error`; strings omitted from
+the example can be truncated and are named in `truncated_attributes`. Element indexes are local to
 the one snapshot, with parent references expressed as `parent_index`.
+If the focused attribute is unavailable or unsupported, the node has no
+`focused` boolean, its `focused_state` distinguishes the condition, and any AX
+error code is preserved in `attribute_errors`.
 For `AXChildren`, `kAXErrorNoValue` is retained as `children_error` metadata and
 treated as a leaf. Other child-read errors leave the tree marked truncated.
 
