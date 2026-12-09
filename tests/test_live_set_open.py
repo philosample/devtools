@@ -17,6 +17,7 @@ from codex_devtools.cli import main
 from codex_devtools.live_set_open import (
     ACTION_NAMES,
     FORMAT,
+    OPEN_OBSERVATIONS,
     _backup,
     _read_set,
     run_set_open,
@@ -113,6 +114,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
             self.report(save=True), save_owned_source=True, backup_root=self.backup_root
         )
         self.assertEqual(report["status"], "ready")
+        self.assertNotIn("open_observation", report)
         self.assertEqual(self.source.read_bytes(), before)
         self.assertEqual(list(self.backup_root.iterdir()), [])
         command = self.runner.call_args.args[0]
@@ -124,6 +126,7 @@ class SameProcessSetOpenTests(unittest.TestCase):
     def test_open_without_save_requires_same_pid_and_never_authorizes_save(self):
         result = self.call(self.report(execute=True), execute=True)
         self.assertEqual(result["status"], "opened")
+        self.assertNotIn("open_observation", result)
         self.assertIsNone(result["source_backup"])
         self.assertNotIn("--save-owned-source", self.runner.call_args.args[0])
         self.assertEqual(result["actions"]["save"], "not_attempted")
@@ -332,6 +335,63 @@ class SameProcessSetOpenTests(unittest.TestCase):
             result = run_set_open(PID, **self.options(execute=True))
         self.assertEqual(result["phase"], "native-receipt")
         self.assertEqual(native.call_count, 1)
+
+    def test_open_refusal_observation_is_bounded_and_public_caller_never_retries(self):
+        observations = tuple(sorted(OPEN_OBSERVATIONS))
+        for observation in observations:
+            with self.subTest(observation=observation):
+                report = self.report(execute=True)
+                report.update(
+                    status="stopped",
+                    phase="verify-opened-existing-set",
+                    error="existing-Set open outcome unknown",
+                    manual_inspection_required=True,
+                    open_observation=observation,
+                )
+                report["actions"]["open"] = "outcome_unknown"
+                result = self.call(report, execute=True)
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual(result["open_observation"], observation)
+                self.assertEqual(result["actions"]["open"], "outcome_unknown")
+                self.assertTrue(result["manual_inspection_required"])
+                self.assertEqual(self.runner.call_count, 1)
+
+    def test_open_refusal_rejects_unbounded_or_misplaced_diagnostic(self):
+        for observation, phase in (
+            (
+                "destination_url_not_observed" + "x" * 100_000,
+                "verify-opened-existing-set",
+            ),
+            ("destination_url_not_observed", "open-existing"),
+            ({"url": self.destination.as_uri()}, "verify-opened-existing-set"),
+        ):
+            with self.subTest(phase=phase, value_type=type(observation).__name__):
+                report = self.report(execute=True)
+                report.update(
+                    status="stopped",
+                    phase=phase,
+                    error="existing-Set open outcome unknown",
+                    manual_inspection_required=True,
+                    open_observation=observation,
+                )
+                report["actions"]["open"] = "outcome_unknown"
+                result = self.call(report, execute=True)
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual(result["phase"], "native-receipt")
+                self.assertEqual(result["actions"]["open"], "outcome_unknown")
+                self.assertEqual(self.runner.call_count, 1)
+
+    def test_open_refusal_diagnostic_is_optional_in_legacy_original_receipt(self):
+        from codex_devtools.live_set_open import _validate_original_unknown_open
+
+        common, _, _, _, _ = self._cancel_receipts()
+        receipt = json.loads(common["original_open_receipt"].read_text())
+        _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
+        receipt["open_observation"] = "destination_url_not_observed"
+        _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
+        receipt["open_observation"] = "file:///unrelated/window.als"
+        with self.assertRaises(ValueError):
+            _validate_original_unknown_open(receipt, pid=PID, bundle=BUNDLE)
 
     def test_cli_is_explicit_and_uses_the_shared_swift_mode(self):
         args = [
@@ -1163,6 +1223,46 @@ class SameProcessSetOpenTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("exact Save Changes signature passed", result.stdout)
 
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler")
+    def test_swift_open_document_observation_classifier(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_set_lifecycle.swift"
+        ).read_text()
+        start = source.index("func openDocumentObservation(")
+        end = source.index("\nfunc lexicalPath(", start)
+        focus_start = source.index("func openFocusObservation(")
+        focus_end = source.index("\nfunc focusedWindowObservation(", focus_start)
+        function = source[start:end] + "\n" + source[focus_start:focus_end]
+        with tempfile.TemporaryDirectory() as temp:
+            program = Path(temp) / "open-observation.swift"
+            executable = Path(temp) / "open-observation"
+            program.write_text(
+                function
+                + """
+                precondition(openDocumentObservation(hasReadableDocument: false, destinationMatchCount: 0) == "document_unavailable")
+                precondition(openDocumentObservation(hasReadableDocument: true, destinationMatchCount: 0) == "destination_url_not_observed")
+                precondition(openDocumentObservation(hasReadableDocument: true, destinationMatchCount: 2) == "destination_url_ambiguous")
+                precondition(openDocumentObservation(hasReadableDocument: true, destinationMatchCount: 1) == nil)
+                precondition(openFocusObservation(isAvailable: false, matches: false) == "destination_focus_unavailable")
+                precondition(openFocusObservation(isAvailable: true, matches: false) == "destination_focus_not_focused")
+                precondition(openFocusObservation(isAvailable: true, matches: true) == "destination_focus_focused")
+                print("open observation classifier passed")
+                """
+            )
+            compiled = subprocess.run(
+                ["swiftc", str(program), "-o", str(executable)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run(
+                [str(executable)], check=False, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("open observation classifier passed", result.stdout)
+
     def test_swift_mode_reuses_guards_and_has_only_one_save_and_open(self):
         source = (
             Path(__file__).resolve().parents[1]
@@ -1187,6 +1287,25 @@ class SameProcessSetOpenTests(unittest.TestCase):
         self.assertIn("samePin(beforeOpenSource, expectedSource)", body)
         self.assertIn("sameOpenedDestination(destinationPin, openedDestination)", body)
         self.assertIn("samePin(beforeOpenDestination, destinationPin)", body)
+        self.assertIn("lastOpenObservation = openDocumentObservation(", body)
+        self.assertIn('"destination_url_not_observed"', source)
+        self.assertIn('lastOpenObservation = "document_value_invalid"', body)
+        self.assertIn('"window_list_empty"', source)
+        self.assertIn('"window_list_unavailable"', source)
+        self.assertIn('"destination_url_ambiguous"', source)
+        self.assertIn('lastOpenObservation = "destination_recheck_failed"', body)
+        self.assertIn("focusedWindowObservation(app, window)", body)
+        process_check = source[
+            source.index("func requireOpenObservationProcess(") : source.index(
+                "func focusedWindowIsThrowing(",
+                source.index("func requireOpenObservationProcess("),
+            )
+        ]
+        self.assertIn(
+            "try requireSameProcess(process, options: options)", process_check
+        )
+        self.assertIn("lastOpenObservation = nil", process_check)
+        self.assertIn("throw error", process_check)
         for forbidden in (
             "postChord",
             "postKeyStroke",
@@ -1196,6 +1315,15 @@ class SameProcessSetOpenTests(unittest.TestCase):
             "title(window)",
         ):
             self.assertNotIn(forbidden, body)
+        stopped = source[
+            source.index("func stoppedOpen(") : source.index(
+                "let pausedLifecycleFormat", source.index("func stoppedOpen(")
+            )
+        ]
+        self.assertIn('phase == "verify-opened-existing-set"', stopped)
+        self.assertIn('report["open_observation"] = lastOpenObservation', stopped)
+        self.assertNotIn("absoluteString", stopped)
+        self.assertNotIn('"title"', stopped)
         wait = source[
             source.index("func waitForOwnedSourceSaved(") : source.index(
                 "func runSaveReadinessProbe("

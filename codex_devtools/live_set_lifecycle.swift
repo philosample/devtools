@@ -61,6 +61,7 @@ var saveCopyDeadline: TimeInterval?
 var fileMenuCancelAttempted = false
 var attemptMarkerCreated = false
 var cancelFocusVerified = false
+var lastOpenObservation: String?
 var cancelOriginalReceiptSHA256 = ""
 var cancelSourcePin: [String: Any]?
 var cancelDestinationPin: [String: Any]?
@@ -582,6 +583,23 @@ func windows(_ app: AXUIElement) throws -> [AXUIElement] {
     return list
 }
 
+func windowsForOpenObservation(_ app: AXUIElement) -> ([AXUIElement]?, String?) {
+    do {
+        return (try windows(app), nil)
+    } catch let error as LifecycleFailure where error.message == "target has no readable AX windows" {
+        return (nil, "window_list_empty")
+    } catch {
+        return (nil, "window_list_unavailable")
+    }
+}
+
+func openDocumentObservation(hasReadableDocument: Bool, destinationMatchCount: Int) -> String? {
+    if !hasReadableDocument { return "document_unavailable" }
+    if destinationMatchCount == 0 { return "destination_url_not_observed" }
+    if destinationMatchCount > 1 { return "destination_url_ambiguous" }
+    return nil
+}
+
 func lexicalPath(_ path: String) throws -> String {
     let parts = path.split(separator: "/", omittingEmptySubsequences: false)
     guard path.hasPrefix("/"), !path.hasSuffix("/"), parts.count >= 2, parts[0].isEmpty,
@@ -1023,6 +1041,32 @@ func focusedWindowIs(_ app: AXUIElement, _ expected: AXUIElement) -> Bool {
           CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
     let focused = value as! AXUIElement
     return CFEqual(focused, expected)
+}
+
+func openFocusObservation(isAvailable: Bool, matches: Bool) -> String {
+    if !isAvailable { return "destination_focus_unavailable" }
+    return matches ? "destination_focus_focused" : "destination_focus_not_focused"
+}
+
+func focusedWindowObservation(_ app: AXUIElement, _ expected: AXUIElement) -> String {
+    guard let value = optionalAX(app, kAXFocusedWindowAttribute as String),
+          CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        return openFocusObservation(isAvailable: false, matches: false)
+    }
+    let focused = value as! AXUIElement
+    return openFocusObservation(
+        isAvailable: true,
+        matches: CFEqual(focused, expected)
+    )
+}
+
+func requireOpenObservationProcess(_ process: NSRunningApplication, options: Options) throws {
+    do {
+        try requireSameProcess(process, options: options)
+    } catch {
+        lastOpenObservation = nil
+        throw error
+    }
 }
 
 func focusedWindowIsThrowing(_ app: AXUIElement, _ expected: AXUIElement) throws -> Bool {
@@ -3021,24 +3065,52 @@ func runOpenExisting(_ options: Options) throws -> [String: Any] {
     try require(opened?.processIdentifier == options.pid && opened?.bundleIdentifier == options.bundleID && !process.isTerminated,
                 "existing-Set open returned a different process; stopped without cleanup")
     phase = "verify-opened-existing-set"
+    lastOpenObservation = nil
     let verifyDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 75)
     while ProcessInfo.processInfo.systemUptime < verifyDeadline {
-        try requireSameProcess(process, options: options)
-        if let currentWindows = try? windows(app) {
+        try requireOpenObservationProcess(process, options: options)
+        lastOpenObservation = nil
+        let windowObservation = windowsForOpenObservation(app)
+        if let currentWindows = windowObservation.0 {
             try require(!currentWindows.contains { isBlockingWindow($0) }, "unexpected prompt/dialog during Set switch; no interaction attempted")
-            let matches = try currentWindows.filter { window in
-                guard let raw = optionalAX(window, kAXDocumentAttribute as String) as? String else { return false }
-                return try sameSetURL(raw, expected: destination)
+            var hasReadableDocument = false
+            var matches: [AXUIElement] = []
+            for window in currentWindows {
+                guard let raw = optionalAX(window, kAXDocumentAttribute as String) as? String else { continue }
+                hasReadableDocument = true
+                do {
+                    if try sameSetURL(raw, expected: destination) { matches.append(window) }
+                } catch {
+                    lastOpenObservation = "document_value_invalid"
+                    throw error
+                }
             }
+            lastOpenObservation = openDocumentObservation(
+                hasReadableDocument: hasReadableDocument,
+                destinationMatchCount: matches.count
+            )
             try require(matches.count <= 1, "ambiguous destination Set URL")
             if let window = matches.first {
-                try require(focusedWindowIs(app, window), "exact destination Set is not focused")
+                let focusObservation = focusedWindowObservation(app, window)
+                lastOpenObservation = focusObservation
+                try require(focusObservation == "destination_focus_focused", "exact destination Set is not focused")
                 let openedDestination = try setPin(destination), retainedSource = try setPin(source)
                 try require(sameOpenedDestination(destinationPin, openedDestination) && samePin(retainedSource, expectedSource), "Set bytes/identity changed during open")
-                try requireSameProcess(process, options: options)
+                try requireOpenObservationProcess(process, options: options)
                 try ensureNoDialogs(app)
-                let finalDestinationWindow = try exactDocumentWindow(app, url: destination)
-                try require(focusedWindowIs(app, finalDestinationWindow), "destination focus changed during file verification")
+                lastOpenObservation = nil
+                let finalDestinationWindow: AXUIElement
+                do {
+                    finalDestinationWindow = try exactDocumentWindow(app, url: destination)
+                } catch {
+                    lastOpenObservation = "destination_recheck_failed"
+                    throw error
+                }
+                let finalFocusObservation = focusedWindowObservation(app, finalDestinationWindow)
+                if finalFocusObservation != "destination_focus_focused" {
+                    lastOpenObservation = finalFocusObservation
+                }
+                try require(finalFocusObservation == "destination_focus_focused", "destination focus changed during file verification")
                 try require(ProcessInfo.processInfo.systemUptime < verifyDeadline, "Set verification deadline expired")
                 return ["format": "codex-devtools-live-set-open-v1", "status": "opened", "read_only": false,
                         "target": ["pid": options.pid, "bundle_identifier": options.bundleID], "same_process": true,
@@ -3051,6 +3123,8 @@ func runOpenExisting(_ options: Options) throws -> [String: Any] {
                         "actions": openActions(readOnly: false),
                         "evidence_limit": "same-process AX document URL plus exact file bytes/identity; SDK/LOM handles must be invalidated, and M4L path/state/silence require independent proof"]
             }
+        } else {
+            lastOpenObservation = windowObservation.1 ?? "window_list_unavailable"
         }
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
     }
@@ -3082,6 +3156,9 @@ func stoppedOpen(_ options: Options, error: String) -> [String: Any] {
     }
     if let openSourcePin { report["saved_source_file"] = openSourcePin }
     if let menuDiagnostics { report["diagnostics"] = menuDiagnostics }
+    if openAttempted, phase == "verify-opened-existing-set", let lastOpenObservation {
+        report["open_observation"] = lastOpenObservation
+    }
     return report
 }
 

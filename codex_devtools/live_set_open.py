@@ -18,6 +18,20 @@ FORMAT = "codex-devtools-live-set-open-v1"
 MAX_SET_BYTES = 128 * 1024 * 1024
 MAX_OPERATION_RECEIPT_BYTES = 64 * 1024
 ACTION_NAMES = ("focus", "menu_navigation", "save_as_menu", "save", "quit", "open")
+OPEN_OBSERVATIONS = frozenset(
+    {
+        "window_list_empty",
+        "window_list_unavailable",
+        "document_unavailable",
+        "document_value_invalid",
+        "destination_url_not_observed",
+        "destination_url_ambiguous",
+        "destination_recheck_failed",
+        "destination_focus_unavailable",
+        "destination_focus_not_focused",
+        "destination_focus_focused",
+    }
+)
 
 
 def _read_set(path: Path, expected: str) -> tuple[bytes, dict]:
@@ -156,8 +170,9 @@ def _validate_original_unknown_open(receipt: dict, *, pid: int, bundle: str) -> 
         "status",
         "target",
     }
+    receipt_keys = set(receipt)
     if (
-        set(receipt) != expected_keys
+        receipt_keys not in (expected_keys, expected_keys | {"open_observation"})
         or receipt.get("format") != FORMAT
         or receipt.get("status") != "stopped"
         or receipt.get("phase") != "verify-opened-existing-set"
@@ -180,6 +195,13 @@ def _validate_original_unknown_open(receipt: dict, *, pid: int, bundle: str) -> 
         or actions.get("save") != "not_attempted"
         or actions.get("save_as_menu") != "not_attempted"
         or actions.get("quit") != "not_attempted"
+        or (
+            "open_observation" in receipt
+            and (
+                not isinstance(receipt.get("open_observation"), str)
+                or receipt["open_observation"] not in OPEN_OBSERVATIONS
+            )
+        )
     ):
         raise ValueError(
             "receipt does not bind the exact original unknown Open attempt"
@@ -583,8 +605,16 @@ def run_set_open(
                 raise ValueError("invalid stopped Set-open receipt")
             if not execute and attempted:
                 raise ValueError("read-only Set preflight reports actions")
+            if "open_observation" in report and (
+                report.get("phase") != "verify-opened-existing-set"
+                or not isinstance(report.get("open_observation"), str)
+                or report["open_observation"] not in OPEN_OBSERVATIONS
+            ):
+                raise ValueError("stopped Set-open observation is invalid or unbounded")
             report["source_backup"] = backup
             return report
+        if "open_observation" in report:
+            raise ValueError("successful Set-open receipt includes refusal diagnostics")
         if (
             result.returncode != 0
             or report.get("status")
