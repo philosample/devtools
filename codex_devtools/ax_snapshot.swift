@@ -187,6 +187,117 @@ func decodeChildren<Element>(
     return ChildrenRead(elements: elements, error: nil, state: "array", unverified: false, truncated: false)
 }
 
+struct AXElementReferenceRead<Element> {
+    let element: Element?
+    let state: String
+    let axError: Int32?
+}
+
+func decodeAXElementReference<Element>(
+    value: Any?,
+    axError: Int32?,
+    decodeElement: (Any) -> Element?
+) -> AXElementReferenceRead<Element> {
+    if let axError {
+        let state: String
+        if axError == AXError.attributeUnsupported.rawValue {
+            state = "unsupported"
+        } else if axError == AXError.noValue.rawValue {
+            state = "no_value"
+        } else {
+            state = "error"
+        }
+        return AXElementReferenceRead(element: nil, state: state, axError: axError)
+    }
+    guard let value else {
+        return AXElementReferenceRead(element: nil, state: "success_nil", axError: nil)
+    }
+    guard let element = decodeElement(value) else {
+        return AXElementReferenceRead(element: nil, state: "wrong_type", axError: nil)
+    }
+    return AXElementReferenceRead(element: element, state: "present", axError: nil)
+}
+
+func axElementReadRecord<Element>(_ read: AXElementReferenceRead<Element>) -> [String: Any] {
+    var record: [String: Any] = ["state": read.state]
+    if let axError = read.axError { record["ax_error"] = axError }
+    return record
+}
+
+func axElementRelationRecord<Element>(
+    _ read: AXElementReferenceRead<Element>,
+    selectedWindow: Element,
+    equal: (Element, Element) -> Bool
+) -> [String: Any] {
+    var record = axElementReadRecord(read)
+    if let element = read.element {
+        record["relation_to_selected_window"] = equal(element, selectedWindow) ? "equal" : "different"
+    }
+    return record
+}
+
+func sameAXElement<Element: AnyObject>(_ lhs: Element, _ rhs: Element) -> Bool {
+    CFEqual(lhs as CFTypeRef, rhs as CFTypeRef)
+}
+
+func focusRelationRecord<Element>(
+    selectedWindow: Element,
+    selectedWindowIndex: Int,
+    selectedWindowTitle: String,
+    focusedWindow: AXElementReferenceRead<Element>,
+    focusedUIElement: AXElementReferenceRead<Element>,
+    focusedElementWindow: AXElementReferenceRead<Element>?,
+    equal: (Element, Element) -> Bool
+) -> [String: Any] {
+    var ownerRecord: [String: Any]
+    if focusedUIElement.element == nil {
+        ownerRecord = ["state": "unreadable", "blocked_by": "focused_ui_element"]
+    } else if let focusedElementWindow {
+        ownerRecord = axElementRelationRecord(focusedElementWindow, selectedWindow: selectedWindow, equal: equal)
+    } else {
+        ownerRecord = ["state": "unreadable", "reason": "AXWindow owner was not read"]
+    }
+    return [
+        "selected_window": ["index": selectedWindowIndex, "title": selectedWindowTitle],
+        "app_focused_window": axElementRelationRecord(focusedWindow, selectedWindow: selectedWindow, equal: equal),
+        "app_focused_ui_element": axElementReadRecord(focusedUIElement),
+        "focused_ui_element_ax_window": ownerRecord
+    ]
+}
+
+func decodeAXUIElementReference(_ value: Any) -> AXUIElement? {
+    let reference = value as CFTypeRef
+    guard CFGetTypeID(reference) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(reference, to: AXUIElement.self)
+}
+
+func readAXUIElementReference(_ element: AXUIElement, attribute: String) -> AXElementReferenceRead<AXUIElement> {
+    let (value, axError) = axValue(element, attribute)
+    return decodeAXElementReference(value: value, axError: axError, decodeElement: decodeAXUIElementReference)
+}
+
+func focusRelationRecord(
+    app: AXUIElement,
+    selectedWindow: AXUIElement,
+    selectedWindowIndex: Int,
+    selectedWindowTitle: String
+) -> [String: Any] {
+    let focusedWindow = readAXUIElementReference(app, attribute: kAXFocusedWindowAttribute as String)
+    let focusedUIElement = readAXUIElementReference(app, attribute: kAXFocusedUIElementAttribute as String)
+    let focusedElementWindow = focusedUIElement.element.map {
+        readAXUIElementReference($0, attribute: kAXWindowAttribute as String)
+    }
+    return focusRelationRecord(
+        selectedWindow: selectedWindow,
+        selectedWindowIndex: selectedWindowIndex,
+        selectedWindowTitle: selectedWindowTitle,
+        focusedWindow: focusedWindow,
+        focusedUIElement: focusedUIElement,
+        focusedElementWindow: focusedElementWindow,
+        equal: sameAXElement
+    )
+}
+
 func applyChildrenRead<Element>(
     _ result: ChildrenRead<Element>,
     depth: Int,
@@ -332,7 +443,7 @@ func main() {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     let windowTitleFilter: Any = options.windowTitle.map { $0 as Any } ?? (NSNull() as Any)
-    let result: [String: Any] = [
+    var result: [String: Any] = [
         "format": "codex-devtools-ax-snapshot-v1",
         "status": "observed",
         "observed_at_utc": formatter.string(from: Date()),
@@ -344,6 +455,15 @@ func main() {
         "windows": windowRecords,
         "trees": trees
     ]
+    if let exactWindowTitle = options.windowTitle, selected.count == 1 {
+        let (windowIndex, selectedWindow) = selected[0]
+        result["focus_comparison"] = focusRelationRecord(
+            app: appElement,
+            selectedWindow: selectedWindow,
+            selectedWindowIndex: windowIndex,
+            selectedWindowTitle: exactWindowTitle
+        )
+    }
     guard JSONSerialization.isValidJSONObject(result),
           let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]),
           let text = String(data: data, encoding: .utf8) else { fail("could not serialize AX snapshot") }
