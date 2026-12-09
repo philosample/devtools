@@ -1159,19 +1159,13 @@ def _capture_profile(
             ("capture", capture_out),
             ("transport", transport_receipt),
         ):
-            if profile_name == "row5-stock-random":
-                digest = _matching_json_artifact_sha256(
-                    artifact_path, expected_artifacts[artifact_name]
-                )
-                if digest is not None:
-                    artifacts[artifact_name] = {
-                        "path": str(artifact_path),
-                        "sha256": digest,
-                    }
-            elif artifact_path.is_file() and not artifact_path.is_symlink():
+            digest = _matching_json_artifact_sha256(
+                artifact_path, expected_artifacts[artifact_name]
+            )
+            if digest is not None:
                 artifacts[artifact_name] = {
                     "path": str(artifact_path),
-                    "sha256": hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
+                    "sha256": digest,
                 }
         artifacts_complete = set(artifacts) == {"capture", "transport"}
         if (
