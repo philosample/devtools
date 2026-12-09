@@ -343,6 +343,7 @@ def _valid_report(
     set_path: Path,
     play_for_seconds: int | None,
     returncode: int,
+    attempt_id: str | None = None,
 ) -> bool:
     if not isinstance(report, dict) or report.get("format") != FORMAT:
         return False
@@ -384,6 +385,12 @@ def _valid_report(
             )
             and report.get("actions") == {}
         )
+    if attempt_id is not None and (
+        action != "play"
+        or not isinstance(attempt_id, str)
+        or report.get("attempt_id") != attempt_id
+    ):
+        return False
     rows = report.get("actions")
     if not isinstance(rows, dict) or set(rows) != {"settings_close", "play", "stop"}:
         return False
@@ -1731,6 +1738,11 @@ def run_live_transport(
                     set_path=source_set,
                     play_for_seconds=play_for_seconds,
                     returncode=result.returncode,
+                    attempt_id=(
+                        attempt_id
+                        if selected_action == "play" and _ready_monotonic_ns is not None
+                        else None
+                    ),
                 )
             if not valid:
                 uncertain = _initial_receipt(
@@ -1744,6 +1756,15 @@ def run_live_transport(
                 uncertain["error"] = (
                     "native helper returned an invalid or incomplete receipt; inspect Live before retry"
                 )
+                if (
+                    selected_action == "play"
+                    and isinstance(report, dict)
+                    and report.get("attempt_id") != attempt_id
+                ):
+                    uncertain["phase"] = "native-helper-attempt-mismatch"
+                    uncertain["error"] = (
+                        "native helper attempt ID did not match this Play; inspect Live before retry"
+                    )
                 if selected_action in {"focus-window", "position-window"}:
                     uncertain["native_helper"] = _native_focus_diagnostic(
                         report, result.returncode

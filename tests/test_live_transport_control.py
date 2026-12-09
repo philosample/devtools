@@ -2540,6 +2540,98 @@ precondition(!cgBoundsMatch(duplicateTitleSameSizeElsewhere, geometry:selected))
         self.assertIn("--baseline-sha256", command)
         self.assertIn("--expected-count", command)
 
+    def test_ready_bound_play_refuses_foreign_native_attempt_before_save(self):
+        expected_attempt_id = "f2044274-a741-4df0-94ed-7aa6490a66ef"
+        foreign_attempt_id = "d2044274-a741-4df0-94ed-7aa6490a66ef"
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "recall.als"
+            set_path.write_bytes(b"test Set")
+
+            def run_native(returned_attempt_id):
+                receipt_path = root / f"play-{returned_attempt_id}.json"
+                helper_path = root / f"helper-{returned_attempt_id}"
+                helper_path.write_bytes(b"offline test helper")
+                native = transport_report(set_path, "play", seconds=16)
+                if returned_attempt_id is not None:
+                    native["attempt_id"] = returned_attempt_id
+                completed = subprocess.CompletedProcess(
+                    args=["native"],
+                    returncode=0,
+                    stdout=json.dumps(native),
+                    stderr="",
+                )
+
+                def compile_helper(_source, binary):
+                    binary.write_bytes(b"offline test helper")
+                    return subprocess.CompletedProcess(["swiftc"], 0, "", "")
+
+                with (
+                    patch(
+                        "codex_devtools.live_transport_control.platform.system",
+                        return_value="Darwin",
+                    ),
+                    patch(
+                        "codex_devtools.live_transport_control._compile_helper",
+                        side_effect=compile_helper,
+                    ),
+                    patch(
+                        "codex_devtools.live_transport_control.run_live_midi_sync",
+                        return_value=baseline(count=18),
+                    ),
+                    patch(
+                        "codex_devtools.live_transport_control.subprocess.run",
+                        return_value=completed,
+                    ) as native_run,
+                ):
+                    result = run_live_transport(
+                        PID,
+                        expected_bundle_id=BUNDLE,
+                        set_path=set_path,
+                        action="play",
+                        play_for_seconds=16,
+                        expected_count=18,
+                        receipt_path=receipt_path,
+                        execute=True,
+                        _ready_monotonic_ns=10_000_000_000,
+                        _capture_seconds=28,
+                        _tail_seconds=5,
+                        _margin_seconds=3,
+                        _require_arrangement_start=False,
+                        _attempt_id=expected_attempt_id,
+                        _prepared_helper=helper_path,
+                    )
+                return result, json.loads(receipt_path.read_text()), native_run
+
+            for returned_attempt_id in (foreign_attempt_id, None):
+                with self.subTest(returned_attempt_id=returned_attempt_id):
+                    refused, saved_refusal, mismatch_run = run_native(
+                        returned_attempt_id
+                    )
+                    self.assertEqual(refused["status"], "stopped")
+                    self.assertEqual(refused["phase"], "native-helper-attempt-mismatch")
+                    self.assertEqual(refused["attempt_id"], expected_attempt_id)
+                    self.assertTrue(refused["manual_inspection_required"])
+                    self.assertEqual(refused["actions"]["play"]["outcome"], "unknown")
+                    self.assertEqual(refused["actions"]["stop"]["outcome"], "unknown")
+                    self.assertEqual(saved_refusal, refused)
+                    mismatch_command = mismatch_run.call_args.args[0]
+                    self.assertEqual(
+                        mismatch_command[mismatch_command.index("--attempt-id") + 1],
+                        expected_attempt_id,
+                    )
+
+            accepted, saved_acceptance, matching_run = run_native(expected_attempt_id)
+            self.assertEqual(accepted["status"], "complete")
+            self.assertEqual(accepted["attempt_id"], expected_attempt_id)
+            self.assertEqual(saved_acceptance, accepted)
+            self.assertEqual(
+                matching_run.call_args.args[0][
+                    matching_run.call_args.args[0].index("--attempt-id") + 1
+                ],
+                expected_attempt_id,
+            )
+
     def test_play_accepts_caller_count_23_only_for_23_observed_rows(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)

@@ -364,7 +364,7 @@ def invoke_one_case_cli(root, *, profile_name="one-case", external_tamper=None):
                     "session_record": 0,
                 },
             }
-        transport_report = row5_assessed_transport(set_path, "synthetic-attempt")
+        transport_report = row5_assessed_transport(set_path, kwargs["_attempt_id"])
         transport_report.update(
             {
                 "play_started_at_monotonic_ns": 11_000_000_000,
@@ -466,6 +466,180 @@ def invoke_one_case_cli(root, *, profile_name="one-case", external_tamper=None):
         capture,
         transport_report,
     )
+
+
+def invoke_capture_cli_with_native_attempt(root, *, profile_name, native_attempt_mode):
+    set_path = root / "attempt-check.als"
+    set_path.write_bytes(b"synthetic attempt-correlation Set")
+    capture_path = root / "capture.json"
+    transport_path = root / "transport.json"
+    marker = {
+        "event": "READY",
+        "schema": READY_SCHEMA,
+        "run_id": "synthetic-attempt-check-run",
+        "source_uid": 7123,
+        "process_id": LISTENER_PID,
+        "connected": True,
+        "clock_id": MONOTONIC_CLOCK_ID,
+        "observed_monotonic_nanoseconds": 10_000_000_000,
+    }
+    capture = row5_assessed_capture(marker)
+    capture["native"]["packets"][1]["observedMonotonicNanoseconds"] = 12_500_000_000
+    capture["native"]["packetCollectionEndedMonotonicNanoseconds"] = 40_000_000_000
+    play_seconds = 16 if profile_name == "row5-stock-random" else 2
+    stop_pressed = 11_000_000_000 + play_seconds * 1_000_000_000
+
+    def compile_helper(_source, helper):
+        helper.write_bytes(b"offline test helper")
+        return subprocess.CompletedProcess(["swiftc"], 0, "", "")
+
+    def capture_source(out, _source_uid, **kwargs):
+        kwargs["on_ready"](marker)
+        out.write_text(json.dumps(capture), encoding="utf-8")
+        return capture
+
+    def fake_native_helper(command, **_kwargs):
+        expected_attempt = command[command.index("--attempt-id") + 1]
+        native_attempt = {
+            "foreign": "00000000-0000-0000-0000-000000000000",
+            "matching": expected_attempt,
+        }.get(native_attempt_mode)
+        report = complete_play_report(set_path)
+        report["play_for_seconds"] = play_seconds
+        if native_attempt is not None:
+            report["attempt_id"] = native_attempt
+        report.update(
+            {
+                "play_started_at_monotonic_ns": 11_000_000_000,
+                "play_on_observed_monotonic_ns": 11_000_001_000,
+                "stop_pressed_at_monotonic_ns": stop_pressed,
+                "stop_off_observed_monotonic_ns": stop_pressed + 1_000_000,
+                "latest_play_start_monotonic_nanoseconds": 14_000_000_000,
+            }
+        )
+        if profile_name != "row5-stock-random":
+            report["arrangement_start"] = {
+                "bars": 1,
+                "beats": 1,
+                "subdivisions": 1,
+                "observed_at_monotonic_ns": 10_900_000_000,
+            }
+        return subprocess.CompletedProcess(command, 0, json.dumps(report), "")
+
+    if profile_name == "row5-stock-random":
+        arguments = [
+            "midi",
+            "row5-capture-play",
+            "--pid",
+            str(PID),
+            "--expected-bundle-id",
+            BUNDLE,
+            "--set",
+            str(set_path),
+            "--expected-output-count",
+            "18",
+            "--source-uid",
+            "7123",
+            "--expected-source-name",
+            "Mock Row5 Capture",
+            "--expected-input-count",
+            "12",
+            "--input-route-name",
+            "Mock Row5 Input",
+            "--expected-track-name",
+            "fixture:row5-full-preflight:seed-anchor",
+            "--expected-output-type",
+            "IAC Driver (Studio Capture)",
+            "--expected-output-channel",
+            "Ch. 10",
+            "--capture-out",
+            str(capture_path),
+            "--transport-receipt",
+            str(transport_path),
+        ]
+        preflight_patch = patch(
+            "codex_devtools.row5_capture_play._preflight_capture_play",
+            return_value={"status": "passed"},
+        )
+    else:
+        arguments = [
+            "midi",
+            "capture-play",
+            "--profile",
+            profile_name,
+            "--pid",
+            str(PID),
+            "--expected-bundle-id",
+            BUNDLE,
+            "--set",
+            str(set_path),
+            "--expected-output-count",
+            "18",
+            "--source-uid",
+            "7123",
+            "--capture-out",
+            str(capture_path),
+            "--transport-receipt",
+            str(transport_path),
+        ]
+        if profile_name == "one-case-preflight":
+            arguments.extend(
+                [
+                    "--expected-source-name",
+                    "Mock IAC",
+                    "--expected-input-count",
+                    "12",
+                    "--input-route-name",
+                    "Mock Input",
+                    "--expected-track-name",
+                    "fixture:one-case:seed-anchor",
+                    "--expected-output-type",
+                    "IAC Driver (Studio Capture)",
+                    "--expected-output-channel",
+                    "Ch. 10",
+                ]
+            )
+        preflight_patch = (
+            patch(
+                "codex_devtools.row5_capture_play._preflight_capture_play",
+                return_value={"status": "passed"},
+            )
+            if profile_name == "one-case-preflight"
+            else nullcontext()
+        )
+
+    output = StringIO()
+    one_case_preflight_patch = (
+        patch("codex_devtools.row5_capture_play._preflight_one_case_action_capacity")
+        if profile_name == "one-case"
+        else nullcontext()
+    )
+    with (
+        patch(
+            "codex_devtools.row5_capture_play.platform.system", return_value="Darwin"
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.live_transport_control._compile_helper",
+            side_effect=compile_helper,
+        ),
+        patch(
+            "codex_devtools.row5_capture_play.capture_source",
+            side_effect=capture_source,
+        ),
+        patch(
+            "codex_devtools.live_transport_control.run_live_midi_sync",
+            return_value=zero_sync_baseline(),
+        ),
+        patch(
+            "codex_devtools.live_transport_control.subprocess.run",
+            side_effect=fake_native_helper,
+        ),
+        one_case_preflight_patch,
+        preflight_patch,
+        redirect_stdout(output),
+    ):
+        code = main(arguments)
+    return code, json.loads(output.getvalue()), capture_path, transport_path
 
 
 def invoke_row5_cli(
@@ -2264,6 +2438,59 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
                             json.loads(path.read_text(encoding="utf-8")), expected
                         )
 
+    def test_guarded_capture_cli_requires_native_attempt_correlation(self):
+        for profile_name in (
+            "one-case",
+            "one-case-preflight",
+            "row5-stock-random",
+        ):
+            for native_attempt_mode in ("matching", "foreign", "missing"):
+                with (
+                    self.subTest(
+                        profile=profile_name,
+                        native_attempt=native_attempt_mode,
+                    ),
+                    tempfile.TemporaryDirectory(dir="/private/tmp") as temporary,
+                ):
+                    code, result, _, transport_path = (
+                        invoke_capture_cli_with_native_attempt(
+                            Path(temporary),
+                            profile_name=profile_name,
+                            native_attempt_mode=native_attempt_mode,
+                        )
+                    )
+                    self.assertTrue(result["capture_run_id_matches"])
+                    if profile_name != "row5-stock-random":
+                        self.assertEqual(result["profile"]["name"], profile_name)
+                    transport = result["transport_outcome"]["transport"]
+                    saved_transport = json.loads(
+                        transport_path.read_text(encoding="utf-8")
+                    )
+                    if native_attempt_mode != "matching":
+                        self.assertEqual(code, 1)
+                        self.assertEqual(result["status"], "failed")
+                        self.assertFalse(result["attempt_id_matches"])
+                        self.assertEqual(transport["status"], "stopped")
+                        self.assertEqual(
+                            transport["phase"], "native-helper-attempt-mismatch"
+                        )
+                        self.assertTrue(transport["manual_inspection_required"])
+                        self.assertEqual(
+                            transport["actions"]["play"]["outcome"], "unknown"
+                        )
+                        self.assertEqual(
+                            transport["actions"]["stop"]["outcome"], "unknown"
+                        )
+                        self.assertEqual(transport["attempt_id"], result["attempt_id"])
+                        self.assertEqual(saved_transport, transport)
+                    else:
+                        self.assertEqual(code, 0)
+                        self.assertEqual(result["status"], "captured_and_played")
+                        self.assertTrue(result["attempt_id_matches"])
+                        self.assertEqual(transport["status"], "complete")
+                        self.assertEqual(transport["attempt_id"], result["attempt_id"])
+                        self.assertEqual(saved_transport, transport)
+
     def test_preflight_cli_routes_exact_case_track_and_output_expectations(self):
         output = StringIO()
         with (
@@ -3034,6 +3261,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
                 self.assertEqual(kwargs["_stop_ack_allowance_seconds"], 2)
                 report = {
                     "status": "complete",
+                    "attempt_id": kwargs["_attempt_id"],
                     "clock_id": MONOTONIC_CLOCK_ID,
                     "play_started_at_monotonic_ns": 11_000_000_000,
                     "play_on_observed_monotonic_ns": 11_000_001_000,
