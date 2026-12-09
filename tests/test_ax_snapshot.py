@@ -31,6 +31,150 @@ def native_result(pid: int) -> subprocess.CompletedProcess:
 
 class AxSnapshotTests(unittest.TestCase):
     @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_focused_boolean_parser_preserves_present_missing_and_error_states(self):
+        source = (
+            Path(ax_snapshot.__file__)
+            .with_name("ax_snapshot.swift")
+            .read_text(encoding="utf-8")
+        )
+        helper_start = source.index("func recordBooleanAttribute(")
+        helper_end = source.index("\nfunc exactWindowIndexIsInventoried", helper_start)
+        helper = source[helper_start:helper_end]
+        self.assertIn('("focused", kAXFocusedAttribute as String)', source)
+        self.assertIn("recordBooleanAttribute(name, value: value, error: error", source)
+
+        harness = (
+            """import ApplicationServices
+import Foundation
+import CoreFoundation
+
+"""
+            + helper
+            + """
+
+var trueRecord: [String: Any] = [:]
+var trueErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: NSNumber(value: true), error: nil,
+                       record: &trueRecord, errors: &trueErrors)
+precondition(trueRecord["focused"] as? Bool == true && trueErrors.isEmpty)
+precondition(trueRecord["focused_state"] as? String == "true")
+
+var falseRecord: [String: Any] = [:]
+var falseErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: NSNumber(value: false), error: nil,
+                       record: &falseRecord, errors: &falseErrors)
+precondition(falseRecord["focused"] as? Bool == false && falseErrors.isEmpty)
+precondition(falseRecord["focused_state"] as? String == "false")
+
+var absentRecord: [String: Any] = [:]
+var absentErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: nil, error: nil,
+                       record: &absentRecord, errors: &absentErrors)
+precondition(absentRecord["focused"] == nil && absentErrors.isEmpty)
+precondition(absentRecord["focused_state"] as? String == "absent")
+
+var unsupportedRecord: [String: Any] = [:]
+var unsupportedErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: nil, error: -25205,
+                       record: &unsupportedRecord, errors: &unsupportedErrors)
+precondition(unsupportedRecord["focused"] == nil && unsupportedErrors["focused"] == -25205)
+precondition(unsupportedRecord["focused_state"] as? String == "unsupported")
+
+var errorRecord: [String: Any] = [:]
+var errorErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: nil, error: -25200,
+                       record: &errorRecord, errors: &errorErrors)
+precondition(errorRecord["focused"] == nil && errorErrors["focused"] == -25200)
+precondition(errorRecord["focused_state"] as? String == "error")
+
+var noValueRecord: [String: Any] = [:]
+var noValueErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: nil, error: -25212,
+                       record: &noValueRecord, errors: &noValueErrors)
+precondition(noValueRecord["focused"] == nil && noValueErrors["focused"] == -25212)
+precondition(noValueRecord["focused_state"] as? String == "absent")
+
+var wrongTypeRecord: [String: Any] = [:]
+var wrongTypeErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: "true", error: nil,
+                       record: &wrongTypeRecord, errors: &wrongTypeErrors)
+precondition(wrongTypeRecord["focused"] == nil && wrongTypeErrors["focused"] == -1)
+precondition(wrongTypeRecord["focused_state"] as? String == "unknown_type")
+
+var numberRecord: [String: Any] = [:]
+var numberErrors: [String: Int32] = [:]
+recordBooleanAttribute("focused", value: NSNumber(value: 1), error: nil,
+                       record: &numberRecord, errors: &numberErrors)
+precondition(numberRecord["focused"] == nil && numberErrors["focused"] == -1)
+precondition(numberRecord["focused_state"] as? String == "unknown_type")
+print("CFBoolean focus states and unavailable/error states preserved")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ax-focused-attribute.swift"
+            binary_path = Path(directory) / "ax-focused-attribute"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn(
+                "CFBoolean focus states and unavailable/error states preserved",
+                executed.stdout,
+            )
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_exact_window_outside_inventory_cap_is_refused(self):
+        source = (
+            Path(ax_snapshot.__file__)
+            .with_name("ax_snapshot.swift")
+            .read_text(encoding="utf-8")
+        )
+        helper_start = source.index("func exactWindowIndexIsInventoried(")
+        helper_end = source.index("\nfunc attributeText", helper_start)
+        helper = source[helper_start:helper_end]
+        self.assertIn(
+            "guard exactWindowIndexIsInventoried(selected[0].offset) else", source
+        )
+
+        harness = (
+            """import Foundation
+let maximumWindows = 64
+"""
+            + helper
+            + """
+precondition(exactWindowIndexIsInventoried(0))
+precondition(exactWindowIndexIsInventoried(63))
+precondition(!exactWindowIndexIsInventoried(64))
+precondition(!exactWindowIndexIsInventoried(-1))
+print("exact window beyond inventory cap refused")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ax-window-inventory.swift"
+            binary_path = Path(directory) / "ax-window-inventory"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn("exact window beyond inventory cap refused", executed.stdout)
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
     def test_hash_bucket_dedup_uses_cfequal_for_colliding_source_elements(self):
         source = (
             Path(ax_snapshot.__file__)
@@ -157,6 +301,55 @@ print("distinct collision retained; equal object deduplicated")
             window_title="Settings",
             max_elements=500,
             max_depth=10,
+        )
+
+    def test_cli_preserves_mapper_focused_descendant_and_ax_error(self):
+        expected = {
+            "format": "codex-devtools-ax-snapshot-v1",
+            "status": "observed",
+            "target": {"pid": 12358, "bundle_identifier": "com.ableton.live"},
+            "windows": [{"index": 1, "title": "[tr1000_expression_editor]"}],
+            "trees": [
+                {
+                    "window_index": 1,
+                    "elements": [
+                        {
+                            "index": 4,
+                            "parent_index": 2,
+                            "role": "AXButton",
+                            "focused": True,
+                        },
+                        {
+                            "index": 5,
+                            "role": "AXGroup",
+                            "attribute_errors": {"focused": -25205},
+                        },
+                    ],
+                }
+            ],
+        }
+        output = io.StringIO()
+        with (
+            patch("codex_devtools.ax_snapshot.snapshot", return_value=expected),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(
+                main(
+                    [
+                        "ax",
+                        "snapshot",
+                        "--pid",
+                        "12358",
+                        "--window-title",
+                        "[tr1000_expression_editor]",
+                    ]
+                ),
+                0,
+            )
+        rendered = json.loads(output.getvalue())
+        self.assertEqual(rendered["trees"][0]["elements"][0]["focused"], True)
+        self.assertEqual(
+            rendered["trees"][0]["elements"][1]["attribute_errors"]["focused"], -25205
         )
 
     def test_exact_pid_and_bounds_are_passed_to_native_reader(self):

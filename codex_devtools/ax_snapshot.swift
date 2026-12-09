@@ -81,6 +81,40 @@ func scalar(_ value: Any?) -> Any? {
     return "<non-scalar>"
 }
 
+func recordBooleanAttribute(
+    _ name: String,
+    value: Any?,
+    error: Int32?,
+    record: inout [String: Any],
+    errors: inout [String: Int32]
+) {
+    let stateKey = "\(name)_state"
+    if let error {
+        errors[name] = error
+        if error == AXError.attributeUnsupported.rawValue {
+            record[stateKey] = "unsupported"
+        } else if error == AXError.noValue.rawValue {
+            record[stateKey] = "absent"
+        } else {
+            record[stateKey] = "error"
+        }
+        return
+    }
+    guard let value else { record[stateKey] = "absent"; return }
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) == CFBooleanGetTypeID() else {
+        errors[name] = -1
+        record[stateKey] = "unknown_type"
+        return
+    }
+    record[name] = number.boolValue
+    record[stateKey] = number.boolValue ? "true" : "false"
+}
+
+func exactWindowIndexIsInventoried(_ index: Int) -> Bool {
+    (0..<maximumWindows).contains(index)
+}
+
 func attributeText(_ element: AXUIElement, _ attribute: String) -> String? {
     let (value, _) = axValue(element, attribute)
     guard let value else { return nil }
@@ -97,7 +131,8 @@ func elementRecord(_ element: AXUIElement, index: Int, parent: Int?, depth: Int)
         ("identifier", "AXIdentifier"),
         ("help", kAXHelpAttribute as String),
         ("value", kAXValueAttribute as String),
-        ("enabled", kAXEnabledAttribute as String)
+        ("enabled", kAXEnabledAttribute as String),
+        ("focused", kAXFocusedAttribute as String)
     ]
     var record: [String: Any] = ["index": index, "depth": depth, "identity": String(CFHash(element))]
     if let parent { record["parent_index"] = parent }
@@ -105,6 +140,10 @@ func elementRecord(_ element: AXUIElement, index: Int, parent: Int?, depth: Int)
     var truncatedAttributes: [String] = []
     for (name, attribute) in attributes {
         let (value, error) = axValue(element, attribute)
+        if name == "focused" {
+            recordBooleanAttribute(name, value: value, error: error, record: &record, errors: &errors)
+            continue
+        }
         if let error { errors[name] = error; continue }
         guard let value else { continue }
         if name == "enabled" {
@@ -173,6 +212,9 @@ func main() {
         selected = selected.filter { attributeText($0.element, kAXTitleAttribute as String) == exactTitle }
         guard selected.count == 1 else {
             fail("exact window title matched \(selected.count) windows; expected one")
+        }
+        guard exactWindowIndexIsInventoried(selected[0].offset) else {
+            fail("exact window title matched beyond the bounded window inventory")
         }
     } else if selected.count > maximumWindows {
         selected = Array(selected.prefix(maximumWindows))
