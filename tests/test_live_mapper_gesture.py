@@ -449,6 +449,10 @@ class LiveMapperGestureTests(unittest.TestCase):
         self.assertLess(owner_gate, tab_dispatch)
         self.assertNotIn("CFHash(focus)", source)
 
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "AppKit identity contract requires macOS",
+    )
     def test_swift_shared_identity_predicates_with_colliding_hashes(self):
         script = (
             Path(__file__).resolve().parents[1]
