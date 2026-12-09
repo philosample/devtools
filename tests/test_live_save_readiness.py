@@ -151,8 +151,10 @@ class LiveSaveReadinessTests(unittest.TestCase):
         )
         text = source.read_text()
         start = text.index("func runSaveReadinessProbe")
-        end = text.index("func runOpenExisting", start)
+        end = text.index("\nstruct ExistingOpenCallback {", start)
         probe = text[start:end]
+        self.assertTrue(probe.rstrip().endswith("}"))
+        self.assertNotIn("func runExistingOpenAttempt", probe)
         self.assertIn('title($0) == "Save Live Set"', probe)
         self.assertIn(
             "attributeBool(candidates[0], kAXEnabledAttribute as String)", probe
@@ -169,8 +171,10 @@ class LiveSaveReadinessTests(unittest.TestCase):
         )
         text = source.read_text()
         start = text.index("func runSaveReadinessProbe")
-        end = text.index("func runOpenExisting", start)
+        end = text.index("\nstruct ExistingOpenCallback {", start)
         probe = text[start:end]
+        self.assertTrue(probe.rstrip().endswith("}"))
+        self.assertNotIn("func runExistingOpenAttempt", probe)
         cleanup = probe[probe.index("} catch {") :]
         self.assertIn("if menuOpenedByProbe && !cancelAttempted", cleanup)
         self.assertIn(
