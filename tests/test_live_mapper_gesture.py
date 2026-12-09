@@ -71,6 +71,7 @@ def launcher_snapshot(
         },
         "bounds": {
             "truncated": False,
+            "children_unverified": False,
             "windows_truncated": False,
             "window_count": 1,
             "windows_observed": 1,
@@ -178,6 +179,44 @@ class LiveMapperGestureTests(unittest.TestCase):
         self.assertEqual(result["device"]["identifier"], "TrackView.Device[0]")
         self.assertEqual(result["control"]["description"], CONTROL_DESCRIPTION)
         self.assertTrue(result["control"]["enabled"])
+
+    def test_actual_launcher_refuses_missing_or_unverified_children_before_native(self):
+        for children_unverified in (True, None):
+            value = launcher_snapshot()
+            if children_unverified is None:
+                value["bounds"].pop("children_unverified")
+            else:
+                value["bounds"]["children_unverified"] = children_unverified
+            with (
+                self.subTest(children_unverified=children_unverified),
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot", return_value=value
+                ),
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                self.assertRaisesRegex(ValueError, "children must be verified"),
+            ):
+                launch_mapper(
+                    PID,
+                    set_url=SET_URL,
+                    expected_set_sha256=SET_SHA256,
+                    device_title=DEVICE_TITLE,
+                    execute=True,
+                )
+            dispatch.assert_not_called()
+
+    def test_paired_observation_does_not_require_launcher_tree_completeness(self):
+        before = paired_snapshot(view="SessionView")
+        after = paired_snapshot(view="ArrangementView")
+        before["bounds"]["children_unverified"] = True
+        after["bounds"]["children_unverified"] = True
+        result = resolve_paired_observation(
+            before,
+            after,
+            pid=PID,
+            set_url=SET_URL,
+            mapper_window_title=MAPPER_TITLE,
+        )
+        self.assertTrue(result["view_switched"])
 
     def test_wrong_document_refuses_before_native_dispatch(self):
         with (
@@ -448,6 +487,220 @@ class LiveMapperGestureTests(unittest.TestCase):
         tab_dispatch = source.index("keyDown.postToPid(options.pid)")
         self.assertLess(owner_gate, tab_dispatch)
         self.assertNotIn("CFHash(focus)", source)
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_swift_no_value_children_accepts_only_successful_zero_count(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        ).read_text(encoding="utf-8")
+        helper_start = source.index("func noValueChildrenCountProvesEmpty(")
+        helper_end = source.index("\nfunc children(", helper_start)
+        helper = source[helper_start:helper_end]
+        children_start = source.index("func children(")
+        children_end = source.index("\nfunc actionNames(", children_start)
+        children = source[children_start:children_end]
+        traversal_start = source.index("func descendantNodes<Element>(")
+        traversal_end = source.index("\nfunc descendants(", traversal_start)
+        descendants = source[traversal_start:traversal_end]
+        self.assertIn("AXUIElementGetAttributeValueCount(", children)
+        self.assertIn("verifiedNoValueChildren(", children)
+        self.assertIn("seen.contains(where: { equal($0, node.element) })", descendants)
+        self.assertIn("for child in try children(node.element)", descendants)
+
+        harness = (
+            "import ApplicationServices\nimport Foundation\n"
+            + helper
+            + """
+precondition(noValueChildrenCountProvesEmpty(countError: AXError.success.rawValue, count: 0))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.success.rawValue, count: 1))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.success.rawValue, count: -1))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.noValue.rawValue, count: 0))
+precondition(!noValueChildrenCountProvesEmpty(countError: AXError.cannotComplete.rawValue, count: 0))
+print("AXChildren noValue leaf requires successful zero count")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "mapper-counted-leaf.swift"
+            binary_path = Path(directory) / "mapper-counted-leaf"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn("successful zero count", executed.stdout)
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_swift_mapper_tree_refuses_incomplete_or_duplicate_before_dispatch(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        ).read_text(encoding="utf-8")
+
+        def extract(start, end):
+            return source[source.index(start) : source.index(end, source.index(start))]
+
+        node_type = extract("struct AXNode<Element>", "\nstruct MapperObservation")
+        counted_leaf = extract(
+            "func noValueChildrenCountProvesEmpty(", "\nfunc children("
+        )
+        traversal = extract("func descendantNodes<Element>(", "\nfunc descendants(")
+        resolution = extract("func resolveMapperControl<Element>(", "\nfunc setURL(")
+        launch = extract(
+            'if options.action == "launch" {',
+            "\n        let (_, _, _) = try appAndSet(options)",
+        )
+        self.assertIn("equal: sameElement", source)
+        self.assertIn(
+            "dispatch: { AXUIElementPerformAction($0, kAXPressAction as CFString) }",
+            launch,
+        )
+        self.assertIn("resolveBeforeDispatch(", launch)
+
+        harness = (
+            "import ApplicationServices\nimport Foundation\n"
+            + node_type
+            + counted_leaf
+            + traversal
+            + resolution
+            + """
+final class FakeNode {
+    let name: String
+    let role: String
+    let description: String?
+    let enabled: Bool
+    let identifier: String?
+    let title: String?
+    let press: Bool
+    var children: [FakeNode] = []
+    var noValueCount: (error: Int32, count: Int)?
+
+    init(_ name: String, role: String, description: String? = nil,
+         enabled: Bool = true, identifier: String? = nil,
+         title: String? = nil, press: Bool = true) {
+        self.name = name
+        self.role = role
+        self.description = description
+        self.enabled = enabled
+        self.identifier = identifier
+        self.title = title
+        self.press = press
+    }
+}
+
+func resolve(_ root: FakeNode) throws -> FakeNode {
+    let nodes = try descendantNodes(
+        root: root,
+        children: { node in
+            guard let count = node.noValueCount else { return node.children }
+            return try verifiedNoValueChildren(countError: count.error, count: count.count)
+        },
+        equal: { $0 === $1 },
+        maximumElements: 1500
+    )
+    return try resolveMapperControl(
+        nodes: nodes,
+        controlDescription: "launch_mapper",
+        deviceIdentifier: "TrackView.Device[0]",
+        deviceTitle: "Fixture Device",
+        checkboxRole: "AXCheckBox",
+        groupRole: "AXGroup",
+        description: { $0.description },
+        role: { $0.role },
+        enabled: { $0.enabled },
+        identifier: { $0.identifier },
+        title: { $0.title },
+        supportsPress: { $0.press }
+    )
+}
+
+final class CallCounts {
+    var preflights = 0
+    var dispatches = 0
+}
+
+func launch(_ root: FakeNode, execute: Bool = true,
+            calls: CallCounts = CallCounts()) throws -> (FakeNode, String?, CallCounts) {
+    let (target, result) = try resolveBeforeDispatch(
+        resolve: { try resolve(root) },
+        preDispatch: { _ in calls.preflights += 1 },
+        execute: execute,
+        dispatch: { target in calls.dispatches += 1; return target.name }
+    )
+    return (target, result, calls)
+}
+
+func validTree(_ suffix: String = "") -> (FakeNode, FakeNode) {
+    let root = FakeNode("set" + suffix, role: "AXWindow")
+    let device = FakeNode("device" + suffix, role: "AXGroup",
+                          identifier: "TrackView.Device[0]", title: "Fixture Device")
+    let target = FakeNode("target" + suffix, role: "AXCheckBox",
+                          description: "launch_mapper")
+    target.noValueCount = (AXError.success.rawValue, 0)
+    root.children = [device, device]
+    device.children = [target, target]
+    return (root, target)
+}
+
+let (valid, validTarget) = validTree()
+let (resolved, result, successfulCalls) = try launch(valid)
+precondition(resolved === validTarget && result == "target")
+precondition(successfulCalls.preflights == 1 && successfulCalls.dispatches == 1)
+let (_, preflightResult, preflightCalls) = try launch(valid, execute: false)
+precondition(preflightResult == nil && preflightCalls.preflights == 1 && preflightCalls.dispatches == 0)
+
+for countResult in [(AXError.success.rawValue, 1),
+                    (AXError.success.rawValue, -1),
+                    (AXError.cannotComplete.rawValue, 0)] {
+    let (root, target) = validTree()
+    target.noValueCount = (countResult.0, countResult.1)
+    let calls = CallCounts()
+    do {
+        _ = try launch(root, calls: calls)
+        fatalError("unverified noValue children unexpectedly resolved")
+    } catch {
+        precondition(error is NSError)
+        precondition(calls.preflights == 0 && calls.dispatches == 0)
+    }
+}
+
+let (duplicateRoot, _) = validTree("one")
+let (secondDeviceRoot, _) = validTree("two")
+duplicateRoot.children.append(contentsOf: secondDeviceRoot.children)
+let duplicateCalls = CallCounts()
+do {
+    _ = try launch(duplicateRoot, calls: duplicateCalls)
+    fatalError("hidden duplicate control unexpectedly resolved")
+} catch {
+    precondition(error is NSError)
+    precondition(duplicateCalls.preflights == 0 && duplicateCalls.dispatches == 0)
+}
+print("production mapper traversal resolves only complete unique targets before dispatch")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "mapper-tree-dispatch.swift"
+            binary_path = Path(directory) / "mapper-tree-dispatch"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn("unique targets before dispatch", executed.stdout)
 
     @unittest.skipUnless(
         sys.platform == "darwin",

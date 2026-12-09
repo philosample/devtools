@@ -103,6 +103,10 @@ def resolve_launcher_target(
         raise ValueError("first-device title is required")
     snapshot_value, trees = _snapshot_parts(value, pid)
     bounds = snapshot_value["bounds"]
+    if bounds.get("children_unverified") is not False:
+        raise ValueError(
+            "snapshot children must be verified before proving a unique mapper control"
+        )
     if bounds.get("windows_truncated") is not False:
         raise ValueError("snapshot window identity table must be complete")
     windows = snapshot_value.get("windows")

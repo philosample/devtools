@@ -111,21 +111,29 @@ If the focused attribute is unavailable or unsupported, the node has no
 `focused` boolean, its `focused_state` distinguishes the condition, and any AX
 error code is preserved in `attribute_errors`.
 Every element records `children_state`: `array` means an actual AXChildren array
-was returned, `no_value` means AX returned `kAXErrorNoValue`, `error` means a
+was returned, `counted_empty` means AX returned `kAXErrorNoValue` and a separate
+`AXUIElementGetAttributeValueCount` read succeeded with count zero, `no_value`
+means AX returned `kAXErrorNoValue` without that proof, `error` means a
 different AX read error, and `malformed` means success returned nil or a value
 that could not be decoded as an AXUIElement array. The original AX error code is
 retained under `children_error`; `-1` is a malformed-result sentinel, not an AX
-error. Only `error` and `malformed` set legacy `bounds.truncated`; `no_value`
-preserves the existing `truncated` behavior but is not proof of a leaf and sets
-`bounds.children_unverified`. A nonempty array cut off at the depth limit also
-sets both truncation and the strict unverified aggregate. Require both
+error. When the count fallback is attempted, `children_count_error` records its
+AX result and `children_count` records the count only on success. Only
+`error` and `malformed` set legacy `bounds.truncated`; an unconfirmed
+`no_value` preserves the existing `truncated` behavior but remains unverified
+and sets `bounds.children_unverified`. A nonempty count, failed count read, or
+negative count never proves a leaf. A nonempty array cut off at the depth limit
+also sets both truncation and the strict unverified aggregate. Require both
 `bounds.truncated == false` and `bounds.children_unverified == false` before
 making any new complete-tree or focus-uniqueness claim. Older callers that only
 check `truncated` keep their existing behavior; they do not thereby prove
 strict tree completeness. For `AXFocused`, unknown/error and tree-unverified
 states never count as false or as unique focus evidence.
 
-The command requires `AXIsProcessTrusted()` to already be true. It never calls
+The zero-count read is a separate, non-atomic observation. It establishes only
+that the count API reported no AXChildren entries for that read; it does not
+make the surrounding tree snapshot atomic. The command requires
+`AXIsProcessTrusted()` to already be true. It never calls
 the permission-prompting API. Each out-of-process AX message has a two-second
 timeout, and the Swift process has a 30-second bound. It reads attributes only;
 there is no AXPress, AXSetValue, keyboard/mouse input, preference write or

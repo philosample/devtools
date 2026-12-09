@@ -40,6 +40,14 @@ metadata. The before/after window set is compared with `CFEqual`; window number
 and `CFHash` are not identity decisions. If the
 press has an uncertain result, inspect Live before retrying.
 
+The launcher traverses the complete Set ancestry before identifying the
+checkbox. `AXChildren` returning `kAXErrorNoValue` is treated as an empty leaf
+only when a separate `AXUIElementGetAttributeValueCount` call succeeds and
+reports zero. A positive or negative count, or any count-read error, leaves the
+ancestry unverified and refuses the launch before `AXPress`. The separate read
+is not atomic with the original read; existing exact Set and process-generation
+checks still apply.
+
 Save and inspect the successful launch JSON receipt. The Tab CLI can take that
 receipt directly so the Set URL/hash, Live PID/generation, and exact mapper
 title are carried without retyping. Save the launch command's JSON stdout to a

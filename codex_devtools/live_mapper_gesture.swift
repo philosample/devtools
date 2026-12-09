@@ -23,9 +23,9 @@ struct Options {
     var execute = false
 }
 
-struct AXNode {
-    let element: AXUIElement
-    let parentChain: [AXUIElement]
+struct AXNode<Element> {
+    let element: Element
+    let parentChain: [Element]
 }
 
 struct MapperObservation {
@@ -165,12 +165,32 @@ func role(_ element: AXUIElement) -> String? { text(element, kAXRoleAttribute as
 func identifier(_ element: AXUIElement) -> String? { text(element, "AXIdentifier") }
 func sameElement(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { cfHandleEqual(lhs, rhs) }
 func identity(_ element: AXUIElement) -> String { String(CFHash(element)) } // display only; never equality proof
+func noValueChildrenCountProvesEmpty(countError: Int32, count: Int) -> Bool {
+    countError == AXError.success.rawValue && count == 0
+}
+
+func verifiedNoValueChildren<Element>(countError: Int32, count: Int) throws -> [Element] {
+    guard noValueChildrenCountProvesEmpty(countError: countError, count: count) else {
+        throw NSError(domain: "Mapper", code: 19, userInfo: [NSLocalizedDescriptionKey: "AXChildren noValue is unverified (count error \(countError), count \(count)); refusing incomplete mapper ancestry"])
+    }
+    return []
+}
+
 func children(_ element: AXUIElement) throws -> [AXUIElement] {
     AXUIElementSetMessagingTimeout(element, 2.0)
     var value: CFTypeRef?
     let result = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
     if result == .success, let elements = value as? [AXUIElement] { return elements }
-    if result == .noValue { return [] }
+    if result == .noValue {
+        var count: CFIndex = 0
+        let countResult = AXUIElementGetAttributeValueCount(
+            element, kAXChildrenAttribute as CFString, &count
+        )
+        return try verifiedNoValueChildren(
+            countError: countResult.rawValue,
+            count: Int(count)
+        )
+    }
     throw NSError(domain: "Mapper", code: 19, userInfo: [NSLocalizedDescriptionKey: "cannot fully inspect AX ancestry; child read returned \(result.rawValue)"])
 }
 
@@ -181,13 +201,18 @@ func actionNames(_ element: AXUIElement) -> [String] {
     return names as? [String] ?? []
 }
 
-func descendants(_ root: AXUIElement) throws -> [AXNode] {
-    var result: [AXNode] = []
-    var queue: [AXNode] = [AXNode(element: root, parentChain: [])]
-    var seen: [AXUIElement] = []
+func descendantNodes<Element>(
+    root: Element,
+    children: (Element) throws -> [Element],
+    equal: (Element, Element) -> Bool,
+    maximumElements: Int
+) throws -> [AXNode<Element>] {
+    var result: [AXNode<Element>] = []
+    var queue: [AXNode<Element>] = [AXNode(element: root, parentChain: [])]
+    var seen: [Element] = []
     while !queue.isEmpty {
         let node = queue.removeFirst()
-        guard !seen.contains(where: { sameElement($0, node.element) }) else { continue }
+        guard !seen.contains(where: { equal($0, node.element) }) else { continue }
         seen.append(node.element)
         result.append(node)
         guard result.count <= maximumElements else { throw NSError(domain: "Mapper", code: 1, userInfo: [NSLocalizedDescriptionKey: "AX tree exceeds the 1,500 element cap"]) }
@@ -197,6 +222,61 @@ func descendants(_ root: AXUIElement) throws -> [AXNode] {
         }
     }
     return result
+}
+
+func descendants(_ root: AXUIElement) throws -> [AXNode<AXUIElement>] {
+    try descendantNodes(
+        root: root,
+        children: children,
+        equal: sameElement,
+        maximumElements: maximumElements
+    )
+}
+
+func resolveMapperControl<Element>(
+    nodes: [AXNode<Element>],
+    controlDescription: String,
+    deviceIdentifier: String,
+    deviceTitle: String,
+    checkboxRole: String,
+    groupRole: String,
+    description: (Element) -> String?,
+    role: (Element) -> String?,
+    enabled: (Element) -> Bool,
+    identifier: (Element) -> String?,
+    title: (Element) -> String?,
+    supportsPress: (Element) -> Bool
+) throws -> Element {
+    let named = nodes.filter { description($0.element) == controlDescription }
+    guard named.count == 1, let target = named.first else {
+        throw NSError(domain: "Mapper", code: 9, userInfo: [NSLocalizedDescriptionKey: "named mapper checkbox must occur exactly once in the exact Set"])
+    }
+    guard role(target.element) == checkboxRole, enabled(target.element) else {
+        throw NSError(domain: "Mapper", code: 10, userInfo: [NSLocalizedDescriptionKey: "named mapper control is not an enabled AXCheckBox"])
+    }
+    guard target.parentChain.contains(where: {
+        role($0) == groupRole
+            && identifier($0) == deviceIdentifier
+            && title($0) == deviceTitle
+    }) else {
+        throw NSError(domain: "Mapper", code: 11, userInfo: [NSLocalizedDescriptionKey: "checkbox is not descended from the exact first device"])
+    }
+    guard supportsPress(target.element) else {
+        throw NSError(domain: "Mapper", code: 12, userInfo: [NSLocalizedDescriptionKey: "named mapper checkbox does not support AXPress"])
+    }
+    return target.element
+}
+
+func resolveBeforeDispatch<Target, Result>(
+    resolve: () throws -> Target,
+    preDispatch: (Target) throws -> Void,
+    execute: Bool,
+    dispatch: (Target) throws -> Result
+) rethrows -> (Target, Result?) {
+    let target = try resolve()
+    try preDispatch(target)
+    guard execute else { return (target, nil) }
+    return (target, try dispatch(target))
 }
 
 func setURL(_ element: AXUIElement) -> String? {
@@ -277,26 +357,20 @@ func windowNumberRecord(_ element: AXUIElement) -> [String: Any] {
 
 func mapperControl(in setWindow: AXUIElement, deviceTitle: String) throws -> AXUIElement {
     let nodes = try descendants(setWindow)
-    let named = nodes.filter { text($0.element, kAXDescriptionAttribute as String) == controlDescription }
-    guard named.count == 1, let target = named.first else {
-        throw NSError(domain: "Mapper", code: 9, userInfo: [NSLocalizedDescriptionKey: "named mapper checkbox must occur exactly once in the exact Set"])
-    }
-    guard role(target.element) == (kAXCheckBoxRole as String),
-          (axValue(target.element, kAXEnabledAttribute as String) as? NSNumber)?.boolValue == true else {
-        throw NSError(domain: "Mapper", code: 10, userInfo: [NSLocalizedDescriptionKey: "named mapper control is not an enabled AXCheckBox"])
-    }
-    guard let device = target.parentChain.first(where: {
-        role($0) == (kAXGroupRole as String)
-            && identifier($0) == deviceIdentifier
-            && text($0, kAXTitleAttribute as String) == deviceTitle
-    }) else {
-        throw NSError(domain: "Mapper", code: 11, userInfo: [NSLocalizedDescriptionKey: "checkbox is not descended from the exact first device"])
-    }
-    guard actionNames(target.element).contains(kAXPressAction as String) else {
-        throw NSError(domain: "Mapper", code: 12, userInfo: [NSLocalizedDescriptionKey: "named mapper checkbox does not support AXPress"])
-    }
-    _ = device
-    return target.element
+    return try resolveMapperControl(
+        nodes: nodes,
+        controlDescription: controlDescription,
+        deviceIdentifier: deviceIdentifier,
+        deviceTitle: deviceTitle,
+        checkboxRole: kAXCheckBoxRole as String,
+        groupRole: kAXGroupRole as String,
+        description: { text($0, kAXDescriptionAttribute as String) },
+        role: role,
+        enabled: { (axValue($0, kAXEnabledAttribute as String) as? NSNumber)?.boolValue == true },
+        identifier: identifier,
+        title: { text($0, kAXTitleAttribute as String) },
+        supportsPress: { actionNames($0).contains(kAXPressAction as String) }
+    )
 }
 
 func viewRecord(_ setWindow: AXUIElement) throws -> [String: Any] {
@@ -363,11 +437,18 @@ func main() {
     do {
         if options.action == "launch" {
             let (_, app, setWindow) = try appAndSet(options)
-            let target = try mapperControl(in: setWindow, deviceTitle: options.deviceTitle)
-            let windowsBefore = try appWindows(app)
-            guard !windowsBefore.contains(where: { text($0, kAXTitleAttribute as String) == mapperWindowTitle }) else {
-                throw NSError(domain: "Mapper", code: 21, userInfo: [NSLocalizedDescriptionKey: "a mapper with the exact title already exists before launch"])
-            }
+            var windowsBefore: [AXUIElement] = []
+            let (target, actionResult) = try resolveBeforeDispatch(
+                resolve: { try mapperControl(in: setWindow, deviceTitle: options.deviceTitle) },
+                preDispatch: { _ in
+                    windowsBefore = try appWindows(app)
+                    guard !windowsBefore.contains(where: { text($0, kAXTitleAttribute as String) == mapperWindowTitle }) else {
+                        throw NSError(domain: "Mapper", code: 21, userInfo: [NSLocalizedDescriptionKey: "a mapper with the exact title already exists before launch"])
+                    }
+                },
+                execute: options.execute,
+                dispatch: { AXUIElementPerformAction($0, kAXPressAction as CFString) }
+            )
             if !options.execute {
                 emit(["format": receiptFormat, "status": "preflight_ready", "read_only": true, "dispatch_count": 0,
                       "target": ["role": "AXCheckBox", "description": controlDescription, "identity": identity(target),
@@ -375,7 +456,9 @@ func main() {
                       "set_url": expectedURL(options.setURL) ?? ""])
                 return
             }
-            let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
+            guard let result = actionResult else {
+                throw NSError(domain: "Mapper", code: 26, userInfo: [NSLocalizedDescriptionKey: "launch dispatch was not performed"])
+            }
             guard result == .success else {
                 emit(["format": receiptFormat, "status": "outcome_unknown", "read_only": false, "dispatch_count": 1,
                       "action": "AXPress", "target_identity": identity(target),

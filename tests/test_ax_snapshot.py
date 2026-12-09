@@ -391,6 +391,9 @@ print("typed focus ownership relation states preserved")
         apply_end = source.index("\nfunc children(_ element", apply_start)
         helper = source[helper_start:reference_start] + source[apply_start:apply_end]
         self.assertIn("return decodeChildren(value: value, error: error)", source)
+        self.assertIn("AXUIElementGetAttributeValueCount(", source)
+        self.assertIn("countError: countError.rawValue", source)
+        self.assertIn('record["children_count_error"]', source)
         self.assertEqual(source.count("applyChildrenRead("), 2)
         self.assertIn('"children_unverified": anyChildrenUnverified', source)
 
@@ -448,6 +451,23 @@ check(decodeChildren(value: nil, error: otherError, decodeArray: { $0 as? [NSObj
       unverified: true, truncatedExpected: true, elementCount: 0)
 check(decodeChildren(value: nil, error: noValue, decodeArray: { $0 as? [NSObject] }),
       state: "no_value", error: noValue, depth: 2, maxDepth: 2,
+      unverified: true, truncatedExpected: false, elementCount: 0)
+let countedEmpty = decodeChildren(value: nil, error: noValue,
+                                  countError: AXError.success.rawValue, count: 0,
+                                  decodeArray: { $0 as? [NSObject] })
+check(countedEmpty, state: "counted_empty", error: noValue, depth: 2, maxDepth: 2,
+      unverified: false, truncatedExpected: false, elementCount: 0)
+precondition(countedEmpty.countError == AXError.success.rawValue)
+precondition(countedEmpty.count == 0)
+let countedNonEmpty = decodeChildren(value: nil, error: noValue,
+                                     countError: AXError.success.rawValue, count: 1,
+                                     decodeArray: { $0 as? [NSObject] })
+check(countedNonEmpty, state: "no_value", error: noValue, depth: 2, maxDepth: 2,
+      unverified: true, truncatedExpected: false, elementCount: 0)
+let countReadError = decodeChildren(value: nil, error: noValue,
+                                    countError: otherError, count: nil,
+                                    decodeArray: { $0 as? [NSObject] })
+check(countReadError, state: "no_value", error: noValue, depth: 2, maxDepth: 2,
       unverified: true, truncatedExpected: false, elementCount: 0)
 print("AXChildren unverified states and depth limits preserved")
 """
