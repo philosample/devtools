@@ -1149,9 +1149,9 @@ def _capture_profile(
         )
         report = outcome.get("transport", {})
         attempt_id_matches = (
-            profile_name != "row5-stock-random"
-            or isinstance(report, dict)
+            isinstance(report, dict)
             and report.get("attempt_id") == attempt_id == outcome.get("attempt_id")
+            and report.get("phase") != "native-helper-attempt-mismatch"
         )
         artifacts = {}
         expected_artifacts = {"capture": capture, "transport": report}
@@ -1210,6 +1210,7 @@ def _capture_profile(
             },
             "ready": ready,
             "capture_run_id_matches": capture_id_matches,
+            "attempt_id_matches": attempt_id_matches,
             "capture": capture,
             "transport_outcome": outcome,
             "timing": timing,

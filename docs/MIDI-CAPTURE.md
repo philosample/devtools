@@ -183,12 +183,15 @@ running; saved Set values and archived AX snapshots are not current preflight
 inputs.
 
 Each capture-play attempt has an `attempt_id`; the paired transport receipt
-uses that same ID. The one-case envelope reports fresh READY, packet overlap
-inside the actual Play-press/Stop-press interval, raw three-byte MIDI note-on
-and note-off balance, and the separate observed Stop-off-to-packet-collection
-tail. The transport helper records Play and Stop press timestamps at dispatch
-and the corresponding Live readback timestamps separately. READY, callback,
-capture-boundary, and transport timestamps use Swift's
+uses that same ID. Before normalizing or saving the wrapper receipt, Python
+requires the native terminal Play report to echo the exact ID supplied to that
+helper. Missing or foreign IDs refuse the capture-play result and mark the
+transport outcome unknown for manual inspection. The one-case envelope reports
+fresh READY, packet overlap inside the actual Play-press/Stop-press interval,
+raw three-byte MIDI note-on and note-off balance, and the separate observed
+Stop-off-to-packet-collection tail. The transport helper records Play and Stop
+press timestamps at dispatch and the corresponding Live readback timestamps
+separately. READY, callback, capture-boundary and transport timestamps use Swift's
 `DispatchTime.now().uptimeNanoseconds` source API; this is source-level clock
 basis evidence, not a claim that a native Live run has been accepted. Raw
 note-release balance only covers complete three-byte channel note messages in
