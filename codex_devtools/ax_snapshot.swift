@@ -162,14 +162,53 @@ func elementRecord(_ element: AXUIElement, index: Int, parent: Int?, depth: Int)
     return record
 }
 
-func children(_ element: AXUIElement) -> ([AXUIElement], Int32?) {
-    let (value, error) = axValue(element, kAXChildrenAttribute as String)
-    guard let value, let array = value as? [AXUIElement] else { return ([], error) }
-    return (array, nil)
+struct ChildrenRead<Element> {
+    let elements: [Element]
+    let error: Int32?
+    let state: String
+    let unverified: Bool
+    let truncated: Bool
 }
 
-func childrenErrorIndicatesLeaf(_ error: Int32?) -> Bool {
-    error == AXError.noValue.rawValue
+func decodeChildren<Element>(
+    value: Any?,
+    error: Int32?,
+    decodeArray: (Any) -> [Element]?
+) -> ChildrenRead<Element> {
+    if let error {
+        if error == AXError.noValue.rawValue {
+            return ChildrenRead(elements: [], error: error, state: "no_value", unverified: true, truncated: false)
+        }
+        return ChildrenRead(elements: [], error: error, state: "error", unverified: true, truncated: true)
+    }
+    guard let value, let elements = decodeArray(value) else {
+        return ChildrenRead(elements: [], error: -1, state: "malformed", unverified: true, truncated: true)
+    }
+    return ChildrenRead(elements: elements, error: nil, state: "array", unverified: false, truncated: false)
+}
+
+func applyChildrenRead<Element>(
+    _ result: ChildrenRead<Element>,
+    depth: Int,
+    maxDepth: Int,
+    to record: inout [String: Any],
+    truncated: inout Bool,
+    childrenUnverified: inout Bool
+) -> [Element] {
+    record["children_state"] = result.state
+    if let error = result.error { record["children_error"] = error }
+    if result.truncated { truncated = true }
+    if result.unverified { childrenUnverified = true }
+    if depth >= maxDepth && !result.elements.isEmpty {
+        truncated = true
+        childrenUnverified = true
+    }
+    return result.elements
+}
+
+func children(_ element: AXUIElement) -> ChildrenRead<AXUIElement> {
+    let (value, error) = axValue(element, kAXChildrenAttribute as String)
+    return decodeChildren(value: value, error: error) { $0 as? [AXUIElement] }
 }
 
 func insertUniqueElement<Element>(
@@ -222,6 +261,7 @@ func main() {
 
     var total = 0
     var anyTruncated = windows.count > maximumWindows
+    var anyChildrenUnverified = false
     var trees: [[String: Any]] = []
     for (windowIndex, window) in selected {
         if windowIndex < windowRecords.count {
@@ -254,19 +294,34 @@ func main() {
             records.append(elementRecord(element, index: index, parent: parent, depth: depth))
             total += 1
             if depth < options.maxDepth {
-                let (childElements, childrenError) = children(element)
-                if let childrenError { records[records.count - 1]["children_error"] = childrenError }
+                let childRead = children(element)
+                var nodeRecord = records[records.count - 1]
+                let childElements = applyChildrenRead(
+                    childRead,
+                    depth: depth,
+                    maxDepth: options.maxDepth,
+                    to: &nodeRecord,
+                    truncated: &anyTruncated,
+                    childrenUnverified: &anyChildrenUnverified
+                )
+                records[records.count - 1] = nodeRecord
                 for child in childElements {
                     if total + queue.count >= options.maxElements { anyTruncated = true; break }
                     queue.append((child, index, depth + 1))
                 }
-                if childrenError != nil && !childrenErrorIndicatesLeaf(childrenError) { anyTruncated = true }
             } else {
-                let (childElements, childrenError) = children(element)
-                if let childrenError { records[records.count - 1]["children_error"] = childrenError }
-                if !childElements.isEmpty || (childrenError != nil && !childrenErrorIndicatesLeaf(childrenError)) {
-                    anyTruncated = true
-                }
+                let childRead = children(element)
+                var nodeRecord = records[records.count - 1]
+                let childElements = applyChildrenRead(
+                    childRead,
+                    depth: depth,
+                    maxDepth: options.maxDepth,
+                    to: &nodeRecord,
+                    truncated: &anyTruncated,
+                    childrenUnverified: &anyChildrenUnverified
+                )
+                records[records.count - 1] = nodeRecord
+                _ = childElements
             }
         }
         if !queue.isEmpty { anyTruncated = true }
@@ -285,7 +340,7 @@ func main() {
         "permission": "Accessibility already trusted; no prompt requested",
         "target": ["pid": options.pid, "process_name": app.localizedName ?? "", "bundle_identifier": app.bundleIdentifier ?? "",
                    "launch_date": app.launchDate.map { formatter.string(from: $0) } ?? ""],
-        "bounds": ["max_elements": options.maxElements, "max_depth": options.maxDepth, "max_windows": maximumWindows, "windows_observed": windowRecords.count, "window_count": windows.count, "windows_truncated": windows.count > maximumWindows, "elements_observed": total, "truncated": anyTruncated, "window_title_filter": windowTitleFilter],
+        "bounds": ["max_elements": options.maxElements, "max_depth": options.maxDepth, "max_windows": maximumWindows, "windows_observed": windowRecords.count, "window_count": windows.count, "windows_truncated": windows.count > maximumWindows, "elements_observed": total, "truncated": anyTruncated, "children_unverified": anyChildrenUnverified, "window_title_filter": windowTitleFilter],
         "windows": windowRecords,
         "trees": trees
     ]
