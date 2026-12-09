@@ -255,6 +255,130 @@ print("distinct collision retained; equal object deduplicated")
         self.assertIn('windowRecord["document"] = bounded', source)
 
     @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_exact_window_focus_relations_use_cf_equal_and_preserve_unknowns(self):
+        source = (
+            Path(ax_snapshot.__file__)
+            .with_name("ax_snapshot.swift")
+            .read_text(encoding="utf-8")
+        )
+        helper_start = source.index("struct AXElementReferenceRead<Element>")
+        helper_end = source.index("\nfunc decodeAXUIElementReference", helper_start)
+        helper = source[helper_start:helper_end]
+        self.assertIn("equal: sameAXElement", source)
+        self.assertIn("func sameAXElement<Element: AnyObject>", source)
+        self.assertIn("sameAXElement(lhs, rhs)", source)
+        self.assertIn(
+            "if let exactWindowTitle = options.windowTitle, selected.count == 1", source
+        )
+        self.assertIn('result["focus_comparison"] = focusRelationRecord(', source)
+        self.assertNotIn("CGEventPost", source)
+        self.assertNotIn("AXPress", source)
+
+        harness = (
+            """import ApplicationServices
+import CoreFoundation
+import Foundation
+
+"""
+            + helper
+            + """
+
+final class Handle: NSObject {
+    let name: String
+    init(_ name: String) { self.name = name }
+    override var hash: Int { 7 }
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? Handle else { return false }
+        return name == other.name
+    }
+}
+
+let selected = Handle("mapper")
+let equalCopy = Handle("mapper")
+let setWindow = Handle("set")
+let equal: (Handle, Handle) -> Bool = sameAXElement
+let noValue = AXError.noValue.rawValue
+let unsupported = AXError.attributeUnsupported.rawValue
+let otherError: Int32 = -25200
+
+func read(_ handle: Handle) -> AXElementReferenceRead<Handle> {
+    decodeAXElementReference(value: handle, axError: nil) { $0 as? Handle }
+}
+func relation(_ read: AXElementReferenceRead<Handle>) -> [String: Any] {
+    axElementRelationRecord(read, selectedWindow: selected, equal: equal)
+}
+func state(_ record: [String: Any]) -> String? { record["state"] as? String }
+
+precondition(CFHash(selected as CFTypeRef) == CFHash(setWindow as CFTypeRef))
+precondition(!CFEqual(selected as CFTypeRef, setWindow as CFTypeRef))
+let equalRelation = relation(read(equalCopy))
+precondition(state(equalRelation) == "present")
+precondition(equalRelation["relation_to_selected_window"] as? String == "equal")
+let differentRelation = relation(read(setWindow))
+precondition(state(differentRelation) == "present")
+precondition(differentRelation["relation_to_selected_window"] as? String == "different")
+
+let noValueRead = decodeAXElementReference(value: nil, axError: noValue) { $0 as? Handle }
+let unsupportedRead = decodeAXElementReference(value: nil, axError: unsupported) { $0 as? Handle }
+let errorRead = decodeAXElementReference(value: nil, axError: otherError) { $0 as? Handle }
+let nilRead = decodeAXElementReference(value: nil, axError: nil) { $0 as? Handle }
+let wrongTypeRead = decodeAXElementReference(value: "wrong type", axError: nil) { $0 as? Handle }
+for (read, expectedState, expectedError) in [
+    (noValueRead, "no_value", Optional(noValue)),
+    (unsupportedRead, "unsupported", Optional(unsupported)),
+    (errorRead, "error", Optional(otherError)),
+    (nilRead, "success_nil", nil),
+    (wrongTypeRead, "wrong_type", nil)
+] {
+    let record = relation(read)
+    precondition(state(record) == expectedState)
+    precondition((record["ax_error"] as? Int32) == expectedError)
+    precondition(record["relation_to_selected_window"] == nil)
+}
+
+let evidence = focusRelationRecord(
+    selectedWindow: selected, selectedWindowIndex: 3, selectedWindowTitle: "[mapper]",
+    focusedWindow: read(equalCopy), focusedUIElement: read(setWindow),
+    focusedElementWindow: read(setWindow), equal: equal
+)
+let appWindow = evidence["app_focused_window"] as! [String: Any]
+let focusElement = evidence["app_focused_ui_element"] as! [String: Any]
+let owner = evidence["focused_ui_element_ax_window"] as! [String: Any]
+precondition(appWindow["relation_to_selected_window"] as? String == "equal")
+precondition(state(focusElement) == "present")
+precondition(owner["relation_to_selected_window"] as? String == "different")
+
+let blockedEvidence = focusRelationRecord(
+    selectedWindow: selected, selectedWindowIndex: 3, selectedWindowTitle: "[mapper]",
+    focusedWindow: read(equalCopy), focusedUIElement: noValueRead,
+    focusedElementWindow: nil, equal: equal
+)
+let blockedOwner = blockedEvidence["focused_ui_element_ax_window"] as! [String: Any]
+precondition(blockedOwner["state"] as? String == "unreadable")
+precondition(blockedOwner["blocked_by"] as? String == "focused_ui_element")
+print("typed focus ownership relation states preserved")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ax-focus-relation-boundary.swift"
+            binary_path = Path(directory) / "ax-focus-relation-boundary"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn(
+                "typed focus ownership relation states preserved", executed.stdout
+            )
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
     def test_axchildren_decoder_preserves_unknowns_and_depth_limits(self):
         source = (
             Path(ax_snapshot.__file__)
@@ -262,8 +386,10 @@ print("distinct collision retained; equal object deduplicated")
             .read_text(encoding="utf-8")
         )
         helper_start = source.index("struct ChildrenRead<Element>")
-        helper_end = source.index("\nfunc children(_ element", helper_start)
-        helper = source[helper_start:helper_end]
+        reference_start = source.index("\nstruct AXElementReferenceRead", helper_start)
+        apply_start = source.index("\nfunc applyChildrenRead", reference_start)
+        apply_end = source.index("\nfunc children(_ element", apply_start)
+        helper = source[helper_start:reference_start] + source[apply_start:apply_end]
         self.assertIn("return decodeChildren(value: value, error: error)", source)
         self.assertEqual(source.count("applyChildrenRead("), 2)
         self.assertIn('"children_unverified": anyChildrenUnverified', source)

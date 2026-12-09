@@ -48,12 +48,24 @@ python3 -m codex_devtools ax snapshot --pid "$LIVE_PID" \
   --window-title "[tr1000_expression_editor]" --max-elements 2048 --max-depth 32
 ```
 
-Within that selected mapper tree, `focused: true` is the AXFocused descendant
+When an exact `--window-title` is provided, the snapshot also reports a
+`focus_comparison` for that selected window. It reads the app's
+`AXFocusedWindow`, `AXFocusedUIElement`, and, when that element is readable, its
+`AXWindow` owner during the same helper invocation. Readable window handles are
+compared directly to the selected window with Core Foundation `CFEqual`; the
+relation is explicitly `equal` or `different`. Unreadable values carry typed
+`state` values (`no_value`, `unsupported`, `error`, `success_nil`, or
+`wrong_type`) and raw AX error codes when available. No window number, title,
+or hash is used as an identity substitute.
+
+Within the selected mapper tree, `focused: true` is the AXFocused descendant
 reported for that node; inspect `attribute_errors.focused`, both truncation
 flags, and `bounds.children_unverified` before interpreting missing results.
-This snapshot does not send a key,
-prove a traversal step, or reconcile the app-global focused element with the
-mapper-local tree. Compare it with any app-global owner evidence separately.
+The cross-field observations are sequential, not atomic, and handles are not
+serialized for cross-invocation identity. The focused element's owner being
+equal to the selected window does not establish that the focused element is a
+descendant in the returned tree or that any action is eligible. The snapshot
+does not send a key or prove a traversal step. It remains read-only.
 
 The versioned top-level shape is:
 
@@ -75,9 +87,19 @@ The versioned top-level shape is:
     {"index": 0, "depth": 0, "role": "window", "title": "Settings",
      "description": "...", "value": false, "enabled": true,
      "focused": false, "focused_state": "false"}
-  ]}]
+  ]}],
+  "focus_comparison": {
+    "selected_window": {"index": 0, "title": "Settings"},
+    "app_focused_window": {"state": "present", "relation_to_selected_window": "equal"},
+    "app_focused_ui_element": {"state": "present"},
+    "focused_ui_element_ax_window": {"state": "present", "relation_to_selected_window": "different"}
+  }
 }
 ```
+
+`focus_comparison` is omitted unless an exact window title uniquely selects
+one inventoried window. Its `selected_window.index` refers to the matching
+`windows` entry, including that entry's `AXDocument` read state/value.
 
 Optional AX attributes are omitted when unavailable. `focused_state` is always
 present for a read of `AXFocused`, including `absent`, `unsupported`, `error`,
