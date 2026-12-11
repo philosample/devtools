@@ -32,7 +32,12 @@ SET_SHA256 = "a" * 64
 
 
 def launcher_snapshot(
-    *, url=SET_URL, role="AXCheckBox", enabled=True, device_title=DEVICE_TITLE
+    *,
+    url=SET_URL,
+    role="AXCheckBox",
+    enabled=True,
+    device_title=DEVICE_TITLE,
+    value=0,
 ):
     elements = [
         {
@@ -57,6 +62,7 @@ def launcher_snapshot(
             "role": role,
             "description": CONTROL_DESCRIPTION,
             "enabled": enabled,
+            "value": value,
             "identity": "mapper-checkbox-id",
         },
     ]
@@ -179,6 +185,15 @@ class LiveMapperGestureTests(unittest.TestCase):
         self.assertEqual(result["device"]["identifier"], "TrackView.Device[0]")
         self.assertEqual(result["control"]["description"], CONTROL_DESCRIPTION)
         self.assertTrue(result["control"]["enabled"])
+        self.assertEqual(
+            resolve_launcher_target(
+                launcher_snapshot(value=0.0),
+                pid=PID,
+                set_url=SET_URL,
+                device_title=DEVICE_TITLE,
+            )["control"]["description"],
+            CONTROL_DESCRIPTION,
+        )
 
     def test_actual_launcher_refuses_missing_or_unverified_children_before_native(self):
         for children_unverified in (True, None):
@@ -194,6 +209,50 @@ class LiveMapperGestureTests(unittest.TestCase):
                 ),
                 patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
                 self.assertRaisesRegex(ValueError, "children must be verified"),
+            ):
+                launch_mapper(
+                    PID,
+                    set_url=SET_URL,
+                    expected_set_sha256=SET_SHA256,
+                    device_title=DEVICE_TITLE,
+                    execute=True,
+                )
+            dispatch.assert_not_called()
+
+    def test_actual_launcher_requires_explicit_numeric_zero_before_native(self):
+        for invalid_value in (True, False, 1, -1, "0", "off"):
+            value = launcher_snapshot(value=invalid_value)
+            with (
+                self.subTest(invalid_value=invalid_value),
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot", return_value=value
+                ),
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                self.assertRaisesRegex(ValueError, "explicitly numeric zero"),
+            ):
+                launch_mapper(
+                    PID,
+                    set_url=SET_URL,
+                    expected_set_sha256=SET_SHA256,
+                    device_title=DEVICE_TITLE,
+                    execute=True,
+                )
+            dispatch.assert_not_called()
+
+        for unreadable in ("missing", "reported_error", "error_with_value"):
+            value = launcher_snapshot()
+            control = value["trees"][0]["elements"][2]
+            if unreadable != "error_with_value":
+                del control["value"]
+            if unreadable != "missing":
+                control["attribute_errors"] = {"value": -25205}
+            with (
+                self.subTest(unreadable=unreadable),
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot", return_value=value
+                ),
+                patch("codex_devtools.live_mapper_gesture._run_native") as dispatch,
+                self.assertRaisesRegex(ValueError, "explicitly numeric zero"),
             ):
                 launch_mapper(
                     PID,
@@ -660,6 +719,10 @@ print("AXChildren noValue leaf requires successful zero count")
             launch,
         )
         self.assertIn("resolveBeforeDispatch(", launch)
+        self.assertIn(
+            "try requireExplicitNumericZero(axValue(target, kAXValueAttribute as String))",
+            launch,
+        )
 
         harness = (
             "import ApplicationServices\nimport Foundation\n"
@@ -673,6 +736,7 @@ final class FakeNode {
     let role: String
     let description: String?
     let enabled: Bool
+    var value: Any?
     let identifier: String?
     let title: String?
     let press: Bool
@@ -680,12 +744,14 @@ final class FakeNode {
     var noValueCount: (error: Int32, count: Int)?
 
     init(_ name: String, role: String, description: String? = nil,
-         enabled: Bool = true, identifier: String? = nil,
+         enabled: Bool = true, value: Any? = NSNumber(value: Int32(0)),
+         identifier: String? = nil,
          title: String? = nil, press: Bool = true) {
         self.name = name
         self.role = role
         self.description = description
         self.enabled = enabled
+        self.value = value
         self.identifier = identifier
         self.title = title
         self.press = press
@@ -727,7 +793,10 @@ func launch(_ root: FakeNode, execute: Bool = true,
             calls: CallCounts = CallCounts()) throws -> (FakeNode, String?, CallCounts) {
     let (target, result) = try resolveBeforeDispatch(
         resolve: { try resolve(root) },
-        preDispatch: { _ in calls.preflights += 1 },
+        preDispatch: { target in
+            calls.preflights += 1
+            try requireExplicitNumericZero(target.value)
+        },
         execute: execute,
         dispatch: { target in calls.dispatches += 1; return target.name }
     )
@@ -765,6 +834,19 @@ for countResult in [(AXError.success.rawValue, 1),
     } catch {
         precondition(error is NSError)
         precondition(calls.preflights == 0 && calls.dispatches == 0)
+    }
+}
+
+for invalidValue: Any? in [nil, NSNumber(value: Int32(1)), NSNumber(value: false), "0"] {
+    let (root, target) = validTree()
+    target.value = invalidValue
+    let calls = CallCounts()
+    do {
+        _ = try launch(root, calls: calls)
+        fatalError("nonzero, Boolean, string, or missing AX value unexpectedly dispatched")
+    } catch {
+        precondition(error is NSError)
+        precondition(calls.preflights == 1 && calls.dispatches == 0)
     }
 }
 

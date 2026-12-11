@@ -276,6 +276,15 @@ func resolveMapperControl<Element>(
     return target.element
 }
 
+func requireExplicitNumericZero(_ value: Any?) throws {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) == CFNumberGetTypeID(),
+          number.doubleValue.isFinite,
+          number.doubleValue == 0 else {
+        throw NSError(domain: "Mapper", code: 27, userInfo: [NSLocalizedDescriptionKey: "named mapper checkbox value must be a readable numeric zero before AXPress"])
+    }
+}
+
 func resolveBeforeDispatch<Target, Result>(
     resolve: () throws -> Target,
     preDispatch: (Target) throws -> Void,
@@ -547,11 +556,12 @@ func main() {
             var windowsBefore: [AXUIElement] = []
             let (target, actionResult) = try resolveBeforeDispatch(
                 resolve: { try mapperControl(in: setWindow, deviceTitle: options.deviceTitle) },
-                preDispatch: { _ in
+                preDispatch: { target in
                     windowsBefore = try appWindows(app)
                     guard !windowsBefore.contains(where: { text($0, kAXTitleAttribute as String) == mapperWindowTitle }) else {
                         throw NSError(domain: "Mapper", code: 21, userInfo: [NSLocalizedDescriptionKey: "a mapper with the exact title already exists before launch"])
                     }
+                    try requireExplicitNumericZero(axValue(target, kAXValueAttribute as String))
                 },
                 execute: options.execute,
                 dispatch: { AXUIElementPerformAction($0, kAXPressAction as CFString) }
