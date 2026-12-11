@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -487,6 +487,103 @@ class LiveMapperGestureTests(unittest.TestCase):
         tab_dispatch = source.index("keyDown.postToPid(options.pid)")
         self.assertLess(owner_gate, tab_dispatch)
         self.assertNotIn("CFHash(focus)", source)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/xcrun").exists(),
+        "macOS Swift toolchain required",
+    )
+    def test_compiled_and_interpreted_swift_ax_reference_decoder_refuses_bad_values(
+        self,
+    ):
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_mapper_gesture.swift"
+        )
+        interpreted = subprocess.run(
+            ["/usr/bin/swift", str(script), "--ax-reference-contract-test"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(interpreted.returncode, 0, interpreted.stderr)
+        self.assertEqual(json.loads(interpreted.stdout)["status"], "passed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "live-mapper-ax-reference-check"
+            compiled = subprocess.run(
+                [
+                    "/usr/bin/xcrun",
+                    "swiftc",
+                    "-framework",
+                    "ApplicationServices",
+                    "-framework",
+                    "AppKit",
+                    "-framework",
+                    "CoreGraphics",
+                    "-framework",
+                    "CryptoKit",
+                    str(script),
+                    "-o",
+                    str(binary),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary), "--ax-reference-contract-test"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            receipt = json.loads(executed.stdout)
+            self.assertEqual(receipt["status"], "passed")
+            self.assertGreaterEqual(receipt["cases"], 10)
+            self.assertEqual(receipt["ax_attribute_messages"], 0)
+
+    def test_public_launcher_cli_does_not_retry_after_native_helper_crash(self):
+        diagnostic = "Fatal error: Can't unsafeBitCast between types of different sizes"
+        with tempfile.TemporaryDirectory() as directory:
+            set_path = Path(directory) / "row3-probe.als"
+            set_bytes = b"pinned test Set bytes"
+            set_path.write_bytes(set_bytes)
+            set_hash = hashlib.sha256(set_bytes).hexdigest()
+            native_helper = Mock(side_effect=ValueError(diagnostic))
+            error = io.StringIO()
+            with (
+                patch(
+                    "codex_devtools.live_mapper_gesture.snapshot",
+                    return_value=launcher_snapshot(url=set_path.resolve().as_uri()),
+                ),
+                patch(
+                    "codex_devtools.live_mapper_gesture._run_native",
+                    native_helper,
+                ),
+                patch("sys.stderr", error),
+            ):
+                result = main(
+                    [
+                        "ax",
+                        "live-mapper",
+                        "--pid",
+                        str(PID),
+                        "--set",
+                        str(set_path),
+                        "--set-sha256",
+                        set_hash,
+                        "--device-title",
+                        DEVICE_TITLE,
+                        "--execute",
+                    ]
+                )
+            self.assertEqual(result, 2)
+            self.assertEqual(native_helper.call_count, 1)
+            self.assertIn(diagnostic, error.getvalue())
 
     @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
     def test_swift_no_value_children_accepts_only_successful_zero_count(self):
