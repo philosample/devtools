@@ -181,6 +181,17 @@ def resolve_launcher_target(
     target = named[0]
     if target.get("role") != CONTROL_ROLE or target.get("enabled") is not True:
         raise ValueError("named mapper control is not an enabled AXCheckBox")
+    target_value = target.get("value")
+    attribute_errors = target.get("attribute_errors", {})
+    if (
+        not isinstance(attribute_errors, dict)
+        or "value" in attribute_errors
+        or type(target_value) not in {int, float}
+        or target_value != 0
+    ):
+        raise ValueError(
+            "named mapper checkbox value must be explicitly numeric zero before dispatch"
+        )
     if target.get("identity") is None:
         raise ValueError("named mapper control has no native AX identity")
 

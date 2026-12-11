@@ -157,6 +157,15 @@ func axValue(_ element: AXUIElement, _ name: String) -> Any? {
     return value
 }
 
+func decodeAXUIElementReference(_ value: Any?) -> AXUIElement? {
+    guard let value else { return nil }
+    let reference = value as CFTypeRef
+    guard CFGetTypeID(reference) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(reference, to: AXUIElement.self)
+}
+
+typealias AXAttributeValueReader = (AXUIElement, String) -> Any?
+
 func text(_ element: AXUIElement, _ name: String) -> String? {
     axValue(element, name) as? String
 }
@@ -267,6 +276,15 @@ func resolveMapperControl<Element>(
     return target.element
 }
 
+func requireExplicitNumericZero(_ value: Any?) throws {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) == CFNumberGetTypeID(),
+          number.doubleValue.isFinite,
+          number.doubleValue == 0 else {
+        throw NSError(domain: "Mapper", code: 27, userInfo: [NSLocalizedDescriptionKey: "named mapper checkbox value must be a readable numeric zero before AXPress"])
+    }
+}
+
 func resolveBeforeDispatch<Target, Result>(
     resolve: () throws -> Target,
     preDispatch: (Target) throws -> Void,
@@ -339,11 +357,14 @@ func mapperWindow(_ app: AXUIElement, title expectedTitle: String) throws -> AXU
     return match
 }
 
-func focusedElementOwner(_ app: AXUIElement) -> AXUIElement? {
-    guard let raw = axValue(app, kAXFocusedUIElementAttribute as String) else { return nil }
-    let element = unsafeBitCast(raw, to: AXUIElement.self)
-    guard let owner = axValue(element, kAXWindowAttribute as String) else { return nil }
-    return unsafeBitCast(owner, to: AXUIElement.self)
+func focusedElementOwner(
+    _ app: AXUIElement,
+    readAttribute: AXAttributeValueReader = axValue
+) -> AXUIElement? {
+    guard let rawElement = readAttribute(app, kAXFocusedUIElementAttribute as String),
+          let element = decodeAXUIElementReference(rawElement),
+          let rawOwner = readAttribute(element, kAXWindowAttribute as String) else { return nil }
+    return decodeAXUIElementReference(rawOwner)
 }
 
 func windowNumberRecord(_ element: AXUIElement) -> [String: Any] {
@@ -384,9 +405,104 @@ func viewRecord(_ setWindow: AXUIElement) throws -> [String: Any] {
     return ["role": "AXGroup", "identifier": id, "identity": identity(view)]
 }
 
-func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
-    guard let raw = axValue(app, "AXFocusedWindow") else { return nil }
-    return unsafeBitCast(raw, to: AXUIElement.self)
+func focusedWindow(
+    _ app: AXUIElement,
+    readAttribute: AXAttributeValueReader = axValue
+) -> AXUIElement? {
+    decodeAXUIElementReference(readAttribute(app, "AXFocusedWindow"))
+}
+
+func runAXReferenceDecodeContractTests() -> Never {
+    let app = AXUIElementCreateApplication(pid_t(ProcessInfo.processInfo.processIdentifier))
+    let focused = AXUIElementCreateApplication(pid_t(ProcessInfo.processInfo.processIdentifier))
+    let owner = AXUIElementCreateApplication(pid_t(ProcessInfo.processInfo.processIdentifier))
+    let focusedReference = focused as CFTypeRef
+    let ownerReference = owner as CFTypeRef
+    var cases = 0
+
+    guard let decoded = decodeAXUIElementReference(focusedReference as Any),
+          CFEqual(decoded as CFTypeRef, focusedReference) else {
+        fail("AX reference decoder rejected a real CF AXUIElement", code: 31)
+    }
+    cases += 1
+    guard decodeAXUIElementReference(nil) == nil else {
+        fail("AX reference decoder accepted nil", code: 31)
+    }
+    cases += 1
+    guard decodeAXUIElementReference("not an AXUIElement") == nil else {
+        fail("AX reference decoder accepted a CFString", code: 31)
+    }
+    cases += 1
+    guard decodeAXUIElementReference(NSNumber(value: 7)) == nil else {
+        fail("AX reference decoder accepted a CFNumber", code: 31)
+    }
+    cases += 1
+
+    let validWindow = focusedWindow(app) { _, attribute in
+        attribute == "AXFocusedWindow" ? focusedReference as Any : nil
+    }
+    guard let validWindow, CFEqual(validWindow as CFTypeRef, focusedReference) else {
+        fail("focused-window reader did not decode the real CF AXUIElement", code: 31)
+    }
+    cases += 1
+    guard focusedWindow(app, readAttribute: { _, _ in nil }) == nil else {
+        fail("focused-window reader accepted an AX read error", code: 31)
+    }
+    cases += 1
+    guard focusedWindow(app, readAttribute: { _, _ in "wrong CF type" }) == nil else {
+        fail("focused-window reader accepted a wrong CF type", code: 31)
+    }
+    cases += 1
+
+    var ownerReadCount = 0
+    let validOwner = focusedElementOwner(app) { element, attribute in
+        ownerReadCount += 1
+        if attribute == (kAXFocusedUIElementAttribute as String) {
+            return focusedReference as Any
+        }
+        if attribute == (kAXWindowAttribute as String),
+           CFEqual(element as CFTypeRef, focusedReference) {
+            return ownerReference as Any
+        }
+        return nil
+    }
+    guard let validOwner, CFEqual(validOwner as CFTypeRef, ownerReference), ownerReadCount == 2 else {
+        fail("focused-element owner reader did not decode valid AX references", code: 31)
+    }
+    cases += 1
+    var ownerReadAfterBadElement = false
+    let badFocusedElement = focusedElementOwner(app) { _, attribute in
+        if attribute == (kAXFocusedUIElementAttribute as String) { return NSNumber(value: 3) }
+        ownerReadAfterBadElement = true
+        return ownerReference as Any
+    }
+    guard badFocusedElement == nil, !ownerReadAfterBadElement else {
+        fail("focused-element owner reader continued after a wrong-type focused element", code: 31)
+    }
+    cases += 1
+    let missingFocusedElement = focusedElementOwner(app) { _, _ in nil }
+    guard missingFocusedElement == nil else {
+        fail("focused-element owner reader accepted a focused-element AX read error", code: 31)
+    }
+    cases += 1
+    let missingOwner = focusedElementOwner(app) { _, attribute in
+        attribute == (kAXFocusedUIElementAttribute as String) ? focusedReference as Any : nil
+    }
+    guard missingOwner == nil else {
+        fail("focused-element owner reader accepted an AXWindow read error", code: 31)
+    }
+    cases += 1
+    let wrongOwner = focusedElementOwner(app) { _, attribute in
+        attribute == (kAXFocusedUIElementAttribute as String) ? focusedReference as Any : "wrong owner type"
+    }
+    guard wrongOwner == nil else {
+        fail("focused-element owner reader accepted a wrong-type AXWindow", code: 31)
+    }
+    cases += 1
+
+    emit(["status": "passed", "cases": cases, "compiled_or_interpreted_helper": true,
+          "live_process_interaction": false, "ax_attribute_messages": 0])
+    exit(0)
 }
 
 func now() -> String {
@@ -440,11 +556,12 @@ func main() {
             var windowsBefore: [AXUIElement] = []
             let (target, actionResult) = try resolveBeforeDispatch(
                 resolve: { try mapperControl(in: setWindow, deviceTitle: options.deviceTitle) },
-                preDispatch: { _ in
+                preDispatch: { target in
                     windowsBefore = try appWindows(app)
                     guard !windowsBefore.contains(where: { text($0, kAXTitleAttribute as String) == mapperWindowTitle }) else {
                         throw NSError(domain: "Mapper", code: 21, userInfo: [NSLocalizedDescriptionKey: "a mapper with the exact title already exists before launch"])
                     }
+                    try requireExplicitNumericZero(axValue(target, kAXValueAttribute as String))
                 },
                 execute: options.execute,
                 dispatch: { AXUIElementPerformAction($0, kAXPressAction as CFString) }
@@ -570,5 +687,8 @@ func main() {
 
 if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--identity-contract-test" {
     runSyntheticIdentityContractTests()
+}
+if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--ax-reference-contract-test" {
+    runAXReferenceDecodeContractTests()
 }
 main()
