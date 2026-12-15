@@ -1,5 +1,6 @@
 """Policy and native-command boundary tests; no Live or AX actions are run."""
 
+import hashlib
 import io
 import json
 import shutil
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from codex_devtools.cli import main
 from codex_devtools.live_settings_tab import (
+    BETA_FORMAT,
     FORMAT,
     LIVE_BUNDLE_ID,
     run_live_settings_tab,
@@ -21,9 +23,24 @@ from codex_devtools.live_settings_tab import (
 PID = 12345
 WINDOW_TITLE = "Owned Test Set"
 GENERATION = "1700000000123456"
+BETA_APP_PATH = "/Applications/Ableton Live 12 Beta.app"
+BETA_EXECUTABLE_PATH = f"{BETA_APP_PATH}/Contents/MacOS/Live"
+SET_PATH = "/private/tmp/Markov Row7 Disconnected.als"
+SET_URL = "file:///private/tmp/Markov%20Row7%20Disconnected.als"
+SET_SHA256 = "a" * 64
 
 
-def report(*, execute=False, status=None):
+def beta_args():
+    return {
+        "beta_target": True,
+        "expected_app_bundle_path": BETA_APP_PATH,
+        "expected_executable_path": BETA_EXECUTABLE_PATH,
+        "expected_document_url": SET_URL,
+        "expected_set_sha256": SET_SHA256,
+    }
+
+
+def report(*, execute=False, status=None, beta_identity=None, verified=True):
     actions = {
         "activate": "not_attempted",
         "raise_source_window": "not_attempted",
@@ -46,8 +63,8 @@ def report(*, execute=False, status=None):
         selection_evidence = (
             "Tempo & MIDI radio-button AXValue was read back not selected"
         )
-    return {
-        "format": FORMAT,
+    value = {
+        "format": BETA_FORMAT if beta_identity is not None else FORMAT,
         "status": status or ("selected" if execute else "ready"),
         "phase": "complete" if execute else "preflight",
         "read_only": not execute,
@@ -77,11 +94,27 @@ def report(*, execute=False, status=None):
         "error": None,
         "evidence_limit": f"{selection_evidence}; MIDI preference checkbox values were neither read nor changed",
     }
+    if beta_identity is not None:
+        value["target_identity"] = {**beta_identity, "verified": verified}
+        value["expected_generation"] = GENERATION
+    return value
 
 
 class LiveSettingsTabPolicyTests(unittest.TestCase):
     def call_native(self, *, execute=False, native_report=None, **changes):
-        result_report = native_report or report(execute=execute)
+        beta_target = changes.get("beta_target", False)
+        beta_identity = None
+        if beta_target:
+            beta_identity = {
+                "mode": "beta_exact",
+                "app_bundle_path": changes.get("expected_app_bundle_path"),
+                "executable_path": changes.get("expected_executable_path"),
+                "document_url": changes.get("expected_document_url"),
+                "set_sha256": changes.get("expected_set_sha256"),
+            }
+        result_report = native_report or report(
+            execute=execute, beta_identity=beta_identity
+        )
 
         def completed(command, **kwargs):
             return subprocess.CompletedProcess(
@@ -104,7 +137,7 @@ class LiveSettingsTabPolicyTests(unittest.TestCase):
                 PID,
                 expected_bundle_id=LIVE_BUNDLE_ID,
                 window_title=WINDOW_TITLE,
-                expected_generation=GENERATION if execute else None,
+                expected_generation=GENERATION if execute or beta_target else None,
                 execute=execute,
                 **changes,
             )
@@ -120,6 +153,85 @@ class LiveSettingsTabPolicyTests(unittest.TestCase):
         self.assertNotIn("--execute", command)
         self.assertNotIn("--expected-generation", command)
         self.assertEqual(self.native.call_args.kwargs["timeout"], 30)
+
+    def test_beta_target_requires_complete_identity_pins_and_explicit_opt_in(self):
+        with (
+            patch(
+                "codex_devtools.live_settings_tab.platform.system",
+                return_value="Darwin",
+            ),
+            patch("codex_devtools.live_settings_tab.subprocess.run") as native,
+        ):
+            with self.assertRaisesRegex(ValueError, "requires generation"):
+                run_live_settings_tab(
+                    PID,
+                    expected_bundle_id=LIVE_BUNDLE_ID,
+                    window_title=WINDOW_TITLE,
+                    beta_target=True,
+                    **{
+                        key: value
+                        for key, value in beta_args().items()
+                        if key != "beta_target"
+                    },
+                )
+            with self.assertRaisesRegex(ValueError, "explicit --beta-target"):
+                run_live_settings_tab(
+                    PID,
+                    expected_bundle_id=LIVE_BUNDLE_ID,
+                    window_title=WINDOW_TITLE,
+                    expected_app_bundle_path=BETA_APP_PATH,
+                )
+            with self.assertRaisesRegex(ValueError, "canonical Live binary"):
+                run_live_settings_tab(
+                    PID,
+                    expected_bundle_id=LIVE_BUNDLE_ID,
+                    window_title=WINDOW_TITLE,
+                    expected_generation=GENERATION,
+                    **(beta_args() | {"expected_executable_path": "/tmp/Live"}),
+                )
+            native.assert_not_called()
+
+    def test_beta_target_calls_real_cli_adapter_with_all_exact_pins(self):
+        result = self.call_native(**beta_args())
+        executed = self.call_native(execute=True, **beta_args())
+        command = self.native.call_args.args[0]
+        self.assertEqual(result["format"], BETA_FORMAT)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["target_identity"]["mode"], "beta_exact")
+        self.assertTrue(result["target_identity"]["verified"])
+        self.assertEqual(executed["status"], "selected")
+        self.assertIn("--execute", command)
+        self.assertIn("--beta-target", command)
+        for flag, expected in (
+            ("--expected-app-bundle-path", BETA_APP_PATH),
+            ("--expected-executable-path", BETA_EXECUTABLE_PATH),
+            ("--expected-document-url", SET_URL),
+            ("--expected-set-sha256", SET_SHA256),
+        ):
+            self.assertEqual(command[command.index(flag) + 1], expected)
+
+    def test_beta_target_rejects_unverified_or_substituted_helper_identity(self):
+        identity = {
+            "mode": "beta_exact",
+            "app_bundle_path": BETA_APP_PATH,
+            "executable_path": BETA_EXECUTABLE_PATH,
+            "document_url": SET_URL,
+            "set_sha256": SET_SHA256,
+        }
+        for change in (
+            {"verified": False},
+            {"app_bundle_path": "/Applications/Ableton Live 12 Suite.app"},
+            {"document_url": "file:///tmp/other.als"},
+            {"set_sha256": "b" * 64},
+        ):
+            with self.subTest(change=change):
+                wrong = report(execute=True, beta_identity=identity)
+                wrong["target_identity"].update(change)
+                result = self.call_native(
+                    execute=True, native_report=wrong, **beta_args()
+                )
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual(result["phase"], "native-helper-invalid-receipt")
 
     def test_execute_requires_and_passes_the_read_only_generation_token(self):
         result = self.call_native(execute=True)
@@ -325,6 +437,59 @@ class LiveSettingsTabPolicyTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["status"], "ready")
         self.assertNotIn("--execute", native.call_args.args[0])
 
+    def test_cli_dispatches_explicit_beta_target_pins(self):
+        output = io.StringIO()
+        identity = {
+            "mode": "beta_exact",
+            "app_bundle_path": BETA_APP_PATH,
+            "executable_path": BETA_EXECUTABLE_PATH,
+            "document_url": SET_URL,
+            "set_sha256": SET_SHA256,
+        }
+        with (
+            patch(
+                "codex_devtools.live_settings_tab.platform.system",
+                return_value="Darwin",
+            ),
+            patch("codex_devtools.live_settings_tab.subprocess.run") as native,
+            redirect_stdout(output),
+        ):
+            native.return_value = subprocess.CompletedProcess(
+                [], 0, json.dumps(report(beta_identity=identity)), ""
+            )
+            status = main(
+                [
+                    "ax",
+                    "live-settings-tab",
+                    "--pid",
+                    str(PID),
+                    "--expected-bundle-id",
+                    LIVE_BUNDLE_ID,
+                    "--window-title",
+                    WINDOW_TITLE,
+                    "--expected-generation",
+                    GENERATION,
+                    "--beta-target",
+                    "--expected-app-bundle-path",
+                    BETA_APP_PATH,
+                    "--expected-executable-path",
+                    BETA_EXECUTABLE_PATH,
+                    "--expected-document-url",
+                    SET_URL,
+                    "--expected-set-sha256",
+                    SET_SHA256,
+                ]
+            )
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue())["format"], BETA_FORMAT)
+        self.assertIn("--beta-target", native.call_args.args[0])
+        self.assertEqual(
+            native.call_args.args[0][
+                native.call_args.args[0].index("--expected-document-url") + 1
+            ],
+            SET_URL,
+        )
+
     def test_native_adapter_uses_current_desktop_and_exact_ax_targets_only(self):
         source = (
             Path(__file__).resolve().parents[1]
@@ -360,12 +525,15 @@ class LiveSettingsTabPolicyTests(unittest.TestCase):
         )
         menu_press = text.index('action: "settings_menu"', menu_phase)
         self.assertLess(menu_recheck, menu_press)
-        self.assertLess(
-            text.index(
-                "currentDesktopWindow(pid: options.pid, expectedTitle: options.windowTitle)\n    let currentProcess"
-            ),
-            text.index("currentProcess.activate()"),
+        before_activate = text.index(
+            "currentDesktopWindow(pid: options.pid, expectedTitle: options.windowTitle)",
+            text.index('phase = "activate-target"'),
         )
+        beta_identity_recheck = text.index(
+            "freshBetaIdentity(app, selectedWindow: sourceWindow)", before_activate
+        )
+        self.assertLess(before_activate, beta_identity_recheck)
+        self.assertLess(beta_identity_recheck, text.index("currentProcess.activate()"))
         self.assertNotIn("AXUIElementSetAttributeValue", text)
         self.assertNotIn("CGEvent", text)
         self.assertNotIn("NSAppleScript", text)
@@ -402,6 +570,115 @@ class LiveSettingsTabPolicyTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(binary.is_file())
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which("swiftc"),
+        "macOS Swift compiler required",
+    )
+    def test_beta_identity_functions_reject_peer_and_all_mismatches(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "codex_devtools/live_settings_tab.swift"
+        ).read_text(encoding="utf-8")
+        start = source.index("struct BetaProcessEvidence")
+        end = source.index("\nstruct SettingsFailure", start)
+        functions = source[start:end]
+        hash_start = source.index("func exactSetSHA256(")
+        hash_end = source.index("\nfunc betaWindowEvidence", hash_start)
+        set_hash_function = source[hash_start:hash_end]
+        harness = f"""
+import CryptoKit
+import Darwin
+import Foundation
+let kAXWindowRole = "AXWindow"
+{functions}
+struct SettingsFailure: Error {{ let message: String }}
+func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {{
+    if !condition() {{ throw SettingsFailure(message: message) }}
+}}
+{set_hash_function}
+struct ProcessFake {{ let evidence: BetaProcessEvidence }}
+struct WindowFake {{ let evidence: BetaWindowEvidence }}
+let pin = BetaProcessEvidence(pid: 7691, bundleID: "com.ableton.live", generation: 1796828034468835,
+                              appBundlePath: "/Applications/Ableton Live 12 Beta.app",
+                              executablePath: "/Applications/Ableton Live 12 Beta.app/Contents/MacOS/Live")
+let suite = BetaProcessEvidence(pid: 8020, bundleID: "com.ableton.live", generation: 1796828034468836,
+                                appBundlePath: "/Applications/Ableton Live 12 Suite.app",
+                                executablePath: "/Applications/Ableton Live 12 Suite.app/Contents/MacOS/Live")
+let beta = ProcessFake(evidence: pin)
+let suiteFake = ProcessFake(evidence: suite)
+guard uniqueBetaProcess([suiteFake, beta], expected: pin, evidence: {{ $0.evidence }})?.evidence == pin else {{ exit(1) }}
+guard uniqueBetaProcess([beta, ProcessFake(evidence: pin)], expected: pin, evidence: {{ $0.evidence }}) == nil else {{ exit(2) }}
+for mismatch in [
+    BetaProcessEvidence(pid: 7692, bundleID: pin.bundleID, generation: pin.generation, appBundlePath: pin.appBundlePath, executablePath: pin.executablePath),
+    BetaProcessEvidence(pid: pin.pid, bundleID: pin.bundleID, generation: pin.generation + 1, appBundlePath: pin.appBundlePath, executablePath: pin.executablePath),
+    BetaProcessEvidence(pid: pin.pid, bundleID: pin.bundleID, generation: pin.generation, appBundlePath: "/Applications/Ableton Live 12 Suite.app", executablePath: pin.executablePath),
+    BetaProcessEvidence(pid: pin.pid, bundleID: pin.bundleID, generation: pin.generation, appBundlePath: pin.appBundlePath, executablePath: "/tmp/Live"),
+] {{ guard uniqueBetaProcess([ProcessFake(evidence: mismatch)], expected: pin, evidence: {{ $0.evidence }}) == nil else {{ exit(3) }} }}
+let doc = "file:///Users/operator/Markov%20Row7.als"
+let goodWindow = WindowFake(evidence: BetaWindowEvidence(role: "AXWindow", title: "Markov Row7", documentURL: doc))
+guard uniqueBetaWindow([goodWindow], expectedTitle: "Markov Row7", expectedDocumentURL: doc, evidence: {{ $0.evidence }}) != nil else {{ exit(4) }}
+guard uniqueBetaWindow([goodWindow, goodWindow], expectedTitle: "Markov Row7", expectedDocumentURL: doc, evidence: {{ $0.evidence }}) == nil else {{ exit(5) }}
+let wrongDoc = WindowFake(evidence: BetaWindowEvidence(role: "AXWindow", title: "Markov Row7", documentURL: "file:///Users/operator/Other.als"))
+guard uniqueBetaWindow([wrongDoc], expectedTitle: "Markov Row7", expectedDocumentURL: doc, evidence: {{ $0.evidence }}) == nil else {{ exit(6) }}
+let windowIdentity = goodWindow.evidence
+guard betaIdentityMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "a") else {{ exit(7) }}
+guard !betaIdentityMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "b") else {{ exit(8) }}
+guard betaActionBarrierMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "a", frontmost: true, focused: true) else {{ exit(9) }}
+guard !betaActionBarrierMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "a", frontmost: false, focused: true) else {{ exit(10) }}
+guard !betaActionBarrierMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "a", frontmost: true, focused: false) else {{ exit(11) }}
+if CommandLine.arguments.count > 1 {{
+        let hashURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        do {{ print(try exactSetSHA256(hashURL)) }}
+        catch {{ print("HASH_ERROR: \\(error)"); exit(12) }}
+}}
+"""
+        with tempfile.TemporaryDirectory(
+            prefix="live-settings-beta-identity-", dir="/private/tmp"
+        ) as temp:
+            # Foundation canonicalizes /private/tmp to /tmp on macOS. Use the
+            # canonical spelling so the production reader can exercise its
+            # no-symlink path policy while keeping the symlink negative local.
+            fixture_dir = Path("/tmp") / Path(temp).name
+            program = fixture_dir / "identity.swift"
+            binary = fixture_dir / "identity"
+            set_file = fixture_dir / "owned.als"
+            set_alias = fixture_dir / "alias.als"
+            set_bytes = b"pinned beta test set"
+            set_file.write_bytes(set_bytes)
+            set_alias.symlink_to(set_file)
+            program.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["swiftc", str(program), "-o", str(binary)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run(
+                [str(binary)], capture_output=True, text=True, timeout=10, check=False
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            hashed = subprocess.run(
+                [str(binary), str(set_file)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(hashed.returncode, 0, hashed.stdout + hashed.stderr)
+            self.assertEqual(
+                hashed.stdout.strip(), hashlib.sha256(set_bytes).hexdigest()
+            )
+            alias = subprocess.run(
+                [str(binary), str(set_alias)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(alias.returncode, 12)
 
 
 if __name__ == "__main__":

@@ -7,12 +7,15 @@ import platform
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 FORMAT = "codex-devtools-live-settings-tab-v1"
+BETA_FORMAT = "codex-devtools-live-settings-tab-v2"
 LIVE_BUNDLE_ID = "com.ableton.live"
 MAX_WINDOW_TITLE_BYTES = 256
 NATIVE_TIMEOUT_SECONDS = 30
 _GENERATION = re.compile(r"^[1-9][0-9]{5,24}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _ACTION_VALUES = {
     "activate": {"not_attempted", "outcome_unknown", "frontmost_verified"},
     "raise_source_window": {"not_attempted", "outcome_unknown", "AXRaise_succeeded"},
@@ -27,6 +30,11 @@ def _validate_inputs(
     window_title: str,
     expected_generation: str | None,
     execute: bool,
+    beta_target: bool,
+    expected_app_bundle_path: str | None,
+    expected_executable_path: str | None,
+    expected_document_url: str | None,
+    expected_set_sha256: str | None,
 ) -> None:
     if type(pid) is not int or not 1 <= pid <= 2_147_483_647:
         raise ValueError("PID must be a positive 32-bit integer")
@@ -52,6 +60,75 @@ def _validate_inputs(
         raise ValueError(
             "--execute requires --expected-generation from a prior inspection"
         )
+    beta_values = (
+        expected_app_bundle_path,
+        expected_executable_path,
+        expected_document_url,
+        expected_set_sha256,
+    )
+    if beta_target:
+        if expected_generation is None or any(value is None for value in beta_values):
+            raise ValueError(
+                "--beta-target requires generation, app bundle, executable, document URL, and Set SHA-256 pins"
+            )
+        bundle_path = expected_app_bundle_path
+        executable_path = expected_executable_path
+        if (
+            not isinstance(bundle_path, str)
+            or not Path(bundle_path).is_absolute()
+            or Path(bundle_path).as_posix() != bundle_path
+            or "beta" not in Path(bundle_path).name.lower()
+            or Path(bundle_path).suffix != ".app"
+            or ".." in Path(bundle_path).parts
+        ):
+            raise ValueError(
+                "Beta app bundle path must be an absolute canonical .app path"
+            )
+        if not isinstance(executable_path, str):
+            raise ValueError("Beta executable path must be a string")
+        executable = Path(executable_path)
+        if (
+            not executable.is_absolute()
+            or executable.as_posix() != executable_path
+            or ".." in executable.parts
+            or executable.name != "Live"
+            or executable.parent.parent.parent != Path(bundle_path)
+            or executable.parent.name != "MacOS"
+        ):
+            raise ValueError(
+                "Beta executable path must be the canonical Live binary inside the pinned app bundle"
+            )
+        if (
+            not isinstance(expected_document_url, str)
+            or len(expected_document_url.encode("utf-8")) > 4096
+        ):
+            raise ValueError("expected document URL must be a bounded string")
+        document = urlsplit(expected_document_url)
+        try:
+            document_path = unquote(document.path, errors="strict")
+            canonical_document_url = Path(document_path).as_uri()
+        except (UnicodeError, ValueError):
+            canonical_document_url = ""
+        if (
+            document.scheme != "file"
+            or document.netloc
+            or not document.path.startswith("/")
+            or document.query
+            or document.fragment
+            or canonical_document_url != expected_document_url
+        ):
+            raise ValueError(
+                "expected document URL must be a canonical absolute local file URL"
+            )
+        if (
+            not isinstance(expected_set_sha256, str)
+            or _SHA256.fullmatch(expected_set_sha256) is None
+        ):
+            raise ValueError(
+                "expected Set SHA-256 must be 64 lowercase hexadecimal characters"
+            )
+    elif any(value is not None for value in beta_values):
+        raise ValueError("Beta identity pins require the explicit --beta-target mode")
 
 
 def _unknown_receipt(
@@ -63,13 +140,14 @@ def _unknown_receipt(
     execute: bool,
     phase: str,
     error: str,
+    beta_identity: dict | None = None,
 ) -> dict:
     actions = {
         name: ("outcome_unknown" if execute else "not_attempted")
         for name in _ACTION_VALUES
     }
-    return {
-        "format": FORMAT,
+    receipt = {
+        "format": BETA_FORMAT if beta_identity is not None else FORMAT,
         "status": "stopped",
         "phase": phase,
         "read_only": not execute,
@@ -99,6 +177,9 @@ def _unknown_receipt(
         "error": error,
         "evidence_limit": _selection_evidence_limit(False, None),
     }
+    if beta_identity is not None:
+        receipt["target_identity"] = {**beta_identity, "verified": False}
+    return receipt
 
 
 def _selection_evidence_limit(state_read: bool, selected: bool | None) -> str:
@@ -120,8 +201,10 @@ def _valid_report(
     generation: str | None,
     execute: bool,
     returncode: int,
+    beta_identity: dict | None,
 ) -> bool:
-    if not isinstance(value, dict) or value.get("format") != FORMAT:
+    expected_format = BETA_FORMAT if beta_identity is not None else FORMAT
+    if not isinstance(value, dict) or value.get("format") != expected_format:
         return False
     expected_top_level = {
         "format",
@@ -139,6 +222,8 @@ def _valid_report(
         "error",
         "evidence_limit",
     }
+    if beta_identity is not None:
+        expected_top_level.add("target_identity")
     if set(value) != expected_top_level:
         return False
     target = value.get("target")
@@ -161,6 +246,21 @@ def _valid_report(
         return False
     if value.get("expected_generation") != generation:
         return False
+    if beta_identity is not None:
+        identity = value.get("target_identity")
+        if (
+            not isinstance(identity, dict)
+            or set(identity) != {*beta_identity, "verified"}
+            or any(
+                identity.get(key) != expected for key, expected in beta_identity.items()
+            )
+            or type(identity.get("verified")) is not bool
+            or (
+                value.get("status") in {"ready", "selected"}
+                and identity["verified"] is not True
+            )
+        ):
+            return False
     window = value.get("source_window")
     if (
         not isinstance(window, dict)
@@ -250,10 +350,24 @@ def run_live_settings_tab(
     window_title: str,
     expected_generation: str | None = None,
     execute: bool = False,
+    beta_target: bool = False,
+    expected_app_bundle_path: str | None = None,
+    expected_executable_path: str | None = None,
+    expected_document_url: str | None = None,
+    expected_set_sha256: str | None = None,
 ) -> dict:
     """Inspect or open Settings on Tempo & MIDI for one exact Live process/window."""
     _validate_inputs(
-        pid, expected_bundle_id, window_title, expected_generation, execute
+        pid,
+        expected_bundle_id,
+        window_title,
+        expected_generation,
+        execute,
+        beta_target,
+        expected_app_bundle_path,
+        expected_executable_path,
+        expected_document_url,
+        expected_set_sha256,
     )
     if platform.system() != "Darwin":
         raise ValueError("Live Settings AX control requires macOS")
@@ -271,6 +385,28 @@ def run_live_settings_tab(
     ]
     if expected_generation is not None:
         command.extend(("--expected-generation", expected_generation))
+    beta_identity = None
+    if beta_target:
+        beta_identity = {
+            "mode": "beta_exact",
+            "app_bundle_path": expected_app_bundle_path,
+            "executable_path": expected_executable_path,
+            "document_url": expected_document_url,
+            "set_sha256": expected_set_sha256,
+        }
+        command.extend(
+            (
+                "--beta-target",
+                "--expected-app-bundle-path",
+                expected_app_bundle_path,
+                "--expected-executable-path",
+                expected_executable_path,
+                "--expected-document-url",
+                expected_document_url,
+                "--expected-set-sha256",
+                expected_set_sha256,
+            )
+        )
     if execute:
         command.append("--execute")
 
@@ -291,6 +427,7 @@ def run_live_settings_tab(
             execute=execute,
             phase="native-helper-timeout",
             error="native AX helper timed out; inspect Live before any retry",
+            beta_identity=beta_identity,
         )
     except (OSError, subprocess.SubprocessError) as error:
         return _unknown_receipt(
@@ -301,6 +438,7 @@ def run_live_settings_tab(
             execute=False,
             phase="native-helper-launch",
             error=f"native AX helper could not launch: {error}",
+            beta_identity=beta_identity,
         )
 
     try:
@@ -316,6 +454,7 @@ def run_live_settings_tab(
                 phase="native-helper-invalid-output",
                 error=result.stderr.strip()[-2000:]
                 or "native AX helper returned invalid JSON; inspect Live before any retry",
+                beta_identity=beta_identity,
             )
         raise ValueError(
             result.stderr.strip()[-2000:] or "native AX helper returned invalid JSON"
@@ -329,6 +468,7 @@ def run_live_settings_tab(
         generation=expected_generation,
         execute=execute,
         returncode=result.returncode,
+        beta_identity=beta_identity,
     ):
         if execute:
             return _unknown_receipt(
@@ -339,6 +479,7 @@ def run_live_settings_tab(
                 execute=True,
                 phase="native-helper-invalid-receipt",
                 error="native AX helper receipt failed target/action validation; inspect Live before any retry",
+                beta_identity=beta_identity,
             )
         raise ValueError("native AX helper returned an invalid read-only receipt")
     return report

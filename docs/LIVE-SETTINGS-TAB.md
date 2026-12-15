@@ -46,6 +46,45 @@ must inspect the complete Settings tree and verify the required checkbox values
 independently. This is not Live-host acceptance, a MIDI isolation assertion, or
 MIDI delivery evidence.
 
+## Explicit Beta target when another Live edition is running
+
+The ordinary command above intentionally refuses when more than one running
+process has `com.ableton.live`. An explicit Beta mode is available only when the
+operator has a fresh, independently observed PID, launch generation, canonical
+Live Beta app/executable path, exact Set AXDocument URL, and Set SHA-256. It
+does not choose a process from bundle enumeration. It binds the supplied PID to
+the Beta app at the exact paths, requires that it be the only running process
+from that app path, selects one AX window by the exact title and document URL,
+and rechecks process generation, app paths, Set URL and Set bytes at each action
+barrier. The Set must be a canonical local `.als` regular file without symlink
+resolution; reads are bounded to 128 MiB. Any unavailable or changed identity
+refuses. The default unique-bundle guard is unchanged.
+
+For read-only inspection, supply all Beta pins and a generation from the same
+fresh operator observation:
+
+```sh
+python3 -m codex_devtools ax live-settings-tab \
+  --pid 12345 \
+  --expected-bundle-id com.ableton.live \
+  --window-title "Exact visible Set window title" \
+  --expected-generation PROCESS_GENERATION \
+  --beta-target \
+  --expected-app-bundle-path "/Applications/Ableton Live 12 Beta.app" \
+  --expected-executable-path "/Applications/Ableton Live 12 Beta.app/Contents/MacOS/Live" \
+  --expected-document-url "file:///exact/percent-encoded/Set.als" \
+  --expected-set-sha256 LOWERCASE_64_CHARACTER_SET_SHA256
+```
+
+The helper emits the v2 receipt only for this mode. A `ready` v2 receipt reports
+that its complete target identity check passed. If executing the menu/tab action,
+repeat the same command and pins from a current observation and add both
+`--execute` and the same `--expected-generation`; inspect any refusal or
+uncertain result manually before another attempt. Do not reuse archived PID,
+generation, URL, or hash values. The Beta mode only addresses app targeting; it
+does not read or change MIDI Sync/input preferences and does not establish Live,
+MIDI, or product acceptance.
+
 Focused source and command-boundary checks:
 
 ```sh
