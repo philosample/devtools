@@ -341,8 +341,17 @@ def build_parser() -> argparse.ArgumentParser:
     settings_tab.add_argument("--window-title", required=True)
     settings_tab.add_argument(
         "--expected-generation",
-        help="process generation token from a prior read-only inspection; required with --execute",
+        help="process generation token from a prior read-only inspection; required with --execute or --beta-target",
     )
+    settings_tab.add_argument(
+        "--beta-target",
+        action="store_true",
+        help="opt in to exact Beta app/process/Set identity when another Live edition shares the bundle ID",
+    )
+    settings_tab.add_argument("--expected-app-bundle-path")
+    settings_tab.add_argument("--expected-executable-path")
+    settings_tab.add_argument("--expected-document-url")
+    settings_tab.add_argument("--expected-set-sha256")
     settings_tab.add_argument(
         "--execute",
         action="store_true",
@@ -1016,6 +1025,11 @@ def main(argv: list[str] | None = None) -> int:
                 window_title=args.window_title,
                 expected_generation=args.expected_generation,
                 execute=args.execute,
+                beta_target=args.beta_target,
+                expected_app_bundle_path=args.expected_app_bundle_path,
+                expected_executable_path=args.expected_executable_path,
+                expected_document_url=args.expected_document_url,
+                expected_set_sha256=args.expected_set_sha256,
             )
             _json_out(result)
             return 1 if result["status"] == "stopped" else 0
