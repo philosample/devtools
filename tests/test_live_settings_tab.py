@@ -16,6 +16,8 @@ from codex_devtools.cli import main
 from codex_devtools.live_settings_tab import (
     BETA_FORMAT,
     FORMAT,
+    LIVE_BETA_APP_PATH,
+    LIVE_BETA_EXECUTABLE_PATH,
     LIVE_BUNDLE_ID,
     run_live_settings_tab,
 )
@@ -23,10 +25,9 @@ from codex_devtools.live_settings_tab import (
 PID = 12345
 WINDOW_TITLE = "Owned Test Set"
 GENERATION = "1700000000123456"
-BETA_APP_PATH = "/Applications/Ableton Live 12 Beta.app"
-BETA_EXECUTABLE_PATH = f"{BETA_APP_PATH}/Contents/MacOS/Live"
-SET_PATH = "/private/tmp/Markov Row7 Disconnected.als"
-SET_URL = "file:///private/tmp/Markov%20Row7%20Disconnected.als"
+BETA_APP_PATH = LIVE_BETA_APP_PATH
+BETA_EXECUTABLE_PATH = LIVE_BETA_EXECUTABLE_PATH
+SET_URL = "file:///Users/operator/Markov%20Row7%20Disconnected.als"
 SET_SHA256 = "a" * 64
 
 
@@ -188,6 +189,34 @@ class LiveSettingsTabPolicyTests(unittest.TestCase):
                     window_title=WINDOW_TITLE,
                     expected_generation=GENERATION,
                     **(beta_args() | {"expected_executable_path": "/tmp/Live"}),
+                )
+            with self.assertRaisesRegex(ValueError, "canonical .app path"):
+                run_live_settings_tab(
+                    PID,
+                    expected_bundle_id=LIVE_BUNDLE_ID,
+                    window_title=WINDOW_TITLE,
+                    expected_generation=GENERATION,
+                    **(
+                        beta_args()
+                        | {
+                            "expected_app_bundle_path": "/Applications/Ableton Live 12 Suite.app"
+                        }
+                    ),
+                )
+            with self.assertRaisesRegex(
+                ValueError, "canonical absolute local file URL"
+            ):
+                run_live_settings_tab(
+                    PID,
+                    expected_bundle_id=LIVE_BUNDLE_ID,
+                    window_title=WINDOW_TITLE,
+                    expected_generation=GENERATION,
+                    **(
+                        beta_args()
+                        | {
+                            "expected_document_url": "file:///Users/operator/Markov%20Row7%20Disconnected%2eals"
+                        }
+                    ),
                 )
             native.assert_not_called()
 
@@ -628,18 +657,23 @@ guard betaActionBarrierMatches(process: pin, expectedProcess: pin, window: windo
 guard !betaActionBarrierMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "a", frontmost: false, focused: true) else {{ exit(10) }}
 guard !betaActionBarrierMatches(process: pin, expectedProcess: pin, window: windowIdentity, expectedTitle: "Markov Row7", expectedDocumentURL: doc, expectedSetSHA256: "a", observedSetSHA256: "a", frontmost: true, focused: false) else {{ exit(11) }}
 if CommandLine.arguments.count > 1 {{
-        let hashURL = URL(fileURLWithPath: CommandLine.arguments[1])
-        do {{ print(try exactSetSHA256(hashURL)) }}
+    let suppliedPath = CommandLine.arguments[1]
+        if CommandLine.arguments.count == 2 {{
+            let canonicalString = URL(fileURLWithPath: suppliedPath).absoluteString
+            if (try? canonicalBetaDocumentURL(canonicalString))?.path != suppliedPath {{ exit(13) }}
+            let overEncoded = canonicalString.replacingOccurrences(of: ".als", with: "%2eals")
+            if (try? canonicalBetaDocumentURL(overEncoded)) != nil {{ exit(14) }}
+        }}
+        do {{ print(try exactSetSHA256(URL(fileURLWithPath: suppliedPath))) }}
         catch {{ print("HASH_ERROR: \\(error)"); exit(12) }}
 }}
 """
         with tempfile.TemporaryDirectory(
-            prefix="live-settings-beta-identity-", dir="/private/tmp"
+            prefix="live-settings-beta-identity-", dir=Path.home()
         ) as temp:
-            # Foundation canonicalizes /private/tmp to /tmp on macOS. Use the
-            # canonical spelling so the production reader can exercise its
-            # no-symlink path policy while keeping the symlink negative local.
-            fixture_dir = Path("/tmp") / Path(temp).name
+            # Keep the positive fixture under the user's canonical home path;
+            # /tmp is a symlink on macOS and is intentionally refused.
+            fixture_dir = Path(temp)
             program = fixture_dir / "identity.swift"
             binary = fixture_dir / "identity"
             set_file = fixture_dir / "owned.als"
@@ -672,7 +706,7 @@ if CommandLine.arguments.count > 1 {{
                 hashed.stdout.strip(), hashlib.sha256(set_bytes).hexdigest()
             )
             alias = subprocess.run(
-                [str(binary), str(set_alias)],
+                [str(binary), str(set_alias), "--hash-direct"],
                 capture_output=True,
                 text=True,
                 timeout=10,

@@ -12,6 +12,8 @@ let maxDepth = 16
 let menuMaxElements = 128
 let menuMaxDepth = 8
 let bundleIDRequired = "com.ableton.live"
+let betaAppBundlePathRequired = "/Applications/Ableton Live 12 Beta.app"
+let betaExecutablePathRequired = "/Applications/Ableton Live 12 Beta.app/Contents/MacOS/Live"
 let settingsMenuTitle = "Settings..."
 let settingsWindowTitle = "Settings"
 let tempoMidiTabIdentifier = "midiTabButton"
@@ -41,6 +43,23 @@ struct BetaWindowEvidence: Equatable {
     let role: String
     let title: String
     let documentURL: String
+}
+
+func canonicalBetaDocumentURL(_ documentString: String) throws -> URL {
+    guard let documentURL = URL(string: documentString), documentURL.isFileURL,
+          documentURL.host == nil || documentURL.host == "",
+          documentURL.query == nil, documentURL.fragment == nil,
+          documentURL.absoluteString == documentString,
+          documentURL.pathExtension == "als" else {
+        throw SettingsFailure(message: "AXDocument pin must be the exact canonical local .als file URL")
+    }
+    let canonicalURL = URL(fileURLWithPath: documentURL.path)
+    guard canonicalURL.absoluteString == documentString,
+          canonicalURL.path == documentURL.path,
+          canonicalURL.resolvingSymlinksInPath().path == documentURL.path else {
+        throw SettingsFailure(message: "AXDocument pin has noncanonical escaping or a symlink path")
+    }
+    return documentURL
 }
 
 func uniqueBetaProcess<T>(
@@ -203,10 +222,10 @@ func betaPins() throws -> (BetaProcessEvidence, URL, URL, URL) {
     }
     let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
     let executableURL = URL(fileURLWithPath: executablePath)
-    guard appURL.path == appPath, appURL.pathExtension == "app",
-          appURL.lastPathComponent.localizedCaseInsensitiveContains("Beta"),
+    guard appPath == betaAppBundlePathRequired,
+          executablePath == betaExecutablePathRequired,
+          appURL.path == appPath, appURL.pathExtension == "app",
           appURL.resolvingSymlinksInPath().path == appPath,
-          executablePath == appPath + "/Contents/MacOS/Live",
           executableURL.path == executablePath,
           executableURL.resolvingSymlinksInPath().path == executablePath,
           FileManager.default.isExecutableFile(atPath: executablePath),
@@ -217,15 +236,7 @@ func betaPins() throws -> (BetaProcessEvidence, URL, URL, URL) {
     guard FileManager.default.fileExists(atPath: appPath, isDirectory: &isDirectory), isDirectory.boolValue else {
         throw SettingsFailure(message: "pinned Beta app bundle is not an available directory")
     }
-    guard let documentURL = URL(string: documentString), documentURL.isFileURL,
-          documentURL.host == nil || documentURL.host == "",
-          documentURL.query == nil, documentURL.fragment == nil,
-          documentURL.absoluteString == documentString,
-          documentURL.pathExtension == "als",
-          URL(fileURLWithPath: documentURL.path).standardizedFileURL.path == documentURL.path,
-          documentURL.resolvingSymlinksInPath().path == documentURL.path else {
-        throw SettingsFailure(message: "AXDocument pin must be the exact canonical local .als file URL")
-    }
+    let documentURL = try canonicalBetaDocumentURL(documentString)
     guard expectedSHA.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
         throw SettingsFailure(message: "expected Set SHA-256 is malformed")
     }

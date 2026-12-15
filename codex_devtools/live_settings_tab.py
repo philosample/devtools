@@ -12,6 +12,8 @@ from urllib.parse import unquote, urlsplit
 FORMAT = "codex-devtools-live-settings-tab-v1"
 BETA_FORMAT = "codex-devtools-live-settings-tab-v2"
 LIVE_BUNDLE_ID = "com.ableton.live"
+LIVE_BETA_APP_PATH = "/Applications/Ableton Live 12 Beta.app"
+LIVE_BETA_EXECUTABLE_PATH = f"{LIVE_BETA_APP_PATH}/Contents/MacOS/Live"
 MAX_WINDOW_TITLE_BYTES = 256
 NATIVE_TIMEOUT_SECONDS = 30
 _GENERATION = re.compile(r"^[1-9][0-9]{5,24}$")
@@ -75,6 +77,7 @@ def _validate_inputs(
         executable_path = expected_executable_path
         if (
             not isinstance(bundle_path, str)
+            or bundle_path != LIVE_BETA_APP_PATH
             or not Path(bundle_path).is_absolute()
             or Path(bundle_path).as_posix() != bundle_path
             or "beta" not in Path(bundle_path).name.lower()
@@ -89,6 +92,7 @@ def _validate_inputs(
         executable = Path(executable_path)
         if (
             not executable.is_absolute()
+            or executable_path != LIVE_BETA_EXECUTABLE_PATH
             or executable.as_posix() != executable_path
             or ".." in executable.parts
             or executable.name != "Live"
