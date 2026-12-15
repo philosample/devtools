@@ -269,7 +269,7 @@ func exactSetSHA256(_ url: URL) throws -> String {
           url.resolvingSymlinksInPath().path == path else {
         throw SettingsFailure(message: "exact Set path is noncanonical or contains a symlink")
     }
-    let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+    let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     try require(descriptor >= 0, "exact Set cannot be opened without following symlinks")
     defer { Darwin.close(descriptor) }
     var before = stat(), after = stat(), current = stat()

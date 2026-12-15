@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -678,9 +679,11 @@ if CommandLine.arguments.count > 1 {{
             binary = fixture_dir / "identity"
             set_file = fixture_dir / "owned.als"
             set_alias = fixture_dir / "alias.als"
+            set_fifo = fixture_dir / "fifo.als"
             set_bytes = b"pinned beta test set"
             set_file.write_bytes(set_bytes)
             set_alias.symlink_to(set_file)
+            os.mkfifo(set_fifo, 0o600)
             program.write_text(harness, encoding="utf-8")
             compiled = subprocess.run(
                 ["swiftc", str(program), "-o", str(binary)],
@@ -713,6 +716,14 @@ if CommandLine.arguments.count > 1 {{
                 check=False,
             )
             self.assertEqual(alias.returncode, 12)
+            fifo = subprocess.run(
+                [str(binary), str(set_fifo), "--hash-direct"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            self.assertEqual(fifo.returncode, 12, fifo.stdout + fifo.stderr)
 
 
 if __name__ == "__main__":

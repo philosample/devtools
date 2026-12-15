@@ -84,6 +84,10 @@ uncertain result manually before another attempt. Do not reuse archived PID,
 generation, URL, or hash values. The Beta mode only addresses app targeting; it
 does not read or change MIDI Sync/input preferences and does not establish Live,
 MIDI, or product acceptance.
+When handing the Set to guarded `ax live-transport --action play`, leave the
+Tempo & MIDI Settings window open: Play's Sync preflight requires the open
+Settings window to read the output Sync controls, then closes it after
+isolation.
 
 Focused source and command-boundary checks:
 
