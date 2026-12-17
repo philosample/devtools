@@ -134,8 +134,8 @@ def copy_with_device_ref(
     old_file = _local_file_report(str(old))
     if old_file["status"] != "hashed" or old_file["sha256"] != old_sha256.lower():
         raise ValueError("selected old AMXD SHA-256 mismatch or unavailable")
-    before = inspect_set_device_refs(resolved)
-    refs = _extract_file_refs(xml)
+    before = inspect_set_device_refs(resolved, _allow_empty_stock_placeholders=True)
+    refs = _extract_file_refs(xml, allow_empty_stock_placeholders=True)
     selected_indexes = [
         index
         for index, reference in enumerate(refs)
@@ -234,7 +234,7 @@ def copy_with_device_ref(
     changed = xml
     for start, end, value in sorted(edits, reverse=True):
         changed = changed[:start] + value + changed[end:]
-    if _extract_file_refs(changed) != expected:
+    if _extract_file_refs(changed, allow_empty_stock_placeholders=True) != expected:
         raise ValueError("replacement reference verification failed")
     output = gzip.compress(changed, mtime=0)
     result = {
@@ -278,7 +278,7 @@ def copy_with_device_ref(
     current_source, current_raw, _ = _read_set(resolved)
     if current_source != resolved or current_raw != raw:
         raise ValueError("source Set changed before copy")
-    inspect_set_device_refs(resolved)
+    inspect_set_device_refs(resolved, _allow_empty_stock_placeholders=True)
     if _local_file_report(str(old)) != old_file:
         raise ValueError("selected old device changed before copy")
     if _local_file_report(str(new)) != replacement:
@@ -295,9 +295,12 @@ def copy_with_device_ref(
         os.fsync(directory)
     finally:
         os.close(directory)
-    verified = inspect_set_device_refs(target)
+    verified = inspect_set_device_refs(target, _allow_empty_stock_placeholders=True)
     verified_xml = _read_set(target)[2]
-    if _extract_file_refs(verified_xml) != expected:
+    if (
+        _extract_file_refs(verified_xml, allow_empty_stock_placeholders=True)
+        != expected
+    ):
         raise ValueError(
             "new Set FileRefs differ from the selected-reference preview; preserve destination for inspection"
         )

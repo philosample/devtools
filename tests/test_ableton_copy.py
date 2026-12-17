@@ -140,6 +140,171 @@ class ReferenceCopyTests(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue())["executed"], execute)
             self.assertEqual(self.destination.exists(), execute)
 
+    def test_real_cli_preserves_only_exact_empty_stock_placeholders(self):
+        import subprocess
+        import sys
+
+        empty_refs = "".join(
+            f'<FileRef Id="stock-{index}"><RelativePathType Value="0"/>'
+            '<RelativePath Value=""/><Path Value=""/></FileRef>'
+            for index in range(4)
+        )
+        selected = (
+            f'<FileRef Id="selected"><RelativePathType Value="1"/>'
+            f'<RelativePath Value="{self.old.name}"/><Path Value="{self.old}"/>'
+            "</FileRef>"
+        )
+        self.xml = (
+            '<?xml version="1.0"?><Ableton><LiveSet><Unrelated Value="unchanged"/>'
+            + empty_refs[: empty_refs.index('<FileRef Id="stock-2">')]
+            + selected
+            + empty_refs[empty_refs.index('<FileRef Id="stock-2">') :]
+            + "</LiveSet></Ableton>"
+        ).encode()
+        original = gzip.compress(self.xml, mtime=0)
+        self.source.write_bytes(original)
+        self.kwargs["source_sha256"] = self.digest(self.source)
+
+        from codex_devtools.ableton_set import inspect_set_device_refs
+
+        with self.assertRaisesRegex(ValueError, "non-empty direct Path Value"):
+            inspect_set_device_refs(self.source)
+
+        args = [
+            sys.executable,
+            "-m",
+            "codex_devtools",
+            "ableton",
+            "copy-with-device-ref",
+            str(self.source),
+            str(self.destination),
+            "--source-sha256",
+            self.kwargs["source_sha256"],
+            "--old-amxd",
+            str(self.old),
+            "--old-sha256",
+            self.kwargs["old_sha256"],
+            "--new-amxd",
+            str(self.new),
+            "--new-sha256",
+            self.kwargs["new_sha256"],
+        ]
+        preview = subprocess.run(args, capture_output=True, text=True, check=False)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        report = json.loads(preview.stdout)
+        self.assertFalse(report["executed"])
+        self.assertEqual(report["selected_file_ref"]["index"], 2)
+        self.assertEqual(report["source"]["sha256"], self.digest(self.source))
+        self.assertFalse(self.destination.exists())
+
+        executed = subprocess.run(
+            args + ["--execute"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        copied = json.loads(executed.stdout)
+        self.assertTrue(copied["executed"])
+        self.assertEqual(copied["verification"]["file_ref_count"], 5)
+        empty = next(
+            reference
+            for reference in copied["verification"]["file_refs"]
+            if reference["raw_path"] == ""
+        )
+        self.assertEqual(empty["occurrences"], 4)
+        self.assertEqual(empty["relative_paths"], [""])
+        self.assertEqual(empty["relative_path_types"], ["0"])
+        expected = self.xml.replace(
+            f'<RelativePath Value="{self.old.name}"/>'.encode(),
+            f'<RelativePath Value="{html.escape(self.new.name)}"/>'.encode(),
+        ).replace(
+            f'<Path Value="{self.old}"/>'.encode(),
+            f'<Path Value="{html.escape(str(self.new))}"/>'.encode(),
+        )
+        self.assertEqual(gzip.decompress(self.destination.read_bytes()), expected)
+        self.assertEqual(self.source.read_bytes(), original)
+
+    def test_real_cli_still_refuses_malformed_placeholders_and_bad_target_resolution(
+        self,
+    ):
+        import subprocess
+        import sys
+
+        empty_ref = (
+            '<FileRef><RelativePathType Value="0"/><RelativePath Value=""/>'
+            '<Path Value=""/></FileRef>'
+        )
+        selected_ref = (
+            f'<FileRef><RelativePathType Value="1"/><RelativePath Value="{self.old.name}"/>'
+            f'<Path Value="{self.old}"/></FileRef>'
+        )
+
+        def invoke(xml):
+            self.source.write_bytes(gzip.compress(xml.encode(), mtime=0))
+            self.kwargs["source_sha256"] = self.digest(self.source)
+            args = [
+                sys.executable,
+                "-m",
+                "codex_devtools",
+                "ableton",
+                "copy-with-device-ref",
+                str(self.source),
+                str(self.destination),
+                "--source-sha256",
+                self.kwargs["source_sha256"],
+                "--old-amxd",
+                str(self.old),
+                "--old-sha256",
+                self.kwargs["old_sha256"],
+                "--new-amxd",
+                str(self.new),
+                "--new-sha256",
+                self.kwargs["new_sha256"],
+            ]
+            result = subprocess.run(args, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(self.destination.exists())
+            return result.stderr
+
+        base = "<Ableton><LiveSet>" + empty_ref + selected_ref + "</LiveSet></Ableton>"
+        self.assertIn(
+            "non-empty direct Path Value",
+            invoke(
+                base.replace(
+                    'RelativePathType Value="0"', 'RelativePathType Value="1"', 1
+                )
+            ),
+        )
+        other_ref = (
+            f'<FileRef><RelativePathType Value="1"/><RelativePath Value="{html.escape(self.new.name)}"/>'
+            f'<Path Value="{html.escape(str(self.new))}"/></FileRef>'
+        )
+        self.assertIn(
+            "exact old AMXD path match count",
+            invoke(
+                "<Ableton><LiveSet>" + empty_ref + other_ref + "</LiveSet></Ableton>"
+            ),
+        )
+        self.assertIn(
+            "exact old AMXD path match count",
+            invoke(
+                "<Ableton><LiveSet>"
+                + empty_ref
+                + selected_ref
+                + selected_ref
+                + "</LiveSet></Ableton>"
+            ),
+        )
+        self.assertIn(
+            "canonical path and supported type-1",
+            invoke(
+                "<Ableton><LiveSet>"
+                + empty_ref
+                + selected_ref.replace(
+                    'RelativePathType Value="1"', 'RelativePathType Value="7"'
+                )
+                + "</LiveSet></Ableton>"
+            ),
+        )
+
     def test_real_cli_selects_one_reference_among_repeated_product_refs(self):
         product = self.root / "INTTR Performance.amxd"
         product.write_bytes(b"product")
@@ -703,7 +868,9 @@ class DiagnosticSiblingBundleTests(unittest.TestCase):
             with self.subTest(path=path):
                 if path == self.source:
 
-                    def inspect_then_change(selected, path=path, original=original):
+                    def inspect_then_change(
+                        selected, path=path, original=original, **kwargs
+                    ):
                         report = inspect_set_device_refs(selected)
                         path.write_bytes(original + b"changed")
                         return report
@@ -734,7 +901,7 @@ class DiagnosticSiblingBundleTests(unittest.TestCase):
         original = self.source.read_bytes()
         moved = self.project / "Moved.als"
 
-        def inspect_then_alias(selected):
+        def inspect_then_alias(selected, **kwargs):
             report = inspect_set_device_refs(selected)
             self.source.rename(moved)
             self.source.symlink_to(moved)
