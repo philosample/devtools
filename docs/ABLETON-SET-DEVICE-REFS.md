@@ -107,6 +107,12 @@ For one selected reference, the existing `selected_file_ref` receipt field is
 retained; `selected_file_refs` contains the per-reference receipt list. For
 multiple references, the list identifies every edit and the singular field is
 omitted. Unsupported layouts fail instead of being normalized.
+For this copy action only, an unselected stock placeholder is preserved when
+it has exactly one direct empty `Path Value`, one direct empty `RelativePath
+Value`, and `RelativePathType Value="0"`. It is treated as an opaque non-target
+record; no path is inferred or resolved. Any other blank, missing, duplicate,
+or malformed reference remains a refusal. The public read-only
+`inspect-set-device-refs` command remains strict and rejects these placeholders.
 The original Set and both device files must match their SHA-256 pins. Execution
 rechecks the pins, creates the destination exclusively, flushes it and its
 directory, and inspects the new reference and hash. A write/readback error can
