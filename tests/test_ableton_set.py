@@ -324,6 +324,18 @@ class AbletonSetDeviceReferenceTests(unittest.TestCase):
             placeholder.replace(
                 '<RelativePath Value=""/>', '<RelativePath Value="fallback.amxd"/>'
             ),
+            placeholder.replace("<FileRef>", '<FileRef Id="ambiguous">'),
+            placeholder.replace('<Path Value=""/>', '<Path Value="" Extra="x"/>'),
+            placeholder.replace(
+                '<SourceHint Value=""/>',
+                '<SourceHint Value=""/><Unknown Value="x"/>',
+            ),
+            placeholder.replace(
+                '<SourceHint Value=""/>', '<SourceHint Value="">payload</SourceHint>'
+            ),
+            placeholder.replace(
+                '<SourceHint Value=""/>', '<SourceHint Value=""><Nested/></SourceHint>'
+            ),
         ):
             write_als(
                 self.set_path,
@@ -364,6 +376,14 @@ class AbletonSetDeviceReferenceTests(unittest.TestCase):
         self.assertEqual(code, 0, error.getvalue())
         result = __import__("json").loads(output.getvalue())
         self.assertEqual(result["recognized_empty_preset_ref_count"], 1)
+        write_als(
+            self.set_path,
+            f'<Ableton><LiveSet><FileRef><Path Value="{self.device}"/>'
+            "</FileRef></LiveSet></Ableton>",
+        )
+        default_result = inspect_set_device_refs(self.set_path)
+        self.assertNotIn("recognized_empty_preset_ref_count", default_result)
+        self.assertNotIn("classification", default_result["file_refs"][0])
 
 
 if __name__ == "__main__":
