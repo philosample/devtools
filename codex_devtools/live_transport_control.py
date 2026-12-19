@@ -592,6 +592,59 @@ def _valid_focus_report(
     )
 
 
+def _valid_focus_pre_action_refusal(
+    report: object,
+    *,
+    pid: int,
+    bundle_id: str,
+    set_path: Path,
+    identity: str,
+    set_window_identity: str,
+    generation: int,
+    preflight_hash: str,
+    returncode: int,
+) -> bool:
+    """Accept only native focus failures that explicitly precede both actions."""
+    if not isinstance(report, dict) or returncode != 1:
+        return False
+    actions = report.get("actions")
+    target = report.get("target")
+
+    def not_attempted(value: object) -> bool:
+        return (
+            isinstance(value, dict)
+            and set(value) == {"attempted", "outcome"}
+            and value.get("attempted") is False
+            and type(value.get("outcome")) is str
+            and value.get("outcome") == "not_attempted"
+        )
+
+    return (
+        report.get("format") == FORMAT
+        and report.get("status") == "stopped"
+        and report.get("phase") == "focus-window-preflight"
+        and report.get("action") == "focus-window"
+        and report.get("read_only") is False
+        and isinstance(report.get("error"), str)
+        and bool(report["error"])
+        and report.get("manual_inspection_required") is False
+        and isinstance(target, dict)
+        and type(target.get("pid")) is int
+        and target.get("pid") == pid
+        and target.get("bundle_identifier") == bundle_id
+        and type(report.get("target_process_generation")) is int
+        and report.get("target_process_generation") == generation
+        and report.get("set_url") == set_path.as_uri()
+        and report.get("focus_window_identity") == identity
+        and report.get("set_window_identity") == set_window_identity
+        and report.get("preflight_sha256") == preflight_hash
+        and isinstance(actions, dict)
+        and set(actions) == {"activate", "raise"}
+        and not_attempted(actions.get("activate"))
+        and not_attempted(actions.get("raise"))
+    )
+
+
 def _native_focus_diagnostic(report: object, returncode: int) -> dict:
     diagnostic = {"returncode": returncode, "json_object": isinstance(report, dict)}
     if isinstance(report, dict):
@@ -1687,12 +1740,16 @@ def run_live_transport(
                 report = None
             if selected_action in {"focus-window", "position-window"}:
                 focus_identity = window_identity
+                focus_set_window_identity = None
                 if execute:
                     try:
                         preflight_data = json.loads(
                             preflight_receipt_path.read_text(encoding="utf-8")
                         )
                         focus_identity = preflight_data["window"]["identity"]
+                        focus_set_window_identity = preflight_data[
+                            "set_window_identity"
+                        ]
                     except (
                         OSError,
                         UnicodeError,
@@ -1703,6 +1760,25 @@ def run_live_transport(
                         raise ValueError(
                             f"{selected_action} preflight receipt has no valid selected identity"
                         ) from error
+                if (
+                    selected_action == "focus-window"
+                    and execute
+                    and _valid_focus_pre_action_refusal(
+                        report,
+                        pid=pid,
+                        bundle_id=expected_bundle_id,
+                        set_path=source_set,
+                        identity=focus_identity or "",
+                        set_window_identity=focus_set_window_identity or "",
+                        generation=expected_generation or 0,
+                        preflight_hash=preflight_sha256 or "",
+                        returncode=result.returncode,
+                    )
+                ):
+                    report["native_helper"] = _native_focus_diagnostic(
+                        report, result.returncode
+                    )
+                    return save(report)
                 valid = (
                     _valid_position_report(
                         report,
