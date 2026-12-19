@@ -1430,6 +1430,7 @@ func raiseExactFocusWindow(_ app: AXUIElement, process: NSRunningApplication,
     try require(currentProcessMatches(pid, bundleID: bundleID) && processGeneration(process) == generation,
                 "Live process identity changed before focus")
     if !frontmost(pid) {
+        setAction("activate", outcome: "unknown")
         try require(process.activate(), "exact Live process activation failed")
     }
     try require(waitUntil({ frontmost(pid) }, seconds: 5), "exact Live PID did not become frontmost")
@@ -1454,6 +1455,7 @@ func raiseExactFocusWindow(_ app: AXUIElement, process: NSRunningApplication,
                     "Live process or foreground changed immediately before AXRaise")
         try require(String(CFHash(try exactFocusSetWindow(app, url: url))) == setWindowIdentity,
                     "exact Set window identity changed immediately before AXRaise")
+        setAction("raise", outcome: "unknown")
         let error = AXUIElementPerformAction(immediateWindow, kAXRaiseAction as CFString)
         try require(error == .success, "raising exact AX window failed (\(error.rawValue))")
     }
@@ -1548,6 +1550,10 @@ func successfulHelperStatus(_ status: String?) -> Bool {
 
 func focusWindowAction(_ app: AXUIElement, process: NSRunningApplication, url: URL) throws -> [String: Any] {
     phase = "focus-window-preflight"
+    actions = [
+        "activate": ["attempted": false, "outcome": "not_attempted"],
+        "raise": ["attempted": false, "outcome": "not_attempted"],
+    ]
     let gen = try processGeneration(process)
     try require(options.expectedGeneration == gen, "Live process generation differs from the caller's inspection")
     let setWindow = try exactFocusSetWindow(app, url: url)
@@ -1574,6 +1580,10 @@ func focusWindowAction(_ app: AXUIElement, process: NSRunningApplication, url: U
     try require(matches.count == 1, "selected window identity is missing or ambiguous")
     let window = matches[0]
     let record = try focusWindowRecord(window, app: app, pid: options.pid, generation: gen)
+    receipt["target_process_generation"] = gen
+    receipt["set_window_identity"] = setWindowIdentity
+    receipt["focus_window_identity"] = options.windowIdentity
+    receipt["preflight_sha256"] = options.preflightHash
     let timestamp = ISO8601DateFormatter()
     timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     if !options.execute {

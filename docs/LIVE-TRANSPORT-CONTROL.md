@@ -296,6 +296,13 @@ sheets are refused. The known Window Sharing overlay retains the existing
 exact-signature allowlist. This helper has source and mocked-policy checks;
 those do not establish a native AX focus result.
 
+An execution refusal also records separate `activate` and `raise` action states.
+The caller preserves a stopped pre-action refusal only when the native helper
+explicitly reports both as `not_attempted` and the receipt matches the exact
+process generation, Set/window identities, preflight hash, and Set URL. If an
+action may have begun, the receipt is incomplete, or either state is unknown,
+the caller retains the manual-inspection requirement; it does not retry.
+
 ## Position one exact Live-owned window
 
 `position-window` moves one AX window to a requested top-left X/Y while
