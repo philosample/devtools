@@ -609,7 +609,16 @@ def _valid_focus_pre_action_refusal(
         return False
     actions = report.get("actions")
     target = report.get("target")
-    not_attempted = {"attempted": False, "outcome": "not_attempted"}
+
+    def not_attempted(value: object) -> bool:
+        return (
+            isinstance(value, dict)
+            and set(value) == {"attempted", "outcome"}
+            and value.get("attempted") is False
+            and type(value.get("outcome")) is str
+            and value.get("outcome") == "not_attempted"
+        )
+
     return (
         report.get("format") == FORMAT
         and report.get("status") == "stopped"
@@ -620,8 +629,10 @@ def _valid_focus_pre_action_refusal(
         and bool(report["error"])
         and report.get("manual_inspection_required") is False
         and isinstance(target, dict)
+        and type(target.get("pid")) is int
         and target.get("pid") == pid
         and target.get("bundle_identifier") == bundle_id
+        and type(report.get("target_process_generation")) is int
         and report.get("target_process_generation") == generation
         and report.get("set_url") == set_path.as_uri()
         and report.get("focus_window_identity") == identity
@@ -629,8 +640,8 @@ def _valid_focus_pre_action_refusal(
         and report.get("preflight_sha256") == preflight_hash
         and isinstance(actions, dict)
         and set(actions) == {"activate", "raise"}
-        and actions.get("activate") == not_attempted
-        and actions.get("raise") == not_attempted
+        and not_attempted(actions.get("activate"))
+        and not_attempted(actions.get("raise"))
     )
 
 

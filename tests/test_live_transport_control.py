@@ -1216,6 +1216,123 @@ class LiveTransportControlTests(unittest.TestCase):
             self.assertEqual(result["actions"]["activate"]["outcome"], "unknown")
             self.assertEqual(result["actions"]["raise"]["outcome"], "unknown")
 
+    def test_focus_window_caller_rejects_numeric_lookalikes_in_refusal_pins(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            set_path = root / "Row 7 [exact].als"
+            set_path.write_bytes(b"test Set")
+            preflight_path = root / "preflight.json"
+            preflight_path.write_text(
+                json.dumps(
+                    {
+                        "window": {"identity": "1685072721"},
+                        "set_window_identity": "11111",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            digest = hashlib.sha256(preflight_path.read_bytes()).hexdigest()
+            valid_report = {
+                "format": FORMAT,
+                "status": "stopped",
+                "phase": "focus-window-preflight",
+                "action": "focus-window",
+                "read_only": False,
+                "target": {"pid": PID, "bundle_identifier": BUNDLE},
+                "target_process_generation": 123456,
+                "set_url": set_path.as_uri(),
+                "set_window_identity": "11111",
+                "focus_window_identity": "1685072721",
+                "preflight_sha256": digest,
+                "actions": {
+                    "activate": {"attempted": False, "outcome": "not_attempted"},
+                    "raise": {"attempted": False, "outcome": "not_attempted"},
+                },
+                "manual_inspection_required": False,
+                "error": "TransportFailure(phase: focus-window-preflight)",
+            }
+            malformed = []
+            for field, value in (
+                ("activate.attempted", 0),
+                ("raise.attempted", 0.0),
+                ("target.pid", float(PID)),
+                ("target_process_generation", 123456.0),
+            ):
+                report = json.loads(json.dumps(valid_report))
+                if field.startswith("activate."):
+                    report["actions"]["activate"]["attempted"] = value
+                elif field.startswith("raise."):
+                    report["actions"]["raise"]["attempted"] = value
+                elif field == "target.pid":
+                    report["target"]["pid"] = value
+                else:
+                    report[field] = value
+                malformed.append((field, report))
+
+            with (
+                patch(
+                    "codex_devtools.live_transport_control.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.live_transport_control._compile_helper",
+                    return_value=subprocess.CompletedProcess(["swiftc"], 0, "", ""),
+                ),
+            ):
+                for index, (field, native_report) in enumerate(malformed):
+                    with (
+                        self.subTest(field=field),
+                        patch(
+                            "codex_devtools.live_transport_control.subprocess.run",
+                            return_value=subprocess.CompletedProcess(
+                                ["native"], 1, json.dumps(native_report), ""
+                            ),
+                        ),
+                    ):
+                        result = run_live_transport(
+                            PID,
+                            expected_bundle_id=BUNDLE,
+                            set_path=set_path,
+                            action="focus-window",
+                            expected_generation=123456,
+                            preflight_receipt_path=preflight_path,
+                            preflight_sha256=digest,
+                            receipt_path=root / f"result-{index}.json",
+                            execute=True,
+                        )
+                        self.assertEqual(
+                            result["phase"], "native-helper-invalid-receipt"
+                        )
+                        self.assertTrue(result["manual_inspection_required"])
+                        self.assertEqual(
+                            result["actions"]["activate"]["outcome"], "unknown"
+                        )
+                        self.assertEqual(
+                            result["actions"]["raise"]["outcome"], "unknown"
+                        )
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_swift_file_url_for_row7_path_matches_python_uri_escaping(self):
+        source_set = Path(
+            "/Users/philosample/workstation-docs/evidence/"
+            "studio-control-product-01a23e30/markov-m1-native-project/"
+            "Markov M1 Ordinary 34d Project/Markov Row7 Disconnected.als"
+        )
+        expected = source_set.as_uri()
+        command = (
+            "import Foundation; "
+            "print(URL(fileURLWithPath: CommandLine.arguments[1]).absoluteString)"
+        )
+        result = subprocess.run(
+            ["/usr/bin/xcrun", "swift", "-e", command, str(source_set)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), expected)
+
     @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
     def test_swift_focus_marks_attempt_before_activation_and_raise_dispatch(self):
         source = (
