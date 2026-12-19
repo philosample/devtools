@@ -336,6 +336,11 @@ class AbletonSetDeviceReferenceTests(unittest.TestCase):
             placeholder.replace(
                 '<SourceHint Value=""/>', '<SourceHint Value=""><Nested/></SourceHint>'
             ),
+            placeholder.replace(
+                '<SourceHint Value=""/>',
+                '<SourceHint Value=""><FileRef><Path Value="nested.amxd"/>'
+                "</FileRef></SourceHint>",
+            ),
         ):
             write_als(
                 self.set_path,

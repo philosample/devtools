@@ -199,6 +199,8 @@ def _extract_file_refs(
                 if tag == "LiveSet":
                     live_set_count += 1
                 if tag == "FileRef":
+                    if active_refs and allow_empty_preset_refs:
+                        active_refs[-1]["has_nested_file_ref"] = True
                     file_ref_count += 1
                     if file_ref_count > MAX_REFERENCES:
                         raise ValueError(
@@ -213,16 +215,19 @@ def _extract_file_refs(
                             "relative_path_types": [],
                             "metadata": {},
                             "direct_children": [],
+                            "direct_children_overflow": False,
                             "has_nested_children": False,
+                            "has_nested_file_ref": False,
                             "has_non_whitespace_text": False,
                         }
                     )
                 elif active_refs and len(stack) > active_refs[-1]["depth"]:
                     frame = active_refs[-1]
                     if len(stack) == frame["depth"] + 1:
-                        frame["direct_children"].append(
-                            (tag, dict(element.attrib), element)
-                        )
+                        if len(frame["direct_children"]) < 10:
+                            frame["direct_children"].append((tag, dict(element.attrib)))
+                        else:
+                            frame["direct_children_overflow"] = True
                     else:
                         frame["has_nested_children"] = True
                     if len(stack) == frame["depth"] + 1 and tag in (
@@ -260,6 +265,10 @@ def _extract_file_refs(
                 if not active_refs:
                     raise ValueError("malformed Set XML FileRef nesting")
                 frame = active_refs.pop()
+                if allow_empty_preset_refs and frame["has_nested_file_ref"]:
+                    raise ValueError(
+                        "nested FileRef elements are unsupported with --allow-empty-preset-refs"
+                    )
                 frame["has_non_whitespace_text"] |= bool(
                     element.text and element.text.strip()
                 )
@@ -299,11 +308,12 @@ def _extract_file_refs(
                 ]
                 actual_preset_children = [
                     (child_tag, attributes)
-                    for child_tag, attributes, _child in frame["direct_children"]
+                    for child_tag, attributes in frame["direct_children"]
                 ]
                 exact_preset_xml_shape = (
                     frame["file_ref_attributes"] == {}
                     and actual_preset_children == expected_preset_children
+                    and not frame["direct_children_overflow"]
                     and not frame["has_nested_children"]
                     and not frame["has_non_whitespace_text"]
                 )
