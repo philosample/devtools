@@ -364,6 +364,13 @@ def build_parser() -> argparse.ArgumentParser:
     lifecycle.add_argument("--pid", type=int)
     lifecycle.add_argument("--expected-bundle-id")
     lifecycle.add_argument("--source-set", type=Path)
+    lifecycle.add_argument("--source-sha256")
+    lifecycle.add_argument("--expected-generation", type=int)
+    lifecycle.add_argument("--save-intent", type=Path)
+    lifecycle.add_argument("--save-intent-sha256")
+    lifecycle.add_argument("--save-result", type=Path)
+    lifecycle.add_argument("--save-result-sha256")
+    lifecycle.add_argument("--confirm-no-edits-since-save", action="store_true")
     lifecycle.add_argument("--destination-set", type=Path)
     lifecycle.add_argument(
         "--app", type=Path, help="exact Live.app bundle URL for reopen"
@@ -386,6 +393,11 @@ def build_parser() -> argparse.ArgumentParser:
     lifecycle.add_argument(
         "--receipt-sha256",
         help="reviewed SHA-256 of exact paused receipt bytes",
+    )
+    lifecycle.add_argument(
+        "--cold-reopen",
+        action="store_true",
+        help="guard and reopen the same saved Set in a new Live process",
     )
     set_open = ax_sub.add_parser(
         "live-set-open",
@@ -1052,9 +1064,17 @@ def main(argv: list[str] | None = None) -> int:
                             args.source_set,
                             args.destination_set,
                             args.app,
+                            args.source_sha256,
+                            args.expected_generation,
+                            args.save_intent,
+                            args.save_intent_sha256,
+                            args.save_result,
+                            args.save_result_sha256,
                         )
                     )
                     or args.stop_before_reopen
+                    or args.cold_reopen
+                    or args.confirm_no_edits_since_save
                 ):
                     raise ValueError(
                         "resume accepts only receipt path, SHA-256 and optional --execute"
@@ -1067,6 +1087,55 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if args.receipt_sha256 is not None:
                     raise ValueError("--receipt-sha256 requires --resume-receipt")
+                if args.cold_reopen:
+                    from .live_set_lifecycle import run_cold_reopen
+
+                    if args.destination_set is not None or args.stop_before_reopen:
+                        raise ValueError(
+                            "--cold-reopen excludes destination and pause modes"
+                        )
+                    if any(
+                        value is None
+                        for value in (
+                            args.pid,
+                            args.expected_bundle_id,
+                            args.source_set,
+                            args.app,
+                            args.source_sha256,
+                            args.expected_generation,
+                        )
+                    ):
+                        raise ValueError(
+                            "--cold-reopen requires exact PID, bundle, Set, app, source SHA-256 and launch generation"
+                        )
+                    result = run_cold_reopen(
+                        args.pid,
+                        expected_bundle_id=args.expected_bundle_id,
+                        source_set=args.source_set,
+                        app_bundle=args.app,
+                        source_sha256=args.source_sha256,
+                        expected_generation=args.expected_generation,
+                        save_intent=args.save_intent,
+                        save_intent_sha256=args.save_intent_sha256,
+                        save_result=args.save_result,
+                        save_result_sha256=args.save_result_sha256,
+                        confirm_no_edits_since_save=args.confirm_no_edits_since_save,
+                        execute=args.execute,
+                    )
+                    _json_out(result)
+                    return 1 if result.get("status") == "stopped" else 0
+                if (
+                    args.source_sha256 is not None
+                    or args.expected_generation is not None
+                    or args.save_intent is not None
+                    or args.save_intent_sha256 is not None
+                    or args.save_result is not None
+                    or args.save_result_sha256 is not None
+                    or args.confirm_no_edits_since_save
+                ):
+                    raise ValueError(
+                        "--source-sha256 and --expected-generation require --cold-reopen"
+                    )
                 result = run_lifecycle(
                     args.pid,
                     expected_bundle_id=args.expected_bundle_id,
