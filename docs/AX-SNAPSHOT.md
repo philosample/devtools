@@ -1,6 +1,7 @@
 # Native macOS Accessibility snapshots
 
 `ax snapshot` reads a bounded Accessibility tree for one caller-selected PID.
+
 Use it to inspect existing UI state when the target app is already open. It
 does not discover or launch apps, issue AppleEvents, request Accessibility
 permission, or invoke UI actions.
@@ -165,3 +166,20 @@ swiftc -framework ApplicationServices -framework AppKit \
 
 The Swift compile check does not query a running app. Native query results must
 be collected by the coordinated desktop operator.
+
+## Read-only saved-Set capture bundle
+
+Run this command for a fresh identity and screenshot bundle of one saved Live 12 Beta Set.
+
+```sh
+python3 -m codex_devtools ax live-document-capture \
+  --pid 1234 \
+  --set "/absolute/path/to/Owned Set/Owned Set.als" \
+  --out "/absolute/path/to/new-evidence-directory"
+```
+
+The command accepts fresh, read-only observations only. It requires an absolute existing `.als` path, a new output directory, and an exact Set window title matching the file stem. The observations must finish within 45 seconds. This is an acceptance bound, not a native action timeout. The command reads bounded AX snapshots before and after one visible-window PNG capture, inspects the exact Set transport without an action, and checks the saved file hash around the capture. The exact Beta app bundle, executable, PID, process launch generation, frontmost state, AX document/window identity and CG window ID/bounds must agree. Playback and recording flags must be stopped. The output contains `capture.png`, both AX and transport observations, the PNG capture receipt, and a `manifest.json` with SHA-256 and byte counts for each member. The raw capture receipt records its temporary staging path. The manifest binds the delivered PNG bytes and hash. Bounds in the manifest use screen points; PNG dimensions use pixels.
+
+In the manifest, `window_id` is the CoreGraphics window number matched to a visible layer-0 window by PID and title, with each AX-frame component differing by less than one screen point. `ax_window_identity` is the AX CFHash for the selected window. `window_bounds_points` is the AX frame in screen points checked against the PNG receipt bounds. These are sequential observations. They cannot establish uninterrupted identity or state between samples.
+
+This is observational evidence. It does not establish device placement, selection, editor association, visual content, occlusion, authorization to act, or host/runtime behavior. A matching screenshot hash only pins the captured bytes. The command does not click, activate, move, or resize windows.

@@ -295,6 +295,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ax_snapshot.add_argument("--max-elements", type=int, default=500)
     ax_snapshot.add_argument("--max-depth", type=int, default=10)
+    doc_capture = ax_sub.add_parser(
+        "live-document-capture",
+        help="capture a read-only identity bundle for one saved Live Set",
+    )
+    doc_capture.add_argument("--pid", required=True, type=int)
+    doc_capture.add_argument("--set", required=True, type=Path)
+    doc_capture.add_argument("--out", required=True, type=Path)
     mapper = ax_sub.add_parser(
         "live-mapper",
         help="resolve the named first-device mapper checkbox; --execute presses it once",
@@ -948,6 +955,11 @@ def main(argv: list[str] | None = None) -> int:
                     max_depth=args.max_depth,
                 )
             )
+            return 0
+        if args.group == "ax" and args.action == "live-document-capture":
+            from .live_document_capture import capture
+
+            _json_out(capture(args.pid, args.set, args.out))
             return 0
         if args.group == "ax" and args.action == "live-mapper":
             from .live_mapper_gesture import launch_mapper, verify_set_file
