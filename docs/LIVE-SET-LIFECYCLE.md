@@ -1,5 +1,62 @@
 # Guarded Live Set lifecycle
 
+## Cold reopen the exact same saved Set path
+
+`ax live-set-lifecycle --cold-reopen` is a separate path for a fresh, already
+saved owned Set. `ax live-transport` inspects the exact PID and Set but does not
+emit process generation. Read the generation directly from that exact PID's
+`NSRunningApplication.launchDate` as microseconds, then run the transport
+inspection and hash the Set. Do not round the generation yourself. Both are
+read-only:
+
+```sh
+python3 -m codex_devtools ax live-transport --pid 84769 \
+  --expected-bundle-id com.ableton.live --set /absolute/owned/Project/Session.als
+/usr/bin/swift -e 'import AppKit; guard let date = NSRunningApplication(processIdentifier: 84769)?.launchDate else { exit(1) }; print(Int64(date.timeIntervalSince1970 * 1_000_000))'
+shasum -a 256 /absolute/owned/Project/Session.als
+python3 -m codex_devtools ax live-set-lifecycle --cold-reopen \
+  --pid 84769 --expected-bundle-id com.ableton.live \
+  --source-set /absolute/owned/Project/Session.als \
+  --source-sha256 REVIEWED_SET_SHA256 --expected-generation REVIEWED_GENERATION \
+  --app "/Applications/Ableton Live 12 Beta.app"
+```
+
+Review the `ready` receipt, including the exact source pin, app/executable pin,
+AX Edited=false observation, current foreground/focused window and stopped
+transport. Then execute once with the identical pins plus `--execute`. This
+path does not activate or focus Live, save, use Save As, dismiss dialogs, or
+retry. It requests normal process termination; if a prompt appears or Live
+does not exit, the receipt is stopped and requires manual inspection. After
+verified exit and unchanged Set/app pins, it opens the same URL once and checks
+the new PID/generation, exact Beta app, Set URL/hash, dialogs, focus and stopped
+transport. A ready receipt is only a preflight; reopened proves host document
+identity, not recall or M4L behavior. A true or malformed AX Edited value,
+success-without-a-value, or any AX read error always fails closed. If Live
+returns only AX `noValue` or `attributeUnsupported`, the optional fallback
+requires paired reviewed normal-Save intent and result JSON receipts, their
+exact SHA-256 values, and explicit operator confirmation that no edits occurred
+after that Save. The helper checks their closed schemas, pairing, PID/launch
+generation, Set path, backup and before/after hashes, changed digest and byte
+count against the current file. This evidence records a dispatched Command-S;
+it does not prove the host completed Save. It is separately labeled in the
+receipt and cannot override AX Edited=true or an AX error. Live may show a Quit
+prompt if the evidence is wrong; the helper never accepts a prompt or retries.
+
+Pass the evidence only as a complete group:
+
+```sh
+python3 -m codex_devtools ax live-set-lifecycle --cold-reopen \
+  --pid 84769 --expected-bundle-id com.ableton.live \
+  --source-set /absolute/owned/Project/Session.als \
+  --source-sha256 REVIEWED_SET_SHA256 --expected-generation REVIEWED_GENERATION \
+  --app "/Applications/Ableton Live 12 Beta.app" \
+  --save-intent /private/evidence/save-intent.json \
+  --save-intent-sha256 REVIEWED_INTENT_SHA256 \
+  --save-result /private/evidence/save-result.json \
+  --save-result-sha256 REVIEWED_RESULT_SHA256 \
+  --confirm-no-edits-since-save
+```
+
 `ax live-set-lifecycle` inspects one caller-selected Live PID, bundle identifier,
 and exact `.als` URL. It is read-only unless `--execute` is explicitly supplied.
 Execution first saves a new sibling Set path through Live's Save As panel, then

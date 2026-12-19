@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from codex_devtools import live_set_lifecycle as lifecycle
 from codex_devtools.cli import main
-from codex_devtools.live_set_lifecycle import FORMAT, run_lifecycle
+from codex_devtools.live_set_lifecycle import FORMAT, run_cold_reopen, run_lifecycle
 
 PID = 84769
 BUNDLE = "com.ableton.live"
@@ -1532,6 +1532,471 @@ print(String(data: fixtureData, encoding: .utf8)!)
             pause.index("return try reopenLifecycleSet("),
         )
         self.assertNotIn("NSWorkspace.shared.open", pause)
+
+
+class LiveSetColdReopenTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.source = self.root / "Owned.als"
+        self.source.write_bytes(b"saved fixture")
+        self.app = self.root / "Ableton Live 12 Beta.app"
+        self.app.mkdir()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_preflight_invokes_shared_native_helper_with_exact_pins(self):
+        def file_pin(path, data):
+            return {
+                "path": str(path),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "bytes": len(data),
+                "device": "1",
+                "inode": "2",
+                "mtime_seconds": 1,
+                "mtime_nanoseconds": 2,
+                "ctime_seconds": 1,
+                "ctime_nanoseconds": 3,
+            }
+
+        report = {
+            "format": "codex-devtools-live-set-cold-reopen-v1",
+            "status": "ready",
+            "read_only": True,
+            "app_path": str(self.app),
+            "set_url": self.source.as_uri(),
+            "target": {"pid": 77, "bundle_identifier": BUNDLE, "generation": 1234},
+            "set_pin": file_pin(self.source, self.source.read_bytes()),
+            "app": {
+                "path": str(self.app),
+                "bundle_identifier": BUNDLE,
+                "info_file": file_pin(self.app / "Contents/Info.plist", b"plist"),
+                "executable_file": file_pin(
+                    self.app / "Contents/MacOS/Live", b"binary"
+                ),
+            },
+            "edited": False,
+            "save_evidence_used": False,
+            "save_evidence": None,
+            "transport": {
+                "play": 0,
+                "link": 0,
+                "arrangement_record": 0,
+                "session_record": 0,
+            },
+        }
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        with (
+            patch(
+                "codex_devtools.live_set_lifecycle.platform.system",
+                return_value="Darwin",
+            ),
+            patch(
+                "codex_devtools.live_set_lifecycle.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(report), ""),
+            ) as run,
+        ):
+            result = run_cold_reopen(
+                77,
+                expected_bundle_id=BUNDLE,
+                source_set=self.source,
+                app_bundle=self.app,
+                source_sha256=digest,
+                expected_generation=1234,
+                execute=False,
+            )
+        self.assertEqual(result["status"], "ready")
+        command = run.call_args.args[0]
+        self.assertEqual(
+            command[1],
+            str(Path(lifecycle.__file__).with_name("live_set_lifecycle.swift")),
+        )
+        self.assertIn("--cold-reopen", command)
+        self.assertEqual(command[command.index("--expected-generation") + 1], "1234")
+        self.assertNotIn("--execute", command)
+
+    def test_execute_is_explicit_and_stopped_receipt_survives(self):
+        report = {
+            "format": "codex-devtools-live-set-cold-reopen-v1",
+            "status": "stopped",
+            "phase": "cold-reopen-quit",
+            "manual_inspection_required": True,
+        }
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        with (
+            patch(
+                "codex_devtools.live_set_lifecycle.platform.system",
+                return_value="Darwin",
+            ),
+            patch(
+                "codex_devtools.live_set_lifecycle.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 1, json.dumps(report), ""),
+            ) as run,
+        ):
+            result = run_cold_reopen(
+                77,
+                expected_bundle_id=BUNDLE,
+                source_set=self.source,
+                app_bundle=self.app,
+                source_sha256=digest,
+                expected_generation=1234,
+                execute=True,
+            )
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("--execute", run.call_args.args[0])
+        self.assertTrue(result["manual_inspection_required"])
+
+    def test_reopened_receipt_rejects_wrong_identity_hash_and_transport(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        pin = {
+            "path": str(self.source),
+            "sha256": digest,
+            "bytes": self.source.stat().st_size,
+            "device": str(self.source.stat().st_dev),
+            "inode": str(self.source.stat().st_ino),
+            "mtime_seconds": int(self.source.stat().st_mtime),
+            "mtime_nanoseconds": self.source.stat().st_mtime_ns % 1_000_000_000,
+            "ctime_seconds": int(self.source.stat().st_ctime),
+            "ctime_nanoseconds": self.source.stat().st_ctime_ns % 1_000_000_000,
+        }
+        transport = {"play": 0, "link": 0, "arrangement_record": 0, "session_record": 0}
+        base = {
+            "format": "codex-devtools-live-set-cold-reopen-v1",
+            "status": "reopened",
+            "read_only": False,
+            "app_path": str(self.app),
+            "set_url": self.source.as_uri(),
+            "target": {"pid": 77, "bundle_identifier": BUNDLE, "generation": 1234},
+            "reopened_target": {
+                "pid": 78,
+                "bundle_identifier": BUNDLE,
+                "generation": 1235,
+            },
+            "reopened_generation": 1235,
+            "set_pin": pin,
+            "edited": False,
+            "save_evidence_used": False,
+            "save_evidence": None,
+            "actions": {
+                "quit": "terminated",
+                "open": "exact_same_path_window_observed",
+            },
+            "reopened_transport": transport,
+        }
+
+        def call(report):
+            with (
+                patch(
+                    "codex_devtools.live_set_lifecycle.platform.system",
+                    return_value="Darwin",
+                ),
+                patch(
+                    "codex_devtools.live_set_lifecycle.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps(report), ""
+                    ),
+                ),
+            ):
+                return run_cold_reopen(
+                    77,
+                    expected_bundle_id=BUNDLE,
+                    source_set=self.source,
+                    app_bundle=self.app,
+                    source_sha256=digest,
+                    expected_generation=1234,
+                    execute=True,
+                )
+
+        self.assertEqual(call(base)["status"], "reopened")
+        for mutate in (
+            lambda r: r["reopened_target"].update(pid=0),
+            lambda r: r["target"].update(generation=1233),
+            lambda r: r["reopened_target"].update(generation=1234),
+            lambda r: r["set_pin"].update(sha256="0" * 64),
+            lambda r: r["reopened_transport"].pop("link"),
+        ):
+            bad = json.loads(json.dumps(base))
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                call(bad)
+
+    def test_requires_exact_hash_and_generation(self):
+        with patch(
+            "codex_devtools.live_set_lifecycle.platform.system", return_value="Darwin"
+        ):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                run_cold_reopen(
+                    77,
+                    expected_bundle_id=BUNDLE,
+                    source_set=self.source,
+                    app_bundle=self.app,
+                    source_sha256="bad",
+                    expected_generation=1234,
+                )
+            with self.assertRaisesRegex(ValueError, "generation"):
+                run_cold_reopen(
+                    77,
+                    expected_bundle_id=BUNDLE,
+                    source_set=self.source,
+                    app_bundle=self.app,
+                    source_sha256="a" * 64,
+                    expected_generation=0,
+                )
+
+    def test_real_cli_dispatches_cold_mode_and_rejects_mixed_modes(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        report = {"format": "codex-devtools-live-set-cold-reopen-v1", "status": "ready"}
+        output = io.StringIO()
+        with (
+            patch(
+                "codex_devtools.live_set_lifecycle.run_cold_reopen", return_value=report
+            ) as route,
+            redirect_stdout(output),
+        ):
+            status = main(
+                [
+                    "ax",
+                    "live-set-lifecycle",
+                    "--cold-reopen",
+                    "--pid",
+                    "77",
+                    "--expected-bundle-id",
+                    BUNDLE,
+                    "--source-set",
+                    str(self.source),
+                    "--source-sha256",
+                    digest,
+                    "--expected-generation",
+                    "1234",
+                    "--app",
+                    str(self.app),
+                ]
+            )
+        self.assertEqual(status, 0)
+        route.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue()), report)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                main(
+                    [
+                        "ax",
+                        "live-set-lifecycle",
+                        "--cold-reopen",
+                        "--pid",
+                        "77",
+                        "--expected-bundle-id",
+                        BUNDLE,
+                        "--source-set",
+                        str(self.source),
+                        "--source-sha256",
+                        digest,
+                        "--expected-generation",
+                        "1234",
+                        "--app",
+                        str(self.app),
+                        "--destination-set",
+                        str(self.root / "copy.als"),
+                    ]
+                ),
+                2,
+            )
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which("swiftc"),
+        "offline Swift driver requires macOS Swift",
+    )
+    def test_swift_effect_sequence_stops_at_each_failed_boundary(self):
+        swift = Path(lifecycle.__file__).with_suffix(".swift").read_text()
+        start = swift.index("func coldReopenEffectSequence<Receipt>")
+        brace = swift.index("{", start)
+        depth, end = 0, brace
+        while end < len(swift):
+            if swift[end] == "{":
+                depth += 1
+            elif swift[end] == "}":
+                depth -= 1
+                if depth == 0:
+                    end += 1
+                    break
+            end += 1
+        function = swift[start:end]
+        driver = (
+            """import Foundation
+enum Fault: Error { case injected }
+"""
+            + function
+            + """
+func run(_ failure: String?) throws -> [String] {
+  var events: [String] = []
+  do {
+    _ = try coldReopenEffectSequence(preQuit: { events.append("preQuit"); if failure == "preQuit" { throw Fault.injected } },
+      quit: { events.append("quit"); if failure == "quit" { throw Fault.injected } },
+      verifyExit: { events.append("exit"); if failure == "exit" { throw Fault.injected } },
+      open: { events.append("open"); if failure == "open" { throw Fault.injected }; return "receipt" },
+      verifyOpen: { _ in events.append("verify"); if failure == "verify" { throw Fault.injected } })
+  } catch { if failure == nil { throw error } }
+  return events
+}
+let cases: [(String?, [String])] = [(nil,["preQuit","quit","exit","open","verify"]),("preQuit",["preQuit"]),("quit",["preQuit","quit"]),("exit",["preQuit","quit","exit"]),("open",["preQuit","quit","exit","open"]),("verify",["preQuit","quit","exit","open","verify"])]
+for (failure, expected) in cases { if try run(failure) != expected { fatalError("action sequence crossed a failed boundary") } }
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "cold-sequence.swift"
+            binary = Path(directory) / "cold-sequence"
+            source.write_text(driver)
+            subprocess.run(
+                ["swiftc", str(source), "-o", str(binary)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            subprocess.run(
+                [str(binary)], check=True, capture_output=True, text=True, timeout=10
+            )
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which("swiftc"),
+        "offline Swift driver requires macOS Swift",
+    )
+    def test_swift_save_evidence_and_typed_ax_reader_are_injectable_offline(self):
+        swift = Path(lifecycle.__file__).with_suffix(".swift").read_text()
+
+        def extract(signature):
+            begin = swift.index(signature)
+            brace = swift.index("{", begin)
+            depth, cursor = 0, brace
+            while cursor < len(swift):
+                if swift[cursor] == "{":
+                    depth += 1
+                elif swift[cursor] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return swift[begin : cursor + 1]
+                cursor += 1
+            raise AssertionError(f"unterminated Swift helper {signature}")
+
+        snippets = "\n".join(
+            extract(signature)
+            for signature in (
+                "enum ColdEditedState",
+                "func coldEditedState(error:",
+                "func coldEditedAllowsQuit",
+                "func strictReceiptInteger",
+                "func validateColdSaveEvidence",
+            )
+        )
+        driver = (
+            """
+import ApplicationServices
+import CryptoKit
+import Foundation
+struct LifecycleFailure: Error { let phase: String; let message: String }
+var phase = "offline-test"
+func require(_ condition: @autoclosure () -> Bool, _ message: String) throws { if !condition() { throw LifecycleFailure(phase: phase, message: message) } }
+func processGenerationValue(_ date: Date) -> Int64? { Int64((date.timeIntervalSince1970 * 1_000_000).rounded(.towardZero)) }
+func readPinnedJSONReceipt(_ path: String, expectedSHA256: String) throws -> [String: Any] {
+ let data = try Data(contentsOf: URL(fileURLWithPath:path)); let digest = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+ try require(digest == expectedSHA256, "digest mismatch")
+ return try JSONSerialization.jsonObject(with:data) as! [String:Any]
+}
+struct Options { let coldSaveIntent:String?; let coldSaveIntentSHA256:String?; let coldSaveResult:String?; let coldSaveResultSHA256:String?; let confirmNoEditsSinceSave:Bool; let pid:Int32; let expectedGeneration:Int64? }
+"""
+            + snippets
+            + """
+let clean = try coldEditedState(error:.success,value:kCFBooleanFalse)
+let dirty = try coldEditedState(error:.success,value:kCFBooleanTrue)
+let noValue = try coldEditedState(error:.noValue,value:nil)
+let unsupported = try coldEditedState(error:.attributeUnsupported,value:nil)
+let successNil = try coldEditedState(error:.success,value:nil)
+let malformed = try coldEditedState(error:.success,value:NSNumber(value:1))
+if clean != .clean || dirty != .edited || noValue != .noValue || unsupported != .unsupported || successNil != .successNil || malformed != .malformed { fatalError("AX Edited state mapping mismatch") }
+if !coldEditedAllowsQuit(clean,verifiedSave:false) || !coldEditedAllowsQuit(clean,verifiedSave:true) || coldEditedAllowsQuit(dirty,verifiedSave:true) || !coldEditedAllowsQuit(noValue,verifiedSave:true) || !coldEditedAllowsQuit(unsupported,verifiedSave:true) || coldEditedAllowsQuit(noValue,verifiedSave:false) || coldEditedAllowsQuit(unsupported,verifiedSave:false) || coldEditedAllowsQuit(successNil,verifiedSave:true) || coldEditedAllowsQuit(malformed,verifiedSave:true) { fatalError("AX Edited quit policy mismatch") }
+do { _ = try coldEditedState(error:.cannotComplete,value:nil); fatalError("AX error was accepted") } catch is LifecycleFailure { }
+let f=ISO8601DateFormatter(); f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+let date=f.date(from:"2026-12-19T16:51:12.829Z")!
+let expected:Int64=1797699072829422
+if processGenerationValue(date)! / 1000 != expected / 1000 { fatalError("millisecond intent generation comparison mismatch") }
+let o=CommandLine.arguments
+let opts=Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97733,expectedGeneration:expected)
+let current:[String:Any] = ["sha256":o[5],"bytes":67820]
+if try validateColdSaveEvidence(opts,source:URL(fileURLWithPath:o[6]),currentPin:current) != true { fatalError("valid paired Save evidence rejected") }
+func rejects(_ candidate: Options, _ pin: [String:Any]) throws {
+  do { _ = try validateColdSaveEvidence(candidate,source:URL(fileURLWithPath:o[6]),currentPin:pin); fatalError("invalid Save evidence accepted") }
+  catch is LifecycleFailure { }
+}
+try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97734,expectedGeneration:expected),current)
+try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97733,expectedGeneration:expected + 1000),current)
+try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:false,pid:97733,expectedGeneration:expected),current)
+try rejects(opts,["sha256":String(repeating:"0",count:64),"bytes":67820])
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_path = str(root / "Owned.als")
+            before = "5e69e3b586cac8b3b5be6a07475038952651ccc7d7d25609b17f6d0e9468ecc3"
+            after = "46715149c2ae184246ba19bf9e112cb5e6cad97f5cf7f602f1bbd348f1a747a6"
+            intent = {
+                "action": "one standard Command-S to exact active Row7; no Save As, reload, or close",
+                "ax_sha256": "a" * 64,
+                "backup_path": str(root / "backup.als"),
+                "backup_sha256": before,
+                "format": "tr41-row7-normal-save-once/v1",
+                "generation": "2026-12-19T16:51:12.829Z",
+                "notification_sha256": "b" * 64,
+                "pid": 97733,
+                "sdk_sha256": "c" * 64,
+                "set_path": source_path,
+                "set_sha256_before": before,
+                "status": "dispatching_no_retry_if_uncertain",
+                "transport_sha256": "d" * 64,
+            }
+            intent_bytes = json.dumps(intent, separators=(",", ":")).encode()
+            intent_sha = hashlib.sha256(intent_bytes).hexdigest()
+            result = {
+                "backup_path": intent["backup_path"],
+                "backup_sha256": before,
+                "bytes_after": 67820,
+                "format": "tr41-row7-normal-save-once/v1",
+                "hash_changed": True,
+                "intent_sha256": intent_sha,
+                "interpretation": "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry",
+                "recorded_at_utc": "2026-12-19T21:03:59.243Z",
+                "set_path": source_path,
+                "set_sha256_after": after,
+                "set_sha256_before": before,
+                "status": "command_dispatched",
+            }
+            result_bytes = json.dumps(result, separators=(",", ":")).encode()
+            intent_path, result_path = root / "intent.json", root / "result.json"
+            intent_path.write_bytes(intent_bytes)
+            result_path.write_bytes(result_bytes)
+            driver_path, binary = root / "fallback.swift", root / "fallback"
+            driver_path.write_text(driver)
+            subprocess.run(
+                ["swiftc", str(driver_path), "-o", str(binary)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            subprocess.run(
+                [
+                    str(binary),
+                    str(intent_path),
+                    intent_sha,
+                    str(result_path),
+                    hashlib.sha256(result_bytes).hexdigest(),
+                    after,
+                    source_path,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
 
 
 if __name__ == "__main__":

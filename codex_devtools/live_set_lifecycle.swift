@@ -33,6 +33,12 @@ struct Options {
     var saveCopyOnly = false
     var expectedFinalSet: String?
     var projectRequiredDialog = false
+    var coldReopen = false
+    var coldSaveIntent: String?
+    var coldSaveIntentSHA256: String?
+    var coldSaveResult: String?
+    var coldSaveResultSHA256: String?
+    var confirmNoEditsSinceSave = false
 }
 
 struct LifecycleFailure: Error {
@@ -379,6 +385,8 @@ func parseOptions() -> Options {
             index += 1
             continue
         }
+        if key == "--cold-reopen" { result.coldReopen = true; index += 1; continue }
+        if key == "--confirm-no-edits-since-save" { result.confirmNoEditsSinceSave = true; index += 1; continue }
         if key == "--stop-before-reopen" { result.stopBeforeReopen = true; index += 1; continue }
         if key == "--save-copy-only" { result.saveCopyOnly = true; index += 1; continue }
         if key == "--project-required-dialog" { result.projectRequiredDialog = true; index += 1; continue }
@@ -412,6 +420,10 @@ func parseOptions() -> Options {
             result.expectedGeneration = parsed
         case "--backup-receipt": result.backupReceipt = value
         case "--expected-final-set": result.expectedFinalSet = value
+        case "--save-intent": result.coldSaveIntent = value
+        case "--save-intent-sha256": result.coldSaveIntentSHA256 = value
+        case "--save-result": result.coldSaveResult = value
+        case "--save-result-sha256": result.coldSaveResultSHA256 = value
         default: fail("unknown option: \(key)")
         }
         index += 2
@@ -425,7 +437,10 @@ func parseOptions() -> Options {
               !result.observeOriginalPendingOpen && result.expectedGeneration == nil &&
               result.originalOpenReceipt == nil && result.originalOpenReceiptSHA256 == nil &&
               result.preflightReceipt == nil && result.preflightReceiptSHA256 == nil &&
-              result.attemptMarker == nil else {
+              result.attemptMarker == nil, !result.coldReopen,
+              result.coldSaveIntent == nil, result.coldSaveIntentSHA256 == nil,
+              result.coldSaveResult == nil, result.coldSaveResultSHA256 == nil,
+              !result.confirmNoEditsSinceSave else {
             fail("resume requires only a receipt path, SHA-256 and optional --execute")
         }
         return result
@@ -439,13 +454,43 @@ func parseOptions() -> Options {
               result.originalOpenReceiptSHA256 == nil, result.preflightReceipt == nil,
               result.preflightReceiptSHA256 == nil, result.attemptMarker == nil,
               result.expectedGeneration == nil, !result.saveOwnedSource, result.backupReceipt == nil,
-              !result.saveCopyOnly, result.expectedFinalSet == nil, !result.projectRequiredDialog else {
+              !result.saveCopyOnly, result.expectedFinalSet == nil, !result.projectRequiredDialog,
+              !result.coldReopen, result.coldSaveIntent == nil,
+              result.coldSaveIntentSHA256 == nil, result.coldSaveResult == nil,
+              result.coldSaveResultSHA256 == nil, !result.confirmNoEditsSinceSave else {
             fail("--probe-save-readiness requires exact source/PID/app pins only; it never saves or opens")
         }
         return result
     }
     if result.receiptSHA256 != nil || (result.stopBeforeReopen && (result.openExisting || result.saveCopyOnly)) {
         fail("incompatible lifecycle mode options")
+    }
+    if result.coldReopen {
+        let fallbackCount = [result.coldSaveIntent, result.coldSaveIntentSHA256,
+                             result.coldSaveResult, result.coldSaveResultSHA256].filter { $0 != nil }.count
+        guard result.pid > 0, !result.bundleID.isEmpty, !result.sourceSet.isEmpty,
+              result.sourceSHA256 != nil, result.expectedGeneration != nil, result.appPath != nil,
+              result.destinationSet == nil, !result.stopBeforeReopen, !result.openExisting,
+              !result.saveCopyOnly, !result.saveOwnedSource, result.destinationSHA256 == nil,
+              result.resumeReceipt == nil, result.receiptSHA256 == nil, !result.probeSaveReadiness,
+              !result.reconcilePendingOpen, !result.cancelSelectedFileMenu,
+              !result.observeOriginalPendingOpen, result.originalOpenReceipt == nil,
+              result.originalOpenReceiptSHA256 == nil,
+              result.preflightReceipt == nil, result.attemptMarker == nil,
+              result.preflightReceiptSHA256 == nil,
+              result.backupReceipt == nil, result.expectedFinalSet == nil,
+              !result.projectRequiredDialog else {
+            fail("--cold-reopen requires exact PID, source hash, generation and app; no other lifecycle mode")
+        }
+        guard (fallbackCount == 0 && !result.confirmNoEditsSinceSave) ||
+              (fallbackCount == 4 && result.confirmNoEditsSinceSave) else {
+            fail("save evidence fallback requires both receipt paths/hashes and explicit no-edits-since-save attestation")
+        }
+        return result
+    }
+    if result.coldSaveIntent != nil || result.coldSaveIntentSHA256 != nil || result.coldSaveResult != nil ||
+       result.coldSaveResultSHA256 != nil || result.confirmNoEditsSinceSave {
+        fail("Save evidence fallback options require --cold-reopen")
     }
     guard result.pid > 0, !result.bundleID.isEmpty, !result.sourceSet.isEmpty else {
         fail("--pid, --bundle-id and --source-set are required")
@@ -1705,6 +1750,201 @@ func stoppedSaveCopy(_ options: Options, error: String) -> [String: Any] {
      "backup_receipt": options.backupReceipt as Any? ?? NSNull()]
 }
 
+enum ColdEditedState: Equatable { case clean, edited, noValue, unsupported, successNil, malformed }
+func coldEditedState(error: AXError, value: CFTypeRef?) throws -> ColdEditedState {
+    if error == .noValue { return .noValue }
+    if error == .attributeUnsupported { return .unsupported }
+    try require(error == .success, "AX Edited read failed (\(error.rawValue))")
+    guard let value else { return .successNil }
+    guard CFGetTypeID(value) == CFBooleanGetTypeID() else { return .malformed }
+    return CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self)) ? .edited : .clean
+}
+func readColdEditedState(_ window: AXUIElement) throws -> ColdEditedState {
+    var value: CFTypeRef?
+    AXUIElementSetMessagingTimeout(window, 2)
+    let error = AXUIElementCopyAttributeValue(window, kAXEditedAttribute as CFString, &value)
+    return try coldEditedState(error: error, value: value)
+}
+func coldEditedAllowsQuit(_ state: ColdEditedState, verifiedSave: Bool) -> Bool {
+    state == .clean || (verifiedSave && (state == .noValue || state == .unsupported))
+}
+func strictReceiptInteger(_ value: Any?) -> Int64? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.doubleValue.isFinite, number.doubleValue.rounded(.towardZero) == number.doubleValue,
+          number.doubleValue >= Double(Int64.min), number.doubleValue < Double(Int64.max) else { return nil }
+    return number.int64Value
+}
+
+func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [String: Any]) throws -> Bool {
+    guard let intentPath = options.coldSaveIntent, let intentSHA = options.coldSaveIntentSHA256,
+          let resultPath = options.coldSaveResult, let resultSHA = options.coldSaveResultSHA256 else { return false }
+    try require(options.confirmNoEditsSinceSave, "explicit no-edits-since-save operator attestation required")
+    let intent = try readPinnedJSONReceipt(intentPath, expectedSHA256: intentSHA)
+    let save = try readPinnedJSONReceipt(resultPath, expectedSHA256: resultSHA)
+    let intentKeys: Set<String> = ["action", "ax_sha256", "backup_path", "backup_sha256", "format", "generation", "notification_sha256", "pid", "sdk_sha256", "set_path", "set_sha256_before", "status", "transport_sha256"]
+    let saveKeys: Set<String> = ["backup_path", "backup_sha256", "bytes_after", "format", "hash_changed", "intent_sha256", "interpretation", "recorded_at_utc", "set_path", "set_sha256_after", "set_sha256_before", "status"]
+    try require(Set(intent.keys) == intentKeys && Set(save.keys) == saveKeys, "normal Save evidence schema mismatch")
+    try require(intent["format"] as? String == "tr41-row7-normal-save-once/v1" && save["format"] as? String == "tr41-row7-normal-save-once/v1", "normal Save evidence format mismatch")
+    try require(intent["action"] as? String == "one standard Command-S to exact active Row7; no Save As, reload, or close", "normal Save intent action mismatch")
+    try require(save["interpretation"] as? String == "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry", "normal Save result interpretation mismatch")
+    try require(intent["status"] as? String == "dispatching_no_retry_if_uncertain" && save["status"] as? String == "command_dispatched", "normal Save evidence does not describe one dispatched Save")
+    try require(save["intent_sha256"] as? String == intentSHA, "Save result is not paired to reviewed intent")
+    try require(intent["set_path"] as? String == source.path && save["set_path"] as? String == source.path, "Save evidence Set path mismatch")
+    try require(strictReceiptInteger(intent["pid"]) == Int64(options.pid), "Save evidence PID mismatch")
+    let generationFormatter = ISO8601DateFormatter()
+    generationFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let generationText = intent["generation"] as? String,
+          let generationDate = generationFormatter.date(from: generationText),
+          let expectedGeneration = options.expectedGeneration else {
+        throw LifecycleFailure(phase: phase, message: "Save evidence generation is malformed")
+    }
+    guard let generationValue = processGenerationValue(generationDate) else { throw LifecycleFailure(phase: phase, message: "Save evidence generation is invalid") }
+    try require(generationValue / 1000 == expectedGeneration / 1000, "Save evidence generation mismatch")
+    guard let beforeHash = intent["set_sha256_before"] as? String,
+          let resultBefore = save["set_sha256_before"] as? String,
+          let afterHash = save["set_sha256_after"] as? String,
+          let currentHash = currentPin["sha256"] as? String,
+          let currentBytes = strictReceiptInteger(currentPin["bytes"]),
+          let bytesAfter = strictReceiptInteger(save["bytes_after"]) else {
+        throw LifecycleFailure(phase: phase, message: "normal Save evidence lacks file pins")
+    }
+    guard let changed = save["hash_changed"] as? NSNumber, CFGetTypeID(changed) == CFBooleanGetTypeID() else {
+        throw LifecycleFailure(phase: phase, message: "normal Save result hash_changed is not Boolean")
+    }
+    try require(beforeHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil && afterHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, "normal Save file hashes are malformed")
+    for key in ["backup_sha256", "ax_sha256", "notification_sha256", "sdk_sha256", "transport_sha256"] {
+        try require((intent[key] as? String)?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, "normal Save intent digest malformed: \(key)")
+    }
+    try require(beforeHash == resultBefore && beforeHash != afterHash && CFBooleanGetValue(unsafeBitCast(changed, to: CFBoolean.self)) && currentHash == afterHash && currentBytes == bytesAfter && bytesAfter > 0, "normal Save result does not match current Set bytes/hash")
+    try require(intent["backup_path"] as? String == save["backup_path"] as? String && intent["backup_sha256"] as? String == save["backup_sha256"] as? String && beforeHash == intent["backup_sha256"] as? String, "normal Save backup pin mismatch")
+    let resultFormatter = ISO8601DateFormatter()
+    resultFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let resultTimestamp = (save["recorded_at_utc"] as? String).flatMap(resultFormatter.date(from:)) else {
+        throw LifecycleFailure(phase: phase, message: "normal Save result timestamp malformed")
+    }
+    try require(resultTimestamp >= generationDate, "normal Save result predates pinned Live process")
+    return true
+}
+
+func coldReopenEffectSequence<Receipt>(preQuit: () throws -> Void,
+                                       quit: () throws -> Void,
+                                       verifyExit: () throws -> Void,
+                                       open: () throws -> Receipt,
+                                       verifyOpen: (Receipt) throws -> Void) throws -> Receipt {
+    try preQuit()
+    try quit()
+    try verifyExit()
+    let receipt = try open()
+    try verifyOpen(receipt)
+    return receipt
+}
+
+func runColdReopen(_ options: Options, process: NSRunningApplication, source: URL,
+                   sourceWindow: AXUIElement, appElement: AXUIElement) throws -> [String: Any] {
+    phase = "cold-reopen-preflight"
+    let pin = try setPin(source)
+    try require(pin["sha256"] as? String == options.sourceSHA256, "exact reviewed Set SHA-256 mismatch")
+    let ownedFile = try fileIdentity(source)
+    try require((ownedFile[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(), "selected Set is not owned by current user")
+    guard let generation = process.launchDate else { throw LifecycleFailure(phase: phase, message: "Live launch generation unavailable") }
+    try require(processGenerationValue(generation) == options.expectedGeneration, "exact Live launch generation mismatch")
+    guard let appPath = options.appPath else { throw LifecycleFailure(phase: phase, message: "exact Beta app path required") }
+    try require(URL(fileURLWithPath: appPath).lastPathComponent == "Ableton Live 12 Beta.app" && options.bundleID == "com.ableton.live", "cold reopen targets Ableton Live 12 Beta only")
+    let appPin = try lifecycleAppPin(appPath, bundleID: options.bundleID)
+    let pinnedExecutable = (appPin["executable_file"] as? [String: Any])?["path"] as? String
+    try require(process.bundleURL?.path == appPath && process.executableURL?.path == pinnedExecutable, "selected Live process is not the exact app bundle/executable")
+    try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == options.pid && focusedWindowIs(appElement, sourceWindow), "exact Set must already be foreground and focused; cold reopen does not activate or focus")
+    try ensureNoDialogs(appElement)
+    let initialEdited = try readColdEditedState(sourceWindow)
+    let saveEvidenceValidated = try validateColdSaveEvidence(options, source: source, currentPin: pin)
+    var saveFallbackUsed = (initialEdited == .unsupported || initialEdited == .noValue) && saveEvidenceValidated
+    try require(coldEditedAllowsQuit(initialEdited, verifiedSave: saveFallbackUsed), "AX Edited must be explicit false or paired verified Save evidence is required")
+    let transport = try saveCopyTransportStrict(sourceWindow)
+    try require(transport.values.allSatisfy { $0 == 0 }, "Live transport is not stopped")
+    if !options.execute {
+        return ["format":"codex-devtools-live-set-cold-reopen-v1", "status":"ready", "target":["pid":options.pid,"bundle_identifier":options.bundleID,"generation":options.expectedGeneration!], "set_url":source.absoluteString,"set_pin":pin,"app":appPin,"app_path":appPath,"edited":initialEdited == .clean ? false as Any : NSNull(),"save_evidence_used":saveFallbackUsed,"save_evidence":saveFallbackUsed ? ["intent_sha256":options.coldSaveIntentSHA256!,"result_sha256":options.coldSaveResultSHA256!,"operator_attested_no_edits_since_save":true] : NSNull(),"transport":transport,"read_only":true]
+    }
+    var result: [String: Any] = [:]
+    let receipt = try coldReopenEffectSequence(preQuit: {
+        phase = "cold-reopen-pre-quit"
+        try requireSameProcess(process, options: options)
+        try require(processGenerationValue(process.launchDate ?? .distantPast) == options.expectedGeneration, "Live generation changed before Quit")
+        try require(process.executableURL?.path == pinnedExecutable && process.bundleURL?.path == appPath, "Live app executable changed before Quit")
+        let beforeQuitSet = try setPin(source), beforeQuitApp = try lifecycleAppPin(appPath, bundleID: options.bundleID)
+        try require(samePin(pin, beforeQuitSet), "Set changed before Quit")
+        try require(samePin(appPin, beforeQuitApp), "Beta app changed before Quit")
+        let beforeQuitTransport = try saveCopyTransportStrict(sourceWindow)
+        try require(beforeQuitTransport.values.allSatisfy { $0 == 0 }, "transport changed before Quit")
+        try ensureNoDialogs(appElement)
+        let currentSourceWindow = try exactDocumentWindow(appElement, url: source)
+        try require(CFEqual(currentSourceWindow, sourceWindow), "exact source document window changed before Quit")
+        let editedAgain = try readColdEditedState(sourceWindow)
+        let boundaryPin = try setPin(source)
+        try require(samePin(pin, boundaryPin), "Set changed before normal Quit request")
+        let fallbackStillValid = try validateColdSaveEvidence(options, source: source, currentPin: boundaryPin)
+        let editedAllowsQuit = coldEditedAllowsQuit(editedAgain, verifiedSave: fallbackStillValid)
+        try require(editedAllowsQuit, "AX Edited is no longer false and reviewed Save evidence is not valid")
+        if editedAgain == .unsupported || editedAgain == .noValue { saveFallbackUsed = true }
+        try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == options.pid && focusedWindowIs(appElement, sourceWindow), "focus changed before Quit")
+    }, quit: {
+        phase = "cold-reopen-quit"
+        quitAttempted = true
+        try require(process.terminate(), "normal Quit request failed; inspect state and do not retry")
+    }, verifyExit: {
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline && !process.isTerminated {
+            if let currentWindows = try? windows(appElement) {
+                let blockers = try currentWindows.filter { try isBlockingWindowStrict($0) }
+                try require(blockers.isEmpty, "Quit prompt appeared; no prompt was accepted; inspect and do not retry")
+            }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        try require(process.isTerminated && NSRunningApplication(processIdentifier: options.pid) == nil, "Quit outcome unknown; inspect and do not retry")
+        try require(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }.isEmpty, "another Live process remains; reopen stopped")
+        let afterQuitSet = try setPin(source), afterQuitApp = try lifecycleAppPin(appPath, bundleID: options.bundleID)
+        try require(samePin(pin, afterQuitSet), "Set changed during Quit")
+        try require(samePin(appPin, afterQuitApp), "Beta app changed during Quit")
+        try requirePausedProcessAbsent(pid: options.pid, bundleID: options.bundleID)
+    }, open: {
+        try reopenLifecycleSet(destination: source, appURL: URL(fileURLWithPath: appPath), oldPID: options.pid, bundleID: options.bundleID, processName: process.localizedName ?? "", source: source)
+    }, verifyOpen: { reopenedReceipt in
+        let afterOpenSet = try setPin(source)
+        try require(sameOpenedDestination(pin, afterOpenSet), "Set bytes/identity changed during same-path reopen")
+        result = reopenedReceipt
+    })
+    result["format"] = "codex-devtools-live-set-cold-reopen-v1"
+    result["app_path"] = appPath
+    result["set_url"] = source.absoluteString
+    result["set_pin"] = pin
+    result["edited"] = initialEdited == .clean ? false as Any : NSNull()
+    result["actions"] = ["quit":"terminated","open":"exact_same_path_window_observed"]
+    result["save_evidence_used"] = saveFallbackUsed
+    result["save_evidence"] = saveFallbackUsed ? ["intent_sha256":options.coldSaveIntentSHA256!,"result_sha256":options.coldSaveResultSHA256!,"operator_attested_no_edits_since_save":true] : NSNull()
+    guard let newPID = (receipt["reopened_target"] as? [String: Any])?["pid"] as? pid_t,
+          let newProcess = NSRunningApplication(processIdentifier: newPID), let newDate = newProcess.launchDate else {
+        throw LifecycleFailure(phase: "verify-reopened-set", message: "new Live process generation unavailable")
+    }
+    let runningAfterOpen = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }
+    try require(newProcess.bundleIdentifier == options.bundleID && newProcess.bundleURL?.path == appPath && newProcess.executableURL?.path == pinnedExecutable, "reopened Live Beta identity changed")
+    try require(runningAfterOpen.count == 1 && runningAfterOpen[0].processIdentifier == newPID && NSWorkspace.shared.frontmostApplication?.processIdentifier == newPID, "reopened Live process is ambiguous or not foreground")
+    let reopenedAppPin = try lifecycleAppPin(appPath, bundleID: options.bundleID)
+    try require(samePin(appPin, reopenedAppPin), "Beta app changed during reopen")
+    guard let newGeneration = processGenerationValue(newDate) else { throw LifecycleFailure(phase: "verify-reopened-set", message: "new process generation invalid") }
+    try require(newGeneration > options.expectedGeneration!, "reopened Live launch generation is not newer than the terminated process")
+    result["reopened_generation"] = newGeneration
+    result["target"] = ["pid": options.pid, "bundle_identifier": options.bundleID, "generation": options.expectedGeneration!]
+    result["reopened_target"] = ["pid": newPID, "bundle_identifier": options.bundleID, "generation": newGeneration]
+    let newAppElement = AXUIElementCreateApplication(newPID)
+    try ensureNoDialogs(newAppElement)
+    let newWindow = try exactDocumentWindow(newAppElement, url: source)
+    try require(focusedWindowIs(newAppElement, newWindow), "reopened exact Set is not focused")
+    let reopenedTransport = try saveCopyTransportStrict(newWindow)
+    try require(Set(reopenedTransport.keys) == Set(["play", "link", "arrangement_record", "session_record"]), "reopened transport receipt is incomplete")
+    try require(reopenedTransport.values.allSatisfy { $0 == 0 }, "reopened Set transport is active")
+    result["reopened_transport"] = reopenedTransport
+    return result
+}
+
 func run(_ options: Options) throws -> [String: Any] {
     phase = "preflight"
     if options.saveCopyOnly { saveCopyDeadline = ProcessInfo.processInfo.systemUptime + 120 }
@@ -1718,7 +1958,7 @@ func run(_ options: Options) throws -> [String: Any] {
     let matches = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }
     try require(matches.count == 1 && matches[0].processIdentifier == options.pid, "ambiguous running applications for expected bundle ID")
     let source = try canonicalURL(options.sourceSet)
-    try ensureNoSymlinkChain(source, mustExist: true, outsideGit: false)
+    try ensureNoSymlinkChain(source, mustExist: true, outsideGit: options.coldReopen)
     let originalSourceIdentity = try fileIdentity(source)
     let appElement = AXUIElementCreateApplication(options.pid)
     var initialProjectDialog: AXUIElement?
@@ -1727,6 +1967,9 @@ func run(_ options: Options) throws -> [String: Any] {
         else { try saveCopyWindows(appElement) }
     } else { try ensureNoDialogs(appElement) }
     let exactSourceWindow = try exactDocumentWindow(appElement, url: source)
+    if options.coldReopen {
+        return try runColdReopen(options, process: process, source: source, sourceWindow: exactSourceWindow, appElement: appElement)
+    }
     var copySourcePin: [String: Any]?, copyDirectoryPin: [String: String]?, copyFinal: URL?
     if options.saveCopyOnly {
         copySourcePin = try setPin(source)
@@ -3698,7 +3941,7 @@ do {
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8) ?? "{}") }
         exit(1)
     }
-    var result: [String: Any] = ["format": "codex-devtools-live-set-lifecycle-v1", "status": "stopped",
+    var result: [String: Any] = ["format": options.coldReopen ? "codex-devtools-live-set-cold-reopen-v1" : "codex-devtools-live-set-lifecycle-v1", "status": "stopped",
         "target": ["pid": initialPID ?? 0, "bundle_identifier": initialBundleID ?? ""],
         "phase": error.phase, "error": error.message,
         "actions": ["focus": focusVerified ? "verified" : focusAttempted ? "outcome_unknown" : "not_attempted",
@@ -3718,7 +3961,7 @@ do {
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8) ?? "{}") }
         exit(1)
     }
-    var result: [String: Any] = ["format": "codex-devtools-live-set-lifecycle-v1", "status": "stopped",
+    var result: [String: Any] = ["format": options.coldReopen ? "codex-devtools-live-set-cold-reopen-v1" : "codex-devtools-live-set-lifecycle-v1", "status": "stopped",
         "target": ["pid": initialPID ?? 0, "bundle_identifier": initialBundleID ?? ""],
         "phase": phase, "error": String(describing: error),
         "actions": ["focus": focusVerified ? "verified" : focusAttempted ? "outcome_unknown" : "not_attempted",

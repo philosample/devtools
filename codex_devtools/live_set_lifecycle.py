@@ -471,6 +471,235 @@ def run_lifecycle(
     return report
 
 
+def run_cold_reopen(
+    pid: int,
+    *,
+    expected_bundle_id: str,
+    source_set: Path,
+    app_bundle: Path,
+    source_sha256: str,
+    expected_generation: int,
+    save_intent: Path | None = None,
+    save_intent_sha256: str | None = None,
+    save_result: Path | None = None,
+    save_result_sha256: str | None = None,
+    confirm_no_edits_since_save: bool = False,
+    execute: bool = False,
+) -> dict:
+    """Guarded same-path cold reopen; the Swift helper owns all native observation/effects."""
+    if platform.system() != "Darwin":
+        raise ValueError("native Live Set cold reopen requires macOS")
+    if type(pid) is not int or not 1 <= pid <= 2_147_483_647:
+        raise ValueError("PID must be a positive 32-bit integer")
+    if type(execute) is not bool or not expected_bundle_id:
+        raise ValueError("exact bundle ID and explicit execute boolean required")
+    evidence = (save_intent, save_intent_sha256, save_result, save_result_sha256)
+    if any(value is not None for value in evidence) != confirm_no_edits_since_save:
+        raise ValueError(
+            "paired Save evidence and explicit no-edits-since-save confirmation must be supplied together"
+        )
+    if confirm_no_edits_since_save and not all(value is not None for value in evidence):
+        raise ValueError("both Save receipt paths and hashes are required")
+    source = _set_path(source_set, must_exist=True)
+    app = app_bundle.expanduser()
+    if (
+        not app.is_absolute()
+        or app.suffix != ".app"
+        or not app.is_dir()
+        or app.resolve(strict=True) != app
+    ):
+        raise ValueError("exact existing .app bundle path required")
+    if (
+        expected_bundle_id != "com.ableton.live"
+        or app.name != "Ableton Live 12 Beta.app"
+    ):
+        raise ValueError("cold reopen supports only the exact Ableton Live 12 Beta app")
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
+        or type(expected_generation) is not int
+        or expected_generation <= 0
+    ):
+        raise ValueError(
+            "exact Set SHA-256 and positive launch generation are required"
+        )
+    command = [
+        "/usr/bin/swift",
+        str(Path(__file__).with_name("live_set_lifecycle.swift")),
+        "--pid",
+        str(pid),
+        "--bundle-id",
+        expected_bundle_id,
+        "--source-set",
+        str(source),
+        "--app",
+        str(app),
+        "--source-sha256",
+        source_sha256,
+        "--expected-generation",
+        str(expected_generation),
+        "--cold-reopen",
+    ]
+    if execute:
+        command.append("--execute")
+    if confirm_no_edits_since_save:
+        command.extend(
+            (
+                "--save-intent",
+                str(save_intent),
+                "--save-intent-sha256",
+                save_intent_sha256,
+                "--save-result",
+                str(save_result),
+                "--save-result-sha256",
+                save_result_sha256,
+                "--confirm-no-edits-since-save",
+            )
+        )
+    try:
+        result = subprocess.run(
+            command, check=False, capture_output=True, text=True, timeout=180
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "format": "codex-devtools-live-set-cold-reopen-v1",
+            "status": "stopped",
+            "phase": "outer-timeout",
+            "error": "native result unknown; inspect Live before any further action",
+            "manual_inspection_required": execute,
+        }
+    try:
+        if not isinstance(result.stdout, str) or len(result.stdout) > 65536:
+            raise ValueError("native cold reopen receipt exceeded bounds")
+        report = json.loads(result.stdout, object_pairs_hook=_unique_json)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError("native cold reopen returned invalid JSON") from error
+    if (
+        not isinstance(report, dict)
+        or report.get("format") != "codex-devtools-live-set-cold-reopen-v1"
+        or report.get("status") not in {"ready", "reopened", "stopped"}
+    ):
+        raise ValueError("native cold reopen returned invalid receipt")
+    if report["status"] == "ready":
+        target = report.get("target")
+        pin = report.get("set_pin")
+        app_pin = report.get("app")
+        transport = report.get("transport")
+        if isinstance(pin, dict):
+            _validate_file_pin(pin)
+        if isinstance(app_pin, dict):
+            try:
+                if set(app_pin) != {
+                    "path",
+                    "bundle_identifier",
+                    "info_file",
+                    "executable_file",
+                }:
+                    raise ValueError("closed Beta app pin schema mismatch")
+                _validate_file_pin(app_pin["info_file"])
+                _validate_file_pin(app_pin["executable_file"])
+                if app_pin["info_file"]["path"] != str(
+                    app / "Contents/Info.plist"
+                ) or app_pin["executable_file"]["path"] != str(
+                    app / "Contents/MacOS/Live"
+                ):
+                    raise ValueError(
+                        "Beta app pin does not name Info.plist and Live executable"
+                    )
+            except (KeyError, TypeError) as error:
+                raise ValueError("invalid closed Beta app pin") from error
+        if (
+            result.returncode != 0
+            or report.get("app_path") != str(app)
+            or report.get("set_url") != source.as_uri()
+            or not isinstance(target, dict)
+            or target.get("pid") != pid
+            or type(target.get("pid")) is not int
+            or target.get("bundle_identifier") != expected_bundle_id
+            or target.get("generation") != expected_generation
+            or not isinstance(pin, dict)
+            or pin.get("path") != str(source)
+            or pin.get("sha256") != source_sha256
+            or not isinstance(app_pin, dict)
+            or app_pin.get("path") != str(app)
+            or app_pin.get("bundle_identifier") != expected_bundle_id
+            or report.get("read_only") is not True
+            or not (report.get("edited") is False or report.get("edited") is None)
+            or not isinstance(transport, dict)
+            or set(transport)
+            != {"play", "link", "arrangement_record", "session_record"}
+            or any(type(value) is not int or value != 0 for value in transport.values())
+        ):
+            raise ValueError(
+                "native cold reopen ready receipt does not match reviewed identity pins"
+            )
+    elif report["status"] == "reopened":
+        target, reopened = report.get("target"), report.get("reopened_target")
+        pin = report.get("set_pin")
+        if isinstance(pin, dict):
+            _validate_file_pin(pin)
+        if (
+            result.returncode != 0
+            or report.get("app_path") != str(app)
+            or report.get("set_url") != source.as_uri()
+            or not isinstance(target, dict)
+            or target.get("pid") != pid
+            or type(target.get("pid")) is not int
+            or target.get("bundle_identifier") != expected_bundle_id
+            or target.get("generation") != expected_generation
+            or not isinstance(reopened, dict)
+            or type(reopened.get("pid")) is not int
+            or reopened.get("pid") <= 0
+            or reopened.get("pid") == pid
+            or reopened.get("bundle_identifier") != expected_bundle_id
+            or type(reopened.get("generation")) is not int
+            or reopened.get("generation") <= expected_generation
+            or report.get("reopened_generation") != reopened.get("generation")
+            or report.get("read_only") is not False
+            or report.get("actions")
+            != {"quit": "terminated", "open": "exact_same_path_window_observed"}
+            or not isinstance(pin, dict)
+            or pin.get("path") != str(source)
+            or pin.get("sha256") != source_sha256
+            or not isinstance(report.get("reopened_transport"), dict)
+            or set(report["reopened_transport"])
+            != {"play", "link", "arrangement_record", "session_record"}
+            or any(
+                type(value) is not int or value != 0
+                for value in report["reopened_transport"].values()
+            )
+        ):
+            raise ValueError(
+                "native cold reopen receipt does not match reviewed/reopened identity pins"
+            )
+    if report["status"] in {"ready", "reopened"}:
+        evidence = report.get("save_evidence")
+        if report.get("save_evidence_used") is True:
+            if (
+                not confirm_no_edits_since_save
+                or not (report.get("edited") is False or report.get("edited") is None)
+                or not isinstance(evidence, dict)
+                or evidence.get("intent_sha256") != save_intent_sha256
+                or evidence.get("result_sha256") != save_result_sha256
+                or evidence.get("operator_attested_no_edits_since_save") is not True
+            ):
+                raise ValueError(
+                    "cold reopen Save fallback evidence/attestation mismatch"
+                )
+        elif (
+            report.get("save_evidence_used") is not False
+            or evidence is not None
+            or report.get("edited") is not False
+        ):
+            raise ValueError(
+                "cold reopen without Save fallback must prove AX Edited is false"
+            )
+    if execute and report["status"] == "ready":
+        raise ValueError("native cold reopen execution returned preflight-only receipt")
+    if not execute and report["status"] == "reopened":
+        raise ValueError("native cold reopen preflight unexpectedly performed action")
+    return report
+
+
 def _bounded_bytes(path: Path, limit: int) -> bytes:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(descriptor, "rb") as stream:
