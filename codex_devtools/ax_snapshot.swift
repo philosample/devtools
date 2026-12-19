@@ -10,6 +10,7 @@ struct Options {
     var maxElements = 500
     var maxDepth = 10
     var windowTitle: String?
+    var captureMetadata = false
 }
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
@@ -23,6 +24,7 @@ func parseOptions() -> Options {
     let args = CommandLine.arguments
     while index < args.count {
         let key = args[index]
+        if key == "--capture-metadata" { options.captureMetadata = true; index += 1; continue }
         if key == "--help" {
             print("Usage: ax_snapshot.swift --pid PID [--window-title EXACT] [--max-elements N] [--max-depth N]")
             exit(0)
@@ -483,6 +485,67 @@ func main() {
         "windows": windowRecords,
         "trees": trees
     ]
+    if options.captureMetadata {
+        guard selected.count == 1, let launchDate = app.launchDate,
+              let selectedTitle = options.windowTitle else {
+            fail("capture metadata requires one exact selected window and launch date")
+        }
+        let selectedWindow = selected[0].element
+        let (positionValue, positionError) = axValue(selectedWindow, kAXPositionAttribute as String)
+        let (sizeValue, sizeError) = axValue(selectedWindow, kAXSizeAttribute as String)
+        guard positionError == nil, sizeError == nil,
+              let positionValue, let sizeValue else {
+            fail("exact AX window position or size is unavailable")
+        }
+        guard CFGetTypeID(positionValue as CFTypeRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeValue as CFTypeRef) == AXValueGetTypeID() else {
+            fail("exact AX window frame has an unexpected CF type")
+        }
+        let generation = Int64((launchDate.timeIntervalSince1970 * 1_000_000).rounded(.towardZero))
+        let positionAX = positionValue as! AXValue
+        let sizeAX = sizeValue as! AXValue
+        guard
+              CFGetTypeID(positionAX) == AXValueGetTypeID(),
+              CFGetTypeID(sizeAX) == AXValueGetTypeID(),
+              AXValueGetType(positionAX) == .cgPoint,
+              AXValueGetType(sizeAX) == .cgSize else {
+            fail("exact AX window frame has an unexpected type")
+        }
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(positionAX, .cgPoint, &origin),
+              AXValueGetValue(sizeAX, .cgSize, &dimensions),
+              origin.x.isFinite, origin.y.isFinite,
+              dimensions.width.isFinite, dimensions.height.isFinite,
+              dimensions.width > 0, dimensions.height > 0 else {
+            fail("exact AX window frame is invalid")
+        }
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            fail("could not read visible CG window inventory")
+        }
+        let matching = info.filter { item in
+            guard (item[kCGWindowOwnerPID as String] as? Int) == Int(options.pid),
+                  (item[kCGWindowLayer as String] as? Int) == 0,
+                  (item[kCGWindowName as String] as? String) == selectedTitle,
+                  let rawBounds = item[kCGWindowBounds as String] as? [String: NSNumber],
+                  let x = rawBounds["X"]?.doubleValue, let y = rawBounds["Y"]?.doubleValue,
+                  let width = rawBounds["Width"]?.doubleValue, let height = rawBounds["Height"]?.doubleValue else { return false }
+            return abs(x - origin.x) < 1.0 && abs(y - origin.y) < 1.0
+                && abs(width - dimensions.width) < 1.0 && abs(height - dimensions.height) < 1.0
+        }
+        guard matching.count == 1, let windowID = matching[0][kCGWindowNumber as String] as? Int else {
+            fail("exact visible CG window and AX frame did not match uniquely")
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == options.pid && app.isActive
+        result["target"] = ["pid": options.pid, "process_name": app.localizedName ?? "",
+            "bundle_identifier": app.bundleIdentifier ?? "", "bundle_path": app.bundleURL?.path ?? "",
+            "executable_path": app.executableURL?.path ?? "",
+            "launch_date": app.launchDate.map { formatter.string(from: $0) } ?? "",
+            "process_generation": generation, "frontmost": frontmost,
+            "window_id": windowID,
+            "window_bounds": ["x": origin.x, "y": origin.y,
+                              "width": dimensions.width, "height": dimensions.height]]
+    }
     if let exactWindowTitle = options.windowTitle, selected.count == 1 {
         let (windowIndex, selectedWindow) = selected[0]
         result["focus_comparison"] = focusRelationRecord(

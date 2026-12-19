@@ -14,6 +14,7 @@ def snapshot(
     window_title: str | None = None,
     max_elements: int = 500,
     max_depth: int = 10,
+    capture_metadata: bool = False,
 ) -> dict:
     """Read a bounded AX tree for one exact PID; never prompts or acts on the app."""
     if platform.system() != "Darwin":
@@ -44,6 +45,8 @@ def snapshot(
     ]
     if window_title is not None:
         command.extend(("--window-title", window_title))
+    if capture_metadata:
+        command.append("--capture-metadata")
     try:
         result = subprocess.run(
             command, check=False, capture_output=True, text=True, timeout=30
