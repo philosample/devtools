@@ -609,6 +609,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="one selected gzip-compressed .als file; no directory scan",
     )
     set_refs.add_argument(
+        "--allow-empty-preset-refs",
+        action="store_true",
+        help="accept only exact empty FileRefs under AbletonDefaultPresetRef preset ancestry",
+    )
+    set_refs.add_argument(
         "--expect-amxd-path",
         type=Path,
         help="require the Set's sole distinct AMXD FileRef to resolve to this exact file",
@@ -881,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.path,
                 expected_amxd_path=args.expect_amxd_path,
                 expected_amxd_sha256=args.expect_amxd_sha256,
+                _allow_empty_preset_refs=args.allow_empty_preset_refs,
             )
             _json_out(result)
             return 0

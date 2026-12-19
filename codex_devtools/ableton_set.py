@@ -164,7 +164,10 @@ def _local_file_report(raw_path: str) -> dict:
 
 
 def _extract_file_refs(
-    xml_bytes: bytes, *, allow_empty_stock_placeholders: bool = False
+    xml_bytes: bytes,
+    *,
+    allow_empty_stock_placeholders: bool = False,
+    allow_empty_preset_refs: bool = False,
 ) -> list[dict]:
     try:
         xml_text = xml_bytes.decode("utf-8-sig")
@@ -196,6 +199,8 @@ def _extract_file_refs(
                 if tag == "LiveSet":
                     live_set_count += 1
                 if tag == "FileRef":
+                    if active_refs and allow_empty_preset_refs:
+                        active_refs[-1]["has_nested_file_ref"] = True
                     file_ref_count += 1
                     if file_ref_count > MAX_REFERENCES:
                         raise ValueError(
@@ -204,28 +209,69 @@ def _extract_file_refs(
                     active_refs.append(
                         {
                             "depth": len(stack),
+                            "file_ref_attributes": dict(element.attrib),
                             "path_values": [],
                             "relative_path_values": [],
                             "relative_path_types": [],
+                            "metadata": {},
+                            "direct_children": [],
+                            "direct_children_overflow": False,
+                            "has_nested_children": False,
+                            "has_nested_file_ref": False,
+                            "has_non_whitespace_text": False,
                         }
                     )
-                elif active_refs and len(stack) == active_refs[-1]["depth"] + 1:
+                elif active_refs and len(stack) > active_refs[-1]["depth"]:
                     frame = active_refs[-1]
-                    if tag in ("Path", "RelativePath", "RelativePathType"):
+                    if len(stack) == frame["depth"] + 1:
+                        if len(frame["direct_children"]) < 10:
+                            frame["direct_children"].append((tag, dict(element.attrib)))
+                        else:
+                            frame["direct_children_overflow"] = True
+                    else:
+                        frame["has_nested_children"] = True
+                    if len(stack) == frame["depth"] + 1 and tag in (
+                        "Path",
+                        "RelativePath",
+                        "RelativePathType",
+                        "Type",
+                        "OriginalFileSize",
+                        "OriginalCrc",
+                        "LivePackName",
+                        "LivePackId",
+                        "SourceHint",
+                    ):
                         value = element.attrib.get("Value")
                         if tag == "Path":
                             frame["path_values"].append(value)
                         elif tag == "RelativePath":
                             frame["relative_path_values"].append(value)
                         else:
-                            frame["relative_path_types"].append(value)
+                            if tag == "RelativePathType":
+                                frame["relative_path_types"].append(value)
+                            else:
+                                frame["metadata"].setdefault(tag, []).append(value)
                 stack.append(tag)
                 continue
 
+            if tag != "FileRef" and active_refs:
+                frame = active_refs[-1]
+                if len(stack) > frame["depth"] + 1:
+                    frame["has_non_whitespace_text"] |= bool(
+                        (element.text and element.text.strip())
+                        or (element.tail and element.tail.strip())
+                    )
             if tag == "FileRef":
                 if not active_refs:
                     raise ValueError("malformed Set XML FileRef nesting")
                 frame = active_refs.pop()
+                if allow_empty_preset_refs and frame["has_nested_file_ref"]:
+                    raise ValueError(
+                        "nested FileRef elements are unsupported with --allow-empty-preset-refs"
+                    )
+                frame["has_non_whitespace_text"] |= bool(
+                    element.text and element.text.strip()
+                )
                 path_values = frame["path_values"]
                 if len(path_values) != 1 or not isinstance(path_values[0], str):
                     raise ValueError(
@@ -241,23 +287,73 @@ def _extract_file_refs(
                     and frame["relative_path_values"] == [""]
                     and frame["relative_path_types"] == ["0"]
                 )
-                if not path_values[0].strip() and not (
-                    allow_empty_stock_placeholders and exact_empty_stock_placeholder
+                exact_empty_preset_metadata = frame["metadata"] == {
+                    "Type": ["2"],
+                    "OriginalFileSize": ["0"],
+                    "OriginalCrc": ["0"],
+                    "LivePackName": [""],
+                    "LivePackId": [""],
+                    "SourceHint": [""],
+                }
+                expected_preset_children = [
+                    ("RelativePathType", {"Value": "0"}),
+                    ("RelativePath", {"Value": ""}),
+                    ("Path", {"Value": ""}),
+                    ("Type", {"Value": "2"}),
+                    ("LivePackName", {"Value": ""}),
+                    ("LivePackId", {"Value": ""}),
+                    ("OriginalFileSize", {"Value": "0"}),
+                    ("OriginalCrc", {"Value": "0"}),
+                    ("SourceHint", {"Value": ""}),
+                ]
+                actual_preset_children = [
+                    (child_tag, attributes)
+                    for child_tag, attributes in frame["direct_children"]
+                ]
+                exact_preset_xml_shape = (
+                    frame["file_ref_attributes"] == {}
+                    and actual_preset_children == expected_preset_children
+                    and not frame["direct_children_overflow"]
+                    and not frame["has_nested_children"]
+                    and not frame["has_non_whitespace_text"]
+                )
+                ancestors = stack[:-1]
+                exact_preset_ancestry = (
+                    "AbletonDefaultPresetRef" in ancestors
+                    and ("LastPresetRef" in ancestors or "SourceContext" in ancestors)
+                    and "PatchSlot" not in ancestors
+                    and "MxPatchRef" not in ancestors
+                )
+                exact_empty_preset_placeholder = (
+                    path_values[0] == ""
+                    and frame["relative_path_values"] == [""]
+                    and frame["relative_path_types"] == ["0"]
+                    and exact_empty_preset_metadata
+                    and exact_preset_ancestry
+                    and exact_preset_xml_shape
+                )
+                if (
+                    not path_values[0].strip()
+                    and not (
+                        allow_empty_stock_placeholders and exact_empty_stock_placeholder
+                    )
+                    and not (allow_empty_preset_refs and exact_empty_preset_placeholder)
                 ):
                     raise ValueError(
                         "each FileRef must contain exactly one non-empty direct Path Value"
                     )
-                refs.append(
-                    {
-                        "raw_path": path_values[0],
-                        "relative_path": frame["relative_path_values"][0]
-                        if frame["relative_path_values"]
-                        else None,
-                        "relative_path_type": frame["relative_path_types"][0]
-                        if frame["relative_path_types"]
-                        else None,
-                    }
-                )
+                reference = {
+                    "raw_path": path_values[0],
+                    "relative_path": frame["relative_path_values"][0]
+                    if frame["relative_path_values"]
+                    else None,
+                    "relative_path_type": frame["relative_path_types"][0]
+                    if frame["relative_path_types"]
+                    else None,
+                }
+                if allow_empty_preset_refs and exact_empty_preset_placeholder:
+                    reference["is_empty_preset_placeholder"] = True
+                refs.append(reference)
             if not stack or stack[-1] != tag:
                 raise ValueError("malformed Set XML element nesting")
             stack.pop()
@@ -280,6 +376,7 @@ def inspect_set_device_refs(
     expected_amxd_path: Path | None = None,
     expected_amxd_sha256: str | None = None,
     _allow_empty_stock_placeholders: bool = False,
+    _allow_empty_preset_refs: bool = False,
 ) -> dict:
     """Inspect FileRef paths in exactly one selected gzip-compressed Ableton Set."""
     if (expected_amxd_path is None) != (expected_amxd_sha256 is None):
@@ -292,15 +389,27 @@ def inspect_set_device_refs(
     set_path, raw, xml_bytes = _read_set(path)
     if type(_allow_empty_stock_placeholders) is not bool:
         raise ValueError("internal empty stock-placeholder option must be boolean")
+    if type(_allow_empty_preset_refs) is not bool:
+        raise ValueError("internal empty preset-reference option must be boolean")
     raw_refs = _extract_file_refs(
-        xml_bytes, allow_empty_stock_placeholders=_allow_empty_stock_placeholders
+        xml_bytes,
+        allow_empty_stock_placeholders=_allow_empty_stock_placeholders,
+        allow_empty_preset_refs=_allow_empty_preset_refs,
     )
     if not raw_refs:
         raise ValueError("recognized Set contains no FileRef entries")
 
     deduplicated: dict[str, dict] = {}
-    for reference in raw_refs:
+    empty_preset_indices = []
+    for index, reference in enumerate(raw_refs):
         raw_path = reference["raw_path"]
+        if reference.get("is_empty_preset_placeholder"):
+            empty_preset_indices.append(index)
+            reference = {
+                key: value
+                for key, value in reference.items()
+                if key != "is_empty_preset_placeholder"
+            }
         if raw_path not in deduplicated:
             deduplicated[raw_path] = {
                 "raw_path": raw_path,
@@ -323,6 +432,8 @@ def inspect_set_device_refs(
 
     file_refs = list(deduplicated.values())
     for entry in file_refs:
+        if entry["raw_path"] == "" and empty_preset_indices:
+            entry["classification"] = "empty_preset_placeholder"
         is_amxd = (
             Path(entry["raw_path"]).suffix.lower() == ".amxd"
             or PureWindowsPath(entry["raw_path"]).suffix.lower() == ".amxd"
@@ -376,7 +487,7 @@ def inspect_set_device_refs(
             "expected_amxd_sha256": expected_amxd_sha256.lower(),
         }
 
-    return {
+    result = {
         "schema": "codex-devtools-ableton-set-device-refs-v1",
         "evidence_level": "saved_set_file_references_only",
         "set": {
@@ -392,3 +503,7 @@ def inspect_set_device_refs(
         "expected_amxd_assertion": assertion,
         "evidence_limit": "Saved FileRef paths and current disk bytes do not prove the active Live instance or host dependency resolution.",
     }
+    if _allow_empty_preset_refs:
+        result["recognized_empty_preset_ref_count"] = len(empty_preset_indices)
+        result["recognized_empty_preset_ref_indices"] = empty_preset_indices
+    return result
