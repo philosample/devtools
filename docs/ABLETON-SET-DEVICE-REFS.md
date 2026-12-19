@@ -30,9 +30,19 @@ whether that literal reference resolves to a regular file and hashes the bytes
 there. Relative or foreign-platform paths remain unresolved on this host.
 Non-AMXD `FileRef` paths are listed but not opened or hashed.
 
+By default, the reader accepts only `FileRef` elements with exactly one
+non-empty direct `Path Value`. The explicit `--allow-empty-preset-refs` option
+permits only empty `FileRef`s under `AbletonDefaultPresetRef` and `LastPresetRef`
+or `SourceContext`, outside `PatchSlot`/`MxPatchRef`, with exact empty path,
+relative-path type `0`, empty live-pack/source metadata, and zero original
+size/CRC. Its JSON reports the recognized placeholder count and zero-based
+physical FileRef indices; these are retained in the inventory and never
+treated as device dependencies. The option does not change the expected-AMXD
+assertion.
+
 The reader accepts only a gzip stream whose bounded UTF-8 XML has an `Ableton`
 root, one `LiveSet`, and `FileRef` elements containing exactly one direct,
-non-empty `Path Value`. It rejects DTD/entity declarations, malformed XML,
+non-empty `Path Value` unless the explicit placeholder option is supplied. It rejects DTD/entity declarations, malformed XML,
 unknown roots/namespaces, Sets with no `FileRef`, and Sets with no AMXD
 references. Compressed input is limited to 32 MiB, decompressed XML to 128 MiB,
 the Set to 100,000 `FileRef` entries, and each AMXD hash target to 512 MiB.
