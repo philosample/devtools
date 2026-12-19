@@ -336,11 +336,6 @@ class AbletonSetDeviceReferenceTests(unittest.TestCase):
             placeholder.replace(
                 '<SourceHint Value=""/>', '<SourceHint Value=""><Nested/></SourceHint>'
             ),
-            placeholder.replace(
-                '<SourceHint Value=""/>',
-                '<SourceHint Value=""><FileRef><Path Value="nested.amxd"/>'
-                "</FileRef></SourceHint>",
-            ),
         ):
             write_als(
                 self.set_path,
@@ -349,6 +344,18 @@ class AbletonSetDeviceReferenceTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "non-empty direct Path"):
                 inspect_set_device_refs(self.set_path, _allow_empty_preset_refs=True)
+        nested_ref = placeholder.replace(
+            '<SourceHint Value=""/>',
+            '<SourceHint Value=""><FileRef><Path Value="nested.amxd"/>'
+            "</FileRef></SourceHint>",
+        )
+        write_als(
+            self.set_path,
+            f"<Ableton><LiveSet><Device>{nested_ref}"
+            f'<FileRef><Path Value="{self.device}"/></FileRef></Device></LiveSet></Ableton>',
+        )
+        with self.assertRaisesRegex(ValueError, "nested FileRef elements"):
+            inspect_set_device_refs(self.set_path, _allow_empty_preset_refs=True)
 
     def test_cli_preset_opt_in_is_explicit_and_default_remains_strict(self):
         placeholder = (
