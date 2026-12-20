@@ -240,9 +240,21 @@ which checks the PID, exact Beta bundle and executable, and launch generation
 before it reads windows. It requires one exact AX editor title, compares its
 visible layer-0 CG window ID and bounds from the same metadata-enabled AX
 snapshot, and verifies the Set's AXDocument in an independent app-wide snapshot.
-It hashes the saved Set before and after sequential AX/CG metadata samples. It
-does not save a PNG. It refuses missing or duplicate windows, modal AX
+It hashes the saved Set before and after sequential AX/CG metadata samples. By default, it does not save a PNG. It refuses missing or duplicate windows, modal AX
 sheets/dialogs, stale or incomplete AX snapshots, process/Set drift, and
 mismatched CG identity. The receipt reports visibility only; it does not
 establish occlusion, focus, transport, input idleness, editor-to-track
 association, or permission to act. It never activates or acts on the app.
+
+Add `--editor-png` to this editor-mode command to include an exact-window PNG.
+The option is valid only with `--editor-title`; without it, editor mode keeps
+its existing receipt and files. The PNG capture occurs between the two exact
+AX/CG editor observations, and the overall sequence remains bounded to 45
+seconds. A visible background editor is permitted. The capture does not prove
+foreground state, focus, occlusion, loaded-device identity, track association,
+or control identity. The manifest retains the raw capture receipt (including
+its temporary capture path) and separately pins the final `editor-window.png`
+member by path, byte count, and SHA-256. The temporary path is removed when the
+observation finishes. Screen Recording permission is only preflighted without a
+prompt. PNG validation is limited to bounded, non-interlaced 8-bit RGB/RGBA
+images. The command does not activate or act on the app.

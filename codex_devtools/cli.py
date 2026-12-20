@@ -306,6 +306,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--editor-title",
         help="also observe one exact visible editor window without activating or acting",
     )
+    doc_capture.add_argument(
+        "--editor-png",
+        action="store_true",
+        help="include a read-only PNG of that exact editor between AX observations",
+    )
     doc_capture.add_argument("--expected-generation", type=int)
     doc_capture.add_argument("--expected-set-sha256")
     doc_capture.add_argument("--expected-live-version")
@@ -992,6 +997,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     "track selection observation is available only in default Set capture mode"
                 )
+            if args.editor_png and args.editor_title is None:
+                raise ValueError("--editor-png requires --editor-title")
             if args.observe_track_selection and (
                 args.expected_generation is None or args.expected_set_sha256 is None
             ):
@@ -1033,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
                     expected_set_sha256=args.expected_set_sha256,
                     expected_live_version=args.expected_live_version,
                     expected_live_build=args.expected_live_build,
+                    editor_png=args.editor_png,
                 )
             _json_out(result)
             return 0

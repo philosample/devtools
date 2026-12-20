@@ -9,6 +9,7 @@ import os
 import plistlib
 import tempfile
 import time
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -877,6 +878,113 @@ def _launch_matches_generation(launch_date: datetime, generation: int) -> bool:
     ) == _generation_milliseconds(generation)
 
 
+def _validated_png(path: Path, receipt: dict[str, Any]) -> bytes:
+    """Validate a bounded, non-interlaced RGB/RGBA PNG and its image stream."""
+    if not isinstance(receipt, dict):
+        raise TypeError("editor PNG capture receipt is malformed")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("editor PNG is not a regular file")
+    if path.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("editor PNG has an invalid size")
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise ValueError("editor PNG could not be read") from error
+    if len(data) > 64 * 1024 * 1024 or len(data) < 57:
+        raise ValueError("editor PNG has an invalid size")
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("editor PNG signature is invalid")
+    offset = 8
+    chunks: list[tuple[bytes, bytes]] = []
+    while offset < len(data):
+        if offset + 12 > len(data):
+            raise ValueError("editor PNG has a truncated chunk")
+        length = int.from_bytes(data[offset : offset + 4], "big")
+        end = offset + 12 + length
+        if length > 64 * 1024 * 1024 or end > len(data):
+            raise ValueError("editor PNG has a truncated or oversized chunk")
+        kind = data[offset + 4 : offset + 8]
+        payload = data[offset + 8 : offset + 8 + length]
+        expected_crc = int.from_bytes(data[offset + 8 + length : end], "big")
+        if zlib.crc32(kind + payload) & 0xFFFFFFFF != expected_crc:
+            raise ValueError("editor PNG chunk checksum is invalid")
+        if len(kind) != 4 or not all(
+            65 <= byte <= 90 or 97 <= byte <= 122 for byte in kind
+        ):
+            raise ValueError("editor PNG chunk name is malformed")
+        if (
+            kind not in (b"IHDR", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"pHYs")
+            and kind[0] & 0x20 == 0
+        ):
+            raise ValueError("editor PNG has an unsupported critical chunk")
+        chunks.append((kind, payload))
+        if len(chunks) > 1024:
+            raise ValueError("editor PNG has too many chunks")
+        offset = end
+        if kind == b"IEND":
+            if length != 0 or offset != len(data):
+                raise ValueError("editor PNG has malformed trailing data")
+            break
+    kinds = [kind for kind, _ in chunks]
+    if not chunks or kinds[0] != b"IHDR" or kinds[-1] != b"IEND":
+        raise ValueError("editor PNG is missing required chunks")
+    if kinds.count(b"IHDR") != 1 or kinds.count(b"IEND") != 1:
+        raise ValueError("editor PNG has duplicate image headers or trailers")
+    header = chunks[0][1]
+    if len(header) != 13:
+        raise ValueError("editor PNG image header is malformed")
+    width, height = (
+        int.from_bytes(header[:4], "big"),
+        int.from_bytes(header[4:8], "big"),
+    )
+    bit_depth, color_type, compression, filtering, interlace = header[8:]
+    if (
+        not width
+        or not height
+        or width * height > 100_000_000
+        or bit_depth != 8
+        or color_type not in (2, 6)
+        or compression != 0
+        or filtering != 0
+        or interlace != 0
+    ):
+        raise ValueError("editor PNG image header is unsupported or invalid")
+    idat_positions = [index for index, kind in enumerate(kinds) if kind == b"IDAT"]
+    if not idat_positions or idat_positions != list(
+        range(idat_positions[0], idat_positions[-1] + 1)
+    ):
+        raise ValueError("editor PNG image data chunks are missing or noncontiguous")
+    channels = 3 if color_type == 2 else 4
+    row_bytes = width * channels
+    expected_decoded = height * (row_bytes + 1)
+    if expected_decoded > 400_000_001:
+        raise ValueError("editor PNG decoded image exceeds the validation bound")
+    decoder = zlib.decompressobj()
+    try:
+        decoded = decoder.decompress(
+            b"".join(payload for kind, payload in chunks if kind == b"IDAT"),
+            expected_decoded + 1,
+        )
+    except zlib.error as error:
+        raise ValueError("editor PNG compressed image data is invalid") from error
+    if not decoder.eof or decoder.unused_data or len(decoded) != expected_decoded:
+        raise ValueError("editor PNG compressed image data is incomplete or oversized")
+    if any(decoded[index] > 4 for index in range(0, len(decoded), row_bytes + 1)):
+        raise ValueError("editor PNG contains an invalid row filter")
+    if (
+        not isinstance(receipt.get("png_sha256"), str)
+        or receipt.get("png_sha256") != _sha256(data)
+        or type(receipt.get("png_bytes")) is not int
+        or receipt.get("png_bytes") != len(data)
+        or type(receipt.get("pixel_width")) is not int
+        or receipt.get("pixel_width") != width
+        or type(receipt.get("pixel_height")) is not int
+        or receipt.get("pixel_height") != height
+    ):
+        raise ValueError("editor PNG bytes or dimensions differ from capture receipt")
+    return data
+
+
 def _editor_sample(
     pid: int, set_path: Path, editor_title: str, expected_generation: int
 ) -> dict[str, Any]:
@@ -978,6 +1086,7 @@ def _editor_sample(
         "editor_window_identity": editor_matches[0]["identity"],
         "editor_document": editor_document,
         "metadata": metadata,
+        "owner_name": editor_ax["target"].get("process_name"),
         "launch_date": launch_date.isoformat(timespec="microseconds").replace(
             "+00:00", "Z"
         ),
@@ -1014,11 +1123,14 @@ def capture_editor(
     expected_set_sha256: str,
     expected_live_version: str,
     expected_live_build: str,
+    editor_png: bool = False,
 ) -> dict[str, Any]:
     if (
         not editor_title
         or editor_title == set_file.stem
         or len(editor_title.encode("utf-8")) > 256
+        or "\x00" in editor_title
+        or (editor_png and not editor_title.strip())
     ):
         raise ValueError(
             "editor title must be a distinct exact title of at most 256 UTF-8 bytes"
@@ -1057,6 +1169,30 @@ def capture_editor(
     before = _editor_sample(pid, set_path, editor_title, expected_generation)
     if before["metadata"]["generation"] != expected_generation:
         raise ValueError("exact Live process generation differs from expected pin")
+    if editor_png and (
+        not isinstance(before["owner_name"], str)
+        or not before["owner_name"].strip()
+        or "\x00" in before["owner_name"]
+    ):
+        raise ValueError("AX process owner name is missing or malformed")
+    png_bytes = None
+    png_receipt = None
+    if editor_png:
+        with tempfile.TemporaryDirectory(
+            prefix=".live-editor-png-", dir=destination.parent
+        ) as temporary_directory:
+            temporary_png = Path(temporary_directory) / "editor-window.png"
+            png_receipt = capture_window(pid, editor_title, temporary_png)
+            if (
+                not isinstance(png_receipt, dict)
+                or png_receipt.get("output") != str(temporary_png.resolve())
+                or png_receipt.get("screen_recording_permission")
+                != "preflighted_without_prompt"
+            ):
+                raise ValueError(
+                    "editor PNG capture receipt path or permission status is invalid"
+                )
+            png_bytes = _validated_png(temporary_png, png_receipt)
     after = _editor_sample(pid, set_path, editor_title, expected_generation)
     set_after = set_path.read_bytes()
     if _sha256(set_after) != expected_set_sha256 or set_after != set_before:
@@ -1076,6 +1212,60 @@ def capture_editor(
             )
     if after["metadata"]["generation"] != expected_generation:
         raise ValueError("exact Live process generation changed during editor capture")
+    if editor_png:
+        if (
+            not isinstance(after["owner_name"], str)
+            or not after["owner_name"].strip()
+            or "\x00" in after["owner_name"]
+            or before["owner_name"] != after["owner_name"]
+        ):
+            raise ValueError("AX process owner name changed or is malformed")
+        target = png_receipt.get("target") if isinstance(png_receipt, dict) else None
+        if not isinstance(target, dict):
+            raise ValueError("editor PNG capture receipt has no target identity")
+        receipt_bounds = target.get("bounds")
+        if not isinstance(receipt_bounds, dict):
+            raise ValueError("editor PNG capture receipt bounds are malformed")
+        receipt_bounds = _valid_bounds(receipt_bounds)
+        receipt_pid = target.get("pid")
+        receipt_id = target.get("window_id")
+        receipt_owner = target.get("owner_name")
+        receipt_title = target.get("title")
+        if (
+            type(receipt_pid) is not int
+            or type(receipt_id) is not int
+            or receipt_id <= 0
+            or not isinstance(receipt_owner, str)
+            or not receipt_owner.strip()
+            or "\x00" in receipt_owner
+            or not isinstance(receipt_title, str)
+            or not receipt_title.strip()
+            or "\x00" in receipt_title
+        ):
+            raise ValueError("editor PNG capture receipt target is malformed")
+        expected_window = {
+            "pid": pid,
+            "owner_name": before["owner_name"],
+            "window_id": before["metadata"]["window_id"],
+            "title": editor_title,
+            "bounds": before["metadata"]["bounds"],
+        }
+        if (
+            png_receipt.get("format") != WINDOW_CAPTURE_FORMAT
+            or png_receipt.get("status") != "captured"
+            or png_receipt.get("read_only") is not True
+            or {
+                "pid": receipt_pid,
+                "owner_name": receipt_owner,
+                "window_id": receipt_id,
+                "title": receipt_title,
+                "bounds": receipt_bounds,
+            }
+            != expected_window
+        ):
+            raise ValueError(
+                "editor PNG target differs from both exact AX observations"
+            )
     if _live_build() != (expected_live_version, expected_live_build):
         raise ValueError("exact Live Beta version/build changed during editor capture")
     if (datetime.now(UTC) - ax_start).total_seconds() > _MAX_OBSERVATION_SECONDS or (
@@ -1096,6 +1286,10 @@ def capture_editor(
             destination,
             name,
             (json.dumps(value, indent=2, sort_keys=True) + "\n").encode(),
+        )
+    if png_bytes is not None:
+        members["editor-window.png"] = _write_exclusive(
+            destination, "editor-window.png", png_bytes
         )
     manifest = {
         "format": "codex-devtools-live-editor-observation-v1",
@@ -1120,6 +1314,10 @@ def capture_editor(
         "members": members,
         "elapsed_ms": (time.monotonic_ns() - started) / 1e6,
     }
+    if editor_png:
+        manifest["editor_png"] = "captured between matching AX observations"
+        manifest["editor_png_receipt"] = png_receipt
+        manifest["editor_png_member"] = members["editor-window.png"]
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     manifest_path = destination / "manifest.json"
     descriptor = os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
