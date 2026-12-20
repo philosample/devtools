@@ -138,7 +138,7 @@ print("CFBoolean focus states and unavailable/error states preserved")
             .read_text(encoding="utf-8")
         )
         helper_start = source.index("func exactWindowIndexIsInventoried(")
-        helper_end = source.index("\nfunc attributeText", helper_start)
+        helper_end = source.index("\nfunc isTrackTitleBarCandidate", helper_start)
         helper = source[helper_start:helper_end]
         self.assertIn(
             "guard exactWindowIndexIsInventoried(selected[0].offset) else", source
@@ -522,6 +522,96 @@ print("AXChildren unverified states and depth limits preserved")
             window_title="Settings",
             max_elements=500,
             max_depth=10,
+        )
+
+    @unittest.skipUnless(Path("/usr/bin/xcrun").exists(), "Swift toolchain required")
+    def test_track_selection_attribute_preserves_typed_unavailable_states(self):
+        source = (
+            Path(ax_snapshot.__file__)
+            .with_name("ax_snapshot.swift")
+            .read_text(encoding="utf-8")
+        )
+        helper_start = source.index("func isTrackTitleBarCandidate(")
+        helper_end = source.index("\nfunc attributeText", helper_start)
+        helper = source[helper_start:helper_end]
+        self.assertIn('axValue(element, "AXSelected")', source)
+        harness = (
+            """import ApplicationServices
+import CoreFoundation
+import Foundation
+
+"""
+            + helper
+            + """
+
+func state(_ record: [String: Any]) -> String { record["state"] as? String ?? "" }
+let yes = trackSelectionAttributeRecord(value: NSNumber(value: true), error: nil)
+let no = trackSelectionAttributeRecord(value: NSNumber(value: false), error: nil)
+precondition(state(yes) == "present" && yes["selected"] as? Bool == true)
+precondition(state(no) == "present" && no["selected"] as? Bool == false)
+let unsupported = trackSelectionAttributeRecord(value: nil, error: AXError.attributeUnsupported.rawValue)
+let noValue = trackSelectionAttributeRecord(value: nil, error: AXError.noValue.rawValue)
+let failure = trackSelectionAttributeRecord(value: nil, error: AXError.cannotComplete.rawValue)
+let malformed = trackSelectionAttributeRecord(value: NSNumber(value: 1), error: nil)
+let successfulNil = trackSelectionAttributeRecord(value: nil, error: nil)
+precondition(state(unsupported) == "unsupported" && unsupported["ax_error"] as? Int32 == AXError.attributeUnsupported.rawValue)
+precondition(state(noValue) == "no_value" && noValue["ax_error"] as? Int32 == AXError.noValue.rawValue)
+precondition(state(failure) == "read_error" && failure["ax_error"] as? Int32 == AXError.cannotComplete.rawValue)
+precondition(state(malformed) == "malformed" && malformed["selected"] == nil)
+precondition(state(successfulNil) == "malformed")
+precondition(isTrackTitleBarCandidate("SessionView.Track[24].TitleBar"))
+precondition(!isTrackTitleBarCandidate("SessionView.ReturnTrack[0].TitleBar"))
+print("AXSelected boolean, unsupported, no_value, error and malformed states preserved")
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ax-selected-state.swift"
+            binary_path = Path(directory) / "ax-selected-state"
+            source_path.write_text(harness, encoding="utf-8")
+            compiled = subprocess.run(
+                ["/usr/bin/xcrun", "swiftc", str(source_path), "-o", str(binary_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(binary_path)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+            self.assertIn("AXSelected boolean, unsupported", executed.stdout)
+
+    def test_snapshot_opt_in_passes_only_read_only_observation_flag(self):
+        with (
+            patch.object(ax_snapshot.platform, "system", return_value="Darwin"),
+            patch.object(
+                ax_snapshot.subprocess, "run", return_value=native_result(84769)
+            ) as run,
+        ):
+            ax_snapshot.snapshot(
+                84769,
+                window_title="Markov Row7 Disconnected",
+                capture_metadata=True,
+                expected_live_beta_generation=1_797_765_217_701_236,
+                observe_track_selection=True,
+            )
+        args, _ = run.call_args
+        self.assertEqual(
+            args[0][2:],
+            [
+                "--pid",
+                "84769",
+                "--max-elements",
+                "500",
+                "--max-depth",
+                "10",
+                "--window-title",
+                "Markov Row7 Disconnected",
+                "--capture-metadata",
+                "--expected-live-beta-generation",
+                "1797765217701236",
+                "--observe-track-selection",
+            ],
         )
 
     def test_cli_preserves_mapper_focused_descendant_and_ax_error(self):

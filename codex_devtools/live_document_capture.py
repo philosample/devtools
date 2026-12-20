@@ -74,17 +74,37 @@ def _metadata(
     }
 
 
-def _observe(pid: int, set_path: Path) -> dict[str, Any]:
+def _observe(
+    pid: int,
+    set_path: Path,
+    *,
+    observe_track_selection: bool = False,
+    expected_generation: int | None = None,
+) -> dict[str, Any]:
     start_ns = time.monotonic_ns()
     ax_wall_start = datetime.now(UTC)
+    ax_kwargs: dict[str, Any] = {
+        "window_title": set_path.stem,
+        "max_elements": 2048,
+        "max_depth": 32,
+        "capture_metadata": True,
+    }
+    if observe_track_selection:
+        ax_kwargs["observe_track_selection"] = True
+    if expected_generation is not None:
+        ax_kwargs["expected_live_beta_generation"] = expected_generation
     ax = ax_snapshot.snapshot(
         pid,
-        window_title=set_path.stem,
-        max_elements=2048,
-        max_depth=32,
-        capture_metadata=True,
+        **ax_kwargs,
     )
     metadata = _metadata(ax, pid=pid)
+    if (
+        expected_generation is not None
+        and metadata["generation"] != expected_generation
+    ):
+        raise ValueError(
+            "Live process generation differs from expected selection observation"
+        )
     ax_end = time.monotonic_ns()
     ax_wall_end = datetime.now(UTC)
     transport_start = time.monotonic_ns()
@@ -174,7 +194,296 @@ def _write_exclusive(directory: Path, name: str, data: bytes) -> dict[str, Any]:
     return {"path": name, "bytes": len(data), "sha256": _sha256(data)}
 
 
-def capture(pid: int, set_file: Path, output: Path) -> dict[str, Any]:
+def _track_selection_rows(
+    snapshot: dict[str, Any], window_index: int
+) -> dict[str, Any]:
+    """Summarize sampled AXSelected states without inferring from focus."""
+    candidates: list[dict[str, Any]] = []
+    mixer_ordinals: list[int] = []
+    partial = False
+    malformed = False
+
+    def summary(status: str, *, reason: str | None = None) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "status": status,
+            "candidate_count": len(candidates),
+            "mixer_count": len(mixer_ordinals),
+        }
+        if reason is not None:
+            value["reason"] = reason
+        return value
+
+    bounds = snapshot.get("bounds")
+    if (
+        not isinstance(bounds, dict)
+        or bounds.get("truncated") is not False
+        or bounds.get("windows_truncated") is not False
+        or bounds.get("children_unverified") is not False
+    ):
+        return {"status": "partial", "candidate_count": 0, "mixer_count": 0}
+    trees = snapshot.get("trees")
+    if not isinstance(trees, list):
+        return {"status": "malformed", "candidate_count": 0, "mixer_count": 0}
+    if type(window_index) is not int or window_index < 0:
+        return {"status": "malformed", "candidate_count": 0, "mixer_count": 0}
+    matches = [
+        tree
+        for tree in trees
+        if isinstance(tree, dict)
+        and type(tree.get("window_index")) is int
+        and tree.get("window_index") == window_index
+    ]
+    if not matches:
+        return {"status": "missing", "candidate_count": 0, "mixer_count": 0}
+    if len(matches) != 1:
+        return {"status": "ambiguous", "candidate_count": 0, "mixer_count": 0}
+    elements = matches[0].get("elements")
+    if not isinstance(elements, list):
+        return {"status": "malformed", "candidate_count": 0, "mixer_count": 0}
+
+    for element in elements:
+        if not isinstance(element, dict):
+            partial = True
+            continue
+        identifier = element.get("identifier")
+        truncated = element.get("truncated_attributes")
+        if truncated is not None and not isinstance(truncated, list):
+            malformed = True
+        if not isinstance(identifier, str) or not identifier.startswith(
+            "SessionView.Track["
+        ):
+            if (
+                element.get("role") == "AXRow"
+                and isinstance(truncated, list)
+                and "identifier" in truncated
+            ):
+                partial = True
+            continue
+        is_titlebar = identifier.endswith("].TitleBar")
+        is_mixer = identifier.endswith("].Mixer")
+        if not (is_titlebar or is_mixer):
+            if isinstance(truncated, list) and "identifier" in truncated:
+                partial = True
+            continue
+        suffix = "].TitleBar" if is_titlebar else "].Mixer"
+        index_text = identifier[len("SessionView.Track[") : -len(suffix)]
+        try:
+            zero_based_ordinal = int(index_text)
+        except (TypeError, ValueError):
+            zero_based_ordinal = -1
+        if zero_based_ordinal < 0 or str(zero_based_ordinal) != index_text:
+            zero_based_ordinal = -1
+            malformed = True
+        if is_mixer:
+            mixer_ordinals.append(zero_based_ordinal + 1)
+            if isinstance(truncated, list) and any(
+                name in truncated for name in ("identifier", "role")
+            ):
+                partial = True
+            if zero_based_ordinal < 0:
+                malformed = True
+            if element.get("role") != "AXGroup":
+                if isinstance(truncated, list) and "role" in truncated:
+                    partial = True
+                else:
+                    malformed = True
+            continue
+        if isinstance(truncated, list) and any(
+            name in truncated for name in ("identifier", "title", "role")
+        ):
+            partial = True
+        attribute = element.get("track_selection_attribute")
+        if "track_selection_attribute" not in element:
+            attribute = {"state": "missing_record"}
+        elif not isinstance(attribute, dict):
+            attribute = {"state": "malformed"}
+        candidates.append(
+            {
+                "identifier": identifier,
+                "role": element.get("role"),
+                "title": element.get("title"),
+                "ordinal_one_based": zero_based_ordinal + 1,
+                "truncated_fields": truncated if isinstance(truncated, list) else [],
+                "attribute_state": attribute.get("state"),
+                "selected": attribute.get("selected"),
+                "ax_error": attribute.get("ax_error"),
+                "has_ax_error": "ax_error" in attribute,
+            }
+        )
+
+    if malformed:
+        return summary("malformed", reason="track title/mixer metadata is malformed")
+    if not candidates:
+        return summary("partial" if mixer_ordinals or partial else "missing")
+    identifiers = [row["identifier"] for row in candidates]
+    ordinals = [row.get("ordinal_one_based") for row in candidates]
+    if any(type(ordinal) is not int or ordinal <= 0 for ordinal in ordinals):
+        malformed = True
+    if malformed:
+        return summary(
+            "malformed", reason="track title/mixer identity or role is malformed"
+        )
+    if len(set(identifiers)) != len(identifiers) or len(set(ordinals)) != len(ordinals):
+        return summary("ambiguous", reason="duplicate title-row identity or ordinal")
+    if any(type(ordinal) is not int or ordinal <= 0 for ordinal in mixer_ordinals):
+        return summary("malformed", reason="mixer identity or ordinal is malformed")
+    if len(set(mixer_ordinals)) != len(mixer_ordinals):
+        return summary("ambiguous", reason="duplicate mixer identity or ordinal")
+    candidate_ordinals = sorted(ordinals)
+    if (
+        not mixer_ordinals
+        or sorted(mixer_ordinals) != candidate_ordinals
+        or candidate_ordinals != list(range(1, len(candidates) + 1))
+    ):
+        partial = True
+    for row in candidates:
+        if row.get("role") != "AXRow" and "role" not in row["truncated_fields"]:
+            malformed = True
+        if (
+            not isinstance(row.get("title"), str)
+            and "title" not in row["truncated_fields"]
+        ):
+            malformed = True
+        if isinstance(row.get("title"), str) and not row["title"].strip():
+            malformed = True
+    if malformed:
+        return summary(
+            "malformed", reason="title row role, title, or ordinal is malformed"
+        )
+    if partial:
+        return summary(
+            "partial", reason="title-row and mixer inventories are incomplete"
+        )
+
+    if any(row.get("attribute_state") == "missing_record" for row in candidates):
+        return summary(
+            "missing", reason="selected-state record is absent for a title row"
+        )
+    known_states = {"present", "unsupported", "no_value", "read_error", "malformed"}
+    if any(not isinstance(row.get("attribute_state"), str) for row in candidates):
+        return summary("malformed", reason="selected-state field is not a string")
+    if any(row["attribute_state"] not in known_states for row in candidates):
+        return summary("malformed", reason="selected-state field has an unknown value")
+    for row in candidates:
+        state = row["attribute_state"]
+        if state == "present":
+            if type(row.get("selected")) is not bool or row["has_ax_error"]:
+                return summary("malformed", reason="selected-state fields contradict")
+        elif row.get("selected") is not None:
+            return summary(
+                "malformed", reason="unavailable selection also carries a value"
+            )
+        elif state in {"unsupported", "no_value", "read_error"}:
+            if type(row.get("ax_error")) is not int:
+                return summary(
+                    "malformed", reason="unavailable selection lacks its AX error"
+                )
+        elif row["has_ax_error"]:
+            return summary(
+                "malformed", reason="malformed selection also carries an AX error"
+            )
+    for state in ("unsupported", "no_value", "read_error", "malformed"):
+        if any(row.get("attribute_state") == state for row in candidates):
+            return summary(state)
+    selected = [row for row in candidates if row["selected"] is True]
+    if not selected:
+        return summary("missing", reason="no regular Track row is AXSelected")
+    if len(selected) != 1:
+        return summary("ambiguous", reason="multiple regular Track rows are AXSelected")
+    result = summary("observed")
+    result["selected_track"] = {
+        "ordinal_one_based": selected[0]["ordinal_one_based"],
+        "title": selected[0]["title"],
+        "identifier": selected[0]["identifier"],
+    }
+    result["_inventory"] = {
+        "title_rows": [
+            (row["ordinal_one_based"], row["title"], row["identifier"], row["role"])
+            for row in candidates
+        ],
+        "mixer_ordinals": tuple(sorted(mixer_ordinals)),
+    }
+    return result
+
+
+def _track_selection_observation(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    before_window_index: int,
+    after_window_index: int,
+    expected_ordinal_one_based: int | None,
+    expected_title: str | None,
+) -> dict[str, Any]:
+    before_result = _track_selection_rows(before, before_window_index)
+    after_result = _track_selection_rows(after, after_window_index)
+    result: dict[str, Any] = {
+        "format": "codex-devtools-track-selection-observation-v1",
+        "read_only": True,
+        "source_attribute": "AXSelected",
+        "before": {
+            key: value
+            for key, value in before_result.items()
+            if not key.startswith("_")
+        },
+        "after": {
+            key: value for key, value in after_result.items() if not key.startswith("_")
+        },
+        "expected_track": None,
+    }
+    if expected_ordinal_one_based is not None and expected_title is not None:
+        result["expected_track"] = {
+            "ordinal_one_based": expected_ordinal_one_based,
+            "title": expected_title,
+        }
+    failure_priority = (
+        "ambiguous",
+        "missing",
+        "unsupported",
+        "no_value",
+        "read_error",
+        "malformed",
+        "partial",
+    )
+    for status in failure_priority:
+        if before_result["status"] == status or after_result["status"] == status:
+            result["status"] = status
+            return result
+    if before_result["status"] != "observed" or after_result["status"] != "observed":
+        result["status"] = "unavailable"
+        return result
+    before_selected = before_result["selected_track"]
+    after_selected = after_result["selected_track"]
+    if before_selected != after_selected:
+        result["status"] = "changed"
+        return result
+    if before_result.get("_inventory") != after_result.get("_inventory"):
+        result["status"] = "inventory_changed"
+        return result
+    if expected_ordinal_one_based is None:
+        result["status"] = "observed"
+        return result
+    if (
+        before_selected["ordinal_one_based"] != expected_ordinal_one_based
+        or before_selected["title"] != expected_title
+    ):
+        result["status"] = "mismatch"
+        return result
+    result["status"] = "verified"
+    return result
+
+
+def capture(
+    pid: int,
+    set_file: Path,
+    output: Path,
+    *,
+    observe_track_selection: bool = False,
+    expected_generation: int | None = None,
+    expected_set_sha256: str | None = None,
+    expected_track_ordinal_one_based: int | None = None,
+    expected_track_title: str | None = None,
+) -> dict[str, Any]:
     """Observe, capture, and write one exact Beta Set bundle without UI actions."""
     requested_set = set_file.expanduser()
     if not requested_set.is_absolute():
@@ -182,6 +491,40 @@ def capture(pid: int, set_file: Path, output: Path) -> dict[str, Any]:
     set_path = requested_set.resolve(strict=True)
     if not set_path.is_file() or set_path.suffix.lower() != ".als":
         raise ValueError("--set must name an existing .als file")
+    if type(observe_track_selection) is not bool:
+        raise TypeError("track selection observation flag must be boolean")
+    has_expected_track = expected_track_ordinal_one_based is not None
+    if has_expected_track != (expected_track_title is not None):
+        raise ValueError("expected Track ordinal and title must be provided together")
+    if has_expected_track and not observe_track_selection:
+        raise ValueError("expected Track requires track selection observation")
+    if observe_track_selection:
+        if type(expected_generation) is not int or expected_generation <= 0:
+            raise ValueError(
+                "track selection observation requires an exact process generation"
+            )
+        if (
+            not isinstance(expected_set_sha256, str)
+            or len(expected_set_sha256) != 64
+            or any(
+                character not in "0123456789abcdef" for character in expected_set_sha256
+            )
+        ):
+            raise ValueError(
+                "track selection observation requires a lowercase Set SHA-256"
+            )
+    elif expected_generation is not None or expected_set_sha256 is not None:
+        raise ValueError(
+            "selection observation pins require track selection observation"
+        )
+    if has_expected_track and (
+        type(expected_track_ordinal_one_based) is not int
+        or expected_track_ordinal_one_based <= 0
+        or not isinstance(expected_track_title, str)
+        or not expected_track_title.strip()
+        or len(expected_track_title.encode("utf-8")) > 256
+    ):
+        raise ValueError("expected Track ordinal/title are malformed")
     destination = output.expanduser().absolute()
     if (
         destination.exists()
@@ -190,8 +533,17 @@ def capture(pid: int, set_file: Path, output: Path) -> dict[str, Any]:
     ):
         raise ValueError("--out must be a new directory under an existing parent")
     set_before = set_path.read_bytes()
+    if observe_track_selection and _sha256(set_before) != expected_set_sha256:
+        raise ValueError(
+            "saved Set bytes differ from expected selection observation SHA-256"
+        )
     started = time.monotonic_ns()
-    before = _observe(pid, set_path)
+    before = _observe(
+        pid,
+        set_path,
+        observe_track_selection=observe_track_selection,
+        expected_generation=expected_generation,
+    )
     with tempfile.TemporaryDirectory(
         prefix=".live-document-capture-", dir=destination.parent
     ) as temp_dir:
@@ -201,10 +553,19 @@ def capture(pid: int, set_file: Path, output: Path) -> dict[str, Any]:
         capture_finished = time.monotonic_ns()
         png_path = png_path.resolve(strict=True)
         pixel_width, pixel_height, png_bytes = _png_dimensions(png_path)
-    after = _observe(pid, set_path)
+    after = _observe(
+        pid,
+        set_path,
+        observe_track_selection=observe_track_selection,
+        expected_generation=expected_generation,
+    )
     set_after = set_path.read_bytes()
     if _sha256(set_before) != _sha256(set_after):
         raise ValueError("saved Set changed during capture")
+    if observe_track_selection and _sha256(set_after) != expected_set_sha256:
+        raise ValueError(
+            "saved Set bytes differ from expected selection observation SHA-256"
+        )
     if (
         before["title"],
         before["launch_date"],
@@ -298,6 +659,22 @@ def capture(pid: int, set_file: Path, output: Path) -> dict[str, Any]:
             "45 seconds is an observation acceptance bound, not a native action timeout",
         ],
     }
+    if observe_track_selection:
+        manifest["track_selection_observation"] = _track_selection_observation(
+            before["ax"],
+            after["ax"],
+            before_window_index=before["window"].get("index"),
+            after_window_index=after["window"].get("index"),
+            expected_ordinal_one_based=expected_track_ordinal_one_based,
+            expected_title=expected_track_title,
+        )
+        manifest["limits"] = [
+            "capture does not establish placement, editor association, visual state, occlusion, or authorization",
+            "track selection is established only when track_selection_observation.status is verified",
+            "AX selection state is sampled sequentially and is not atomic",
+            "capture success does not imply selected Track verification",
+            "45 seconds is an observation acceptance bound, not a native action timeout",
+        ]
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     _write_exclusive(destination, "manifest.json", encoded)
     return manifest

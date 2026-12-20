@@ -16,6 +16,7 @@ def snapshot(
     max_depth: int = 10,
     capture_metadata: bool = False,
     expected_live_beta_generation: int | None = None,
+    observe_track_selection: bool = False,
 ) -> dict:
     """Read a bounded AX tree for one exact PID; never prompts or acts on the app."""
     if platform.system() != "Darwin":
@@ -37,6 +38,8 @@ def snapshot(
         or expected_live_beta_generation <= 0
     ):
         raise ValueError("expected Live Beta generation must be positive")
+    if type(observe_track_selection) is not bool:
+        raise TypeError("track selection observation flag must be boolean")
 
     script = Path(__file__).with_name("ax_snapshot.swift")
     command = [
@@ -57,6 +60,8 @@ def snapshot(
         command.extend(
             ("--expected-live-beta-generation", str(expected_live_beta_generation))
         )
+    if observe_track_selection:
+        command.append("--observe-track-selection")
     try:
         result = subprocess.run(
             command, check=False, capture_output=True, text=True, timeout=30

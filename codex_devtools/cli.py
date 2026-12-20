@@ -310,6 +310,13 @@ def build_parser() -> argparse.ArgumentParser:
     doc_capture.add_argument("--expected-set-sha256")
     doc_capture.add_argument("--expected-live-version")
     doc_capture.add_argument("--expected-live-build")
+    doc_capture.add_argument(
+        "--observe-track-selection",
+        action="store_true",
+        help="include read-only AXSelected observations for regular Track title rows",
+    )
+    doc_capture.add_argument("--expected-track-ordinal-one-based", type=int)
+    doc_capture.add_argument("--expected-track-title")
     mapper = ax_sub.add_parser(
         "live-mapper",
         help="resolve the named first-device mapper checkbox; --execute presses it once",
@@ -973,10 +980,45 @@ def main(argv: list[str] | None = None) -> int:
                 args.expected_live_version,
                 args.expected_live_build,
             )
+            expected_track = (
+                args.expected_track_ordinal_one_based,
+                args.expected_track_title,
+            )
+            if (expected_track[0] is None) != (expected_track[1] is None):
+                raise ValueError(
+                    "expected Track ordinal and title must be provided together"
+                )
+            if args.observe_track_selection and args.editor_title is not None:
+                raise ValueError(
+                    "track selection observation is available only in default Set capture mode"
+                )
+            if args.observe_track_selection and (
+                args.expected_generation is None or args.expected_set_sha256 is None
+            ):
+                raise ValueError(
+                    "track selection observation requires --expected-generation and --expected-set-sha256"
+                )
+            if expected_track[0] is not None and not args.observe_track_selection:
+                raise ValueError(
+                    "expected Track ordinal/title require --observe-track-selection"
+                )
             if args.editor_title is None:
-                if any(value is not None for value in editor_pins):
+                if any(value is not None for value in editor_pins) and not (
+                    args.observe_track_selection
+                    and args.expected_live_version is None
+                    and args.expected_live_build is None
+                ):
                     raise ValueError("editor pins require --editor-title")
-                result = capture(args.pid, args.set, args.out)
+                result = capture(
+                    args.pid,
+                    args.set,
+                    args.out,
+                    observe_track_selection=args.observe_track_selection,
+                    expected_generation=args.expected_generation,
+                    expected_set_sha256=args.expected_set_sha256,
+                    expected_track_ordinal_one_based=expected_track[0],
+                    expected_track_title=expected_track[1],
+                )
             else:
                 if any(value is None for value in editor_pins):
                     raise ValueError(

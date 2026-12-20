@@ -19,6 +19,7 @@ from codex_devtools.live_document_capture import (
     _generation_milliseconds,
     _launch_matches_generation,
     _launch_milliseconds,
+    capture,
 )
 
 PID = 4242
@@ -53,6 +54,7 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
         self.transport_mutations: list[dict] = []
         self.capture_mutation: dict = {}
         self.change_set_during_capture = False
+        self.extra_args: list[str] = []
 
     def ax(self, **changes: object) -> dict:
         frame = {"x": 120.0, "y": 80.0, "width": 640.0, "height": 480.0}
@@ -109,6 +111,73 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
         }
         value.update(changes)
         return value
+
+    def selection_tree(
+        self,
+        selected: set[int],
+        *,
+        count: int = 25,
+        focused: int | None = None,
+        omit_attribute: set[int] | None = None,
+        unsupported: set[int] | None = None,
+        duplicate_ordinal: int | None = None,
+    ) -> list[dict]:
+        elements = []
+        omit_attribute = omit_attribute or set()
+        unsupported = unsupported or set()
+        for ordinal in range(1, count + 1):
+            index = ordinal - 1
+            attribute = (
+                {"state": "unsupported", "ax_error": -25205}
+                if ordinal in unsupported
+                else {"state": "present", "selected": ordinal in selected}
+            )
+            row = {
+                "index": index,
+                "depth": 2,
+                "role": "AXRow",
+                "title": f"{ordinal}-MIDI",
+                "identifier": f"SessionView.Track[{index}].TitleBar",
+                "focused": ordinal == focused,
+            }
+            if ordinal not in omit_attribute:
+                row["track_selection_attribute"] = attribute
+            elements.extend(
+                [
+                    row,
+                    {
+                        "index": count + index,
+                        "depth": 2,
+                        "role": "AXGroup",
+                        "title": f"{ordinal}-MIDI",
+                        "identifier": f"SessionView.Track[{index}].Mixer",
+                    },
+                ]
+            )
+        if duplicate_ordinal is not None:
+            row = dict(elements[(duplicate_ordinal - 1) * 2])
+            row["index"] = len(elements)
+            elements.append(row)
+        return [{"window_index": 0, "elements": elements}]
+
+    def selection_args(self, *, expected: bool = True) -> list[str]:
+        args = [
+            "--observe-track-selection",
+            "--expected-generation",
+            str(self.generation),
+            "--expected-set-sha256",
+            SET_HASH,
+        ]
+        if expected:
+            args.extend(
+                (
+                    "--expected-track-ordinal-one-based",
+                    "25",
+                    "--expected-track-title",
+                    "25-MIDI",
+                )
+            )
+        return args
 
     def transport(self, **changes: object) -> dict:
         value = {
@@ -203,6 +272,7 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                     "--out",
                     str(self.output),
                 ]
+                + self.extra_args
             )
         rendered = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
         return (
@@ -267,6 +337,226 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
         self.assertEqual(manifest["process_generation"], self.generation)
         self.assertEqual(manifest["launch_date"], self.launch)
         mocks[2].assert_called_once()
+
+    def test_track_selection_verifies_unique_stable_expected_row(self):
+        tree = self.selection_tree({25}, focused=24)
+        self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+        self.extra_args = self.selection_args()
+
+        code, _, stderr, manifest, mocks, ax_calls = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(manifest["status"], "captured")
+        selection = manifest["track_selection_observation"]
+        self.assertEqual(selection["status"], "verified")
+        self.assertEqual(
+            selection["expected_track"],
+            {"ordinal_one_based": 25, "title": "25-MIDI"},
+        )
+        self.assertEqual(selection["before"]["selected_track"]["ordinal_one_based"], 25)
+        self.assertEqual(selection["after"]["selected_track"]["title"], "25-MIDI")
+        self.assertEqual(manifest["pid"], PID)
+        self.assertEqual(manifest["process_generation"], self.generation)
+        self.assertEqual(manifest["set_path"], str(self.set_path))
+        self.assertEqual(manifest["set_sha256"], SET_HASH)
+        self.assertEqual(ax_calls, 2)
+        self.assertTrue(
+            all(
+                call.kwargs["observe_track_selection"] is True
+                and call.kwargs["expected_live_beta_generation"] == self.generation
+                for call in mocks[0].call_args_list
+            )
+        )
+        self.assertIn("capture success does not imply", manifest["limits"][3])
+
+    def test_track_selection_mismatch_ignores_focus_and_keeps_capture_evidence(self):
+        tree = self.selection_tree({24}, focused=25)
+        self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+        self.extra_args = self.selection_args()
+
+        code, _, stderr, manifest, mocks, _ = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        selection = manifest["track_selection_observation"]
+        self.assertEqual(manifest["status"], "captured")
+        self.assertEqual(selection["status"], "mismatch")
+        self.assertEqual(selection["before"]["selected_track"]["ordinal_one_based"], 24)
+        self.assertTrue(
+            next(
+                row
+                for row in json.loads((self.output / "ax-before.json").read_text())[
+                    "trees"
+                ][0]["elements"]
+                if row.get("identifier") == "SessionView.Track[24].TitleBar"
+            )["focused"]
+        )
+        self.assertTrue(
+            (self.output / "ax-before.json").is_file()
+            and (self.output / "ax-after.json").is_file()
+        )
+        mocks[2].assert_called_once()
+
+    def test_track_selection_can_observe_without_an_expected_target(self):
+        tree = self.selection_tree({24}, focused=25)
+        self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+        self.extra_args = self.selection_args(expected=False)
+
+        code, _, stderr, manifest, _, _ = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        selection = manifest["track_selection_observation"]
+        self.assertEqual(manifest["status"], "captured")
+        self.assertEqual(selection["status"], "observed")
+        self.assertIsNone(selection["expected_track"])
+        self.assertEqual(selection["before"]["selected_track"]["ordinal_one_based"], 24)
+
+    def test_track_selection_change_between_samples_is_explicit(self):
+        self.ax_mutations = [
+            {"trees": self.selection_tree({24})},
+            {"trees": self.selection_tree({25})},
+        ]
+        self.extra_args = self.selection_args(expected=False)
+
+        code, _, stderr, manifest, _, _ = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(manifest["track_selection_observation"]["status"], "changed")
+
+    def test_track_selection_malformed_value_adjacent_to_valid_row_does_not_throw(self):
+        tree = self.selection_tree({25})
+        tree[0]["elements"][46]["track_selection_attribute"] = {
+            "state": [],
+            "selected": [],
+        }
+        self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+        self.extra_args = self.selection_args()
+
+        code, _, stderr, manifest, _, _ = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(manifest["track_selection_observation"]["status"], "malformed")
+
+    def test_direct_capture_rejects_selection_pins_when_observation_is_off(self):
+        with self.assertRaisesRegex(
+            ValueError, "selection observation pins require track selection observation"
+        ):
+            capture(
+                PID,
+                self.set_path,
+                self.output,
+                expected_set_sha256=SET_HASH,
+            )
+
+    def test_cli_refuses_half_expected_track_pair_and_editor_mode(self):
+        cases = (
+            self.selection_args(expected=False)
+            + ["--expected-track-ordinal-one-based", "25"],
+            self.selection_args(expected=False) + ["--expected-track-title", "25-MIDI"],
+            self.selection_args(expected=False) + ["--editor-title", "[TR-1000]"],
+        )
+        for index, extra_args in enumerate(cases):
+            with self.subTest(index=index):
+                self.output = self.root / f"selection-cli-refusal-{index}"
+                self.extra_args = extra_args
+                code, _, stderr, _, mocks, _ = self._run()
+                self.assertNotEqual(code, 0)
+                self.assertTrue(stderr.strip())
+                mocks[2].assert_not_called()
+
+    def test_track_selection_missing_signal_is_inspectable_not_a_match(self):
+        tree = self.selection_tree({24}, omit_attribute={25})
+        self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+        self.extra_args = self.selection_args()
+
+        code, _, stderr, manifest, _, _ = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        selection = manifest["track_selection_observation"]
+        self.assertEqual(manifest["status"], "captured")
+        self.assertEqual(selection["status"], "missing")
+        self.assertEqual(selection["before"]["status"], "missing")
+        ax_before = json.loads((self.output / "ax-before.json").read_text())
+        target_row = next(
+            row
+            for row in ax_before["trees"][0]["elements"]
+            if row.get("identifier") == "SessionView.Track[24].TitleBar"
+        )
+        self.assertNotIn("track_selection_attribute", target_row)
+        self.assertTrue((self.output / "manifest.json").is_file())
+
+    def test_track_selection_unsupported_or_ambiguous_never_verifies(self):
+        cases = (
+            (self.selection_tree({25}, unsupported={24}), "unsupported"),
+            (self.selection_tree({24, 25}), "ambiguous"),
+            (self.selection_tree({25}, duplicate_ordinal=25), "ambiguous"),
+            (self.selection_tree(set()), "missing"),
+        )
+        for index, (tree, expected_status) in enumerate(cases):
+            with self.subTest(expected_status=expected_status, index=index):
+                self.output = self.root / f"selection-refusal-{index}"
+                self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+                self.extra_args = self.selection_args()
+                code, _, stderr, manifest, _, _ = self._run()
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(
+                    manifest["track_selection_observation"]["status"], expected_status
+                )
+                self.assertNotEqual(
+                    manifest["track_selection_observation"]["status"], "verified"
+                )
+
+    def test_track_selection_inventory_drift_refuses_stable_target(self):
+        before = self.selection_tree({24}, count=24)
+        after = self.selection_tree({24}, count=25)
+        self.ax_mutations = [{"trees": before}, {"trees": after}]
+        self.extra_args = self.selection_args(expected=False)
+
+        code, _, stderr, manifest, _, _ = self._run()
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            manifest["track_selection_observation"]["status"], "inventory_changed"
+        )
+
+    def test_track_selection_refuses_partial_and_malformed_evidence(self):
+        partial = self.selection_tree({25})
+        partial[0]["elements"] = partial[0]["elements"][:-1]
+        malformed = self.selection_tree({25})
+        malformed[0]["elements"][48]["track_selection_attribute"] = {
+            "state": "present",
+            "selected": False,
+            "ax_error": -25205,
+        }
+        for index, tree in enumerate((partial, malformed)):
+            with self.subTest(index=index):
+                self.output = self.root / f"selection-malformed-{index}"
+                self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+                self.extra_args = self.selection_args()
+                code, _, stderr, manifest, _, _ = self._run()
+                self.assertEqual(code, 0, stderr)
+                self.assertIn(
+                    manifest["track_selection_observation"]["status"],
+                    {"partial", "malformed"},
+                )
+
+    def test_track_selection_pin_drift_or_wrong_hash_fails_before_capture(self):
+        self.extra_args = self.selection_args()
+        wrong_generation_args = list(self.extra_args)
+        generation_index = wrong_generation_args.index("--expected-generation") + 1
+        wrong_generation_args[generation_index] = str(self.generation + 1)
+        for index, (args, set_hash) in enumerate(
+            ((wrong_generation_args, False), (self.extra_args, True))
+        ):
+            with self.subTest(index=index):
+                self.output = self.root / f"selection-pin-refusal-{index}"
+                self.extra_args = list(args)
+                if set_hash:
+                    hash_index = self.extra_args.index("--expected-set-sha256") + 1
+                    self.extra_args[hash_index] = "0" * 64
+                code, _, stderr, _, mocks, _ = self._run()
+                self.assertNotEqual(code, 0)
+                self.assertTrue(stderr.strip())
+                mocks[2].assert_not_called()
 
     def test_cli_rejects_launch_millisecond_that_does_not_match_rounding(self):
         self.generation = 1_797_742_214_808_619
