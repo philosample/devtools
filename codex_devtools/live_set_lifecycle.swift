@@ -302,6 +302,10 @@ func isBlockingWindowStrict(_ element: AXUIElement) throws -> Bool {
     return modal
 }
 
+func coldQuitDialogSubroleIsBlocking(_ subrole: String?) -> Bool {
+    ["AXDialog", "AXSheet", "AXAlert", "AXSystemDialog"].contains(subrole ?? "")
+}
+
 func elementSummary(_ element: AXUIElement?, blocking: Bool = false) -> [String: Any]? {
     guard let element else { return nil }
     let actionList = (try? actionNames(element)) ?? []
@@ -1829,6 +1833,231 @@ func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [Stri
     return true
 }
 
+enum ColdQuitProcessState {
+    case running
+    case exited
+    case ambiguous(String)
+}
+
+func coldQuitProcessObservation(instanceTerminated: Bool,
+                                pidAbsent: Bool,
+                                pidPresent: Bool,
+                                instancePinMatches: Bool,
+                                liveProcessCount: Int) -> ColdQuitProcessState {
+    if instanceTerminated {
+        guard pidAbsent else { return .ambiguous("original PID absence is uncertain; inspect and do not retry") }
+        guard liveProcessCount == 0 else { return .ambiguous("another Live process remains; reopen stopped") }
+        return .exited
+    }
+    guard pidPresent && !pidAbsent && instancePinMatches && liveProcessCount == 1 else {
+        return .ambiguous("original Live process identity changed during Quit observation; inspect and do not retry")
+    }
+    return .running
+}
+
+enum ColdQuitWindowState: Equatable {
+    case clear
+    case blocker
+    case transient(AXError)
+    case failed(String)
+}
+
+enum ColdQuitAttributeState {
+    case value(CFTypeRef)
+    case noValue
+    case transient(AXError)
+    case failed(String)
+}
+
+struct ColdQuitWindowScan {
+    let states: [ColdQuitWindowState]
+    let complete: Bool
+}
+
+enum ColdQuitObservationResult: Equatable {
+    case exited
+    case blockerObserved
+}
+
+func isRetryableColdQuitAXError(_ error: AXError) -> Bool {
+    error == .cannotComplete || error == .invalidUIElement
+}
+
+func coldQuitAttributeState(_ element: AXUIElement, _ name: String) -> ColdQuitAttributeState {
+    var value: CFTypeRef?
+    AXUIElementSetMessagingTimeout(element, 2)
+    let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    if error == .noValue { return .noValue }
+    guard error == .success, let value else {
+        if isRetryableColdQuitAXError(error) { return .transient(error) }
+        return .failed("AX read \(name) failed (\(error.rawValue))")
+    }
+    return .value(value)
+}
+
+func coldQuitWindowState(role: ColdQuitAttributeState,
+                         identifier: ColdQuitAttributeState,
+                         modal: ColdQuitAttributeState,
+                         subrole: ColdQuitAttributeState) -> ColdQuitWindowState {
+    let roleName: String
+    switch role {
+    case .value(let raw):
+        guard let name = raw as? String else { return .failed("AXRole is not a string") }
+        roleName = name
+    case .noValue:
+        return .failed("AXRole has no value")
+    case .transient(let error):
+        return .transient(error)
+    case .failed(let message):
+        return .failed(message)
+    }
+    if ["AXDialog", "AXSheet", "AXAlert", "AXSystemDialog"].contains(roleName) { return .blocker }
+    guard roleName == (kAXWindowRole as String) else { return .failed("unrecognized AXRole: \(roleName)") }
+
+    var blocker = false
+    var transient: AXError?
+    var failure: String?
+    switch identifier {
+    case .value(let raw):
+        guard let value = raw as? String else { failure = "AXIdentifier is not a string"; break }
+        blocker = roleName == (kAXWindowRole as String) && value == "open-panel"
+    case .noValue:
+        break
+    case .transient(let error):
+        transient = error
+    case .failed(let message):
+        failure = message
+    }
+    switch modal {
+    case .value(let raw):
+        guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            if failure == nil { failure = "AXModal state is not boolean" }
+            break
+        }
+        blocker = blocker || number.boolValue
+    case .noValue:
+        break
+    case .transient(let error):
+        if transient == nil { transient = error }
+    case .failed(let message):
+        if failure == nil { failure = message }
+    }
+    switch subrole {
+    case .value(let raw):
+        guard let value = raw as? String else {
+            if failure == nil { failure = "AXSubrole is not a string" }
+            break
+        }
+        blocker = blocker || coldQuitDialogSubroleIsBlocking(value)
+    case .noValue:
+        break
+    case .transient(let error):
+        if transient == nil { transient = error }
+    case .failed(let message):
+        if failure == nil { failure = message }
+    }
+    if blocker { return .blocker }
+    if let failure { return .failed(failure) }
+    if let transient { return .transient(transient) }
+    return .clear
+}
+
+func observeColdQuitWindow(deadline: TimeInterval,
+                           now: () -> TimeInterval,
+                           read: (String) -> ColdQuitAttributeState) -> ColdQuitWindowState {
+    guard now() < deadline else { return .failed("Quit window attribute scan exceeded deadline") }
+    let role = read(kAXRoleAttribute as String)
+    guard case .value(let rawRole) = role, let roleName = rawRole as? String else {
+        switch role {
+        case .transient(let error): return .transient(error)
+        case .failed(let message): return .failed(message)
+        case .noValue: return .failed("AXRole has no value")
+        case .value: return .failed("AXRole is not a string")
+        }
+    }
+    if ["AXDialog", "AXSheet", "AXAlert", "AXSystemDialog"].contains(roleName) { return .blocker }
+    var identifier: ColdQuitAttributeState = .noValue
+    var modal: ColdQuitAttributeState = .noValue
+    var subrole: ColdQuitAttributeState = .noValue
+    for (name, key) in [("AXIdentifier", "identifier"), ("AXModal", "modal"),
+                        (kAXSubroleAttribute as String, "subrole")] {
+        guard now() < deadline else { return .failed("Quit window attribute scan exceeded deadline") }
+        let attribute = read(name)
+        switch key {
+        case "identifier": identifier = attribute
+        case "modal": modal = attribute
+        default: subrole = attribute
+        }
+        let state = coldQuitWindowState(role: role, identifier: identifier, modal: modal, subrole: subrole)
+        if state == .blocker { return .blocker }
+    }
+    return coldQuitWindowState(role: role, identifier: identifier, modal: modal, subrole: subrole)
+}
+
+func scanColdQuitWindows<Element>(_ windows: [Element], deadline: TimeInterval,
+                                  now: () -> TimeInterval,
+                                  inspect: (Element) -> ColdQuitWindowState) -> ColdQuitWindowScan {
+    var states: [ColdQuitWindowState] = []
+    states.reserveCapacity(windows.count)
+    for window in windows {
+        guard now() < deadline else { return ColdQuitWindowScan(states: states, complete: false) }
+        let state = inspect(window)
+        states.append(state)
+        if case .blocker = state { return ColdQuitWindowScan(states: states, complete: now() < deadline) }
+        guard now() < deadline else { return ColdQuitWindowScan(states: states, complete: false) }
+    }
+    return ColdQuitWindowScan(states: states, complete: true)
+}
+
+func observeColdQuitUntilExit(deadline: TimeInterval,
+                              processState: () -> ColdQuitProcessState,
+                              windows: () throws -> ColdQuitWindowScan,
+                              now: () -> TimeInterval,
+                              wait: (TimeInterval) -> Void) throws -> ColdQuitObservationResult {
+    while now() < deadline {
+        switch processState() {
+        case .exited:
+            guard now() < deadline else {
+                throw LifecycleFailure(phase: phase, message: "Quit exit observation completed after deadline; inspect and do not retry")
+            }
+            return .exited
+        case .ambiguous(let message):
+            throw LifecycleFailure(phase: phase, message: message)
+        case .running:
+            break
+        }
+        guard now() < deadline else {
+            throw LifecycleFailure(phase: phase, message: "Quit process observation completed after deadline; inspect and do not retry")
+        }
+        let scan = try windows()
+        var blockerSeen = false
+        var unknownFailure: String?
+        for state in scan.states {
+            switch state {
+            case .blocker:
+                blockerSeen = true
+            case .clear, .transient:
+                break
+            case .failed(let message):
+                if unknownFailure == nil { unknownFailure = message }
+            }
+        }
+        if blockerSeen { return .blockerObserved }
+        if let unknownFailure {
+            throw LifecycleFailure(phase: phase, message: "Quit window observation failed: \(unknownFailure)")
+        }
+        guard scan.complete else {
+            throw LifecycleFailure(phase: phase, message: "Quit window scan exceeded observation deadline; inspect and do not retry")
+        }
+        let remaining = deadline - now()
+        guard remaining > 0 else {
+            throw LifecycleFailure(phase: phase, message: "Quit outcome unknown at observation deadline; inspect and do not retry")
+        }
+        wait(min(0.05, remaining))
+    }
+    throw LifecycleFailure(phase: phase, message: "Quit outcome unknown at observation deadline; inspect and do not retry")
+}
+
 func coldReopenEffectSequence<Receipt>(preQuit: () throws -> Void,
                                        quit: () throws -> Void,
                                        verifyExit: () throws -> Void,
@@ -1894,15 +2123,49 @@ func runColdReopen(_ options: Options, process: NSRunningApplication, source: UR
         quitAttempted = true
         try require(process.terminate(), "normal Quit request failed; inspect state and do not retry")
     }, verifyExit: {
-        let deadline = Date().addingTimeInterval(30)
-        while Date() < deadline && !process.isTerminated {
-            if let currentWindows = try? windows(appElement) {
-                let blockers = try currentWindows.filter { try isBlockingWindowStrict($0) }
-                try require(blockers.isEmpty, "Quit prompt appeared; no prompt was accepted; inspect and do not retry")
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        let observation = try observeColdQuitUntilExit(deadline: deadline, processState: {
+            let current = NSRunningApplication(processIdentifier: options.pid)
+            errno = 0
+            let pidResult = kill(options.pid, 0)
+            let pidAbsent = pidResult == -1 && errno == ESRCH && current == nil
+            let pidPresent = pidResult == 0 && current != nil
+            let running = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }
+            let instancePinMatches = !process.isTerminated && current?.isTerminated == false &&
+                current?.bundleIdentifier == options.bundleID && current?.bundleURL?.path == appPath &&
+                current?.executableURL?.path == pinnedExecutable &&
+                current?.launchDate.flatMap(processGenerationValue) == options.expectedGeneration &&
+                running.count == 1 && running.first?.processIdentifier == options.pid
+            return coldQuitProcessObservation(instanceTerminated: process.isTerminated,
+                                              pidAbsent: pidAbsent,
+                                              pidPresent: pidPresent,
+                                              instancePinMatches: instancePinMatches,
+                                              liveProcessCount: running.count)
+        }, windows: {
+            let listState = coldQuitAttributeState(appElement, kAXWindowsAttribute as String)
+            let currentWindows: [AXUIElement]
+            switch listState {
+            case .value(let raw):
+                guard let elements = raw as? [AXUIElement] else {
+                    return ColdQuitWindowScan(states: [.failed("AX windows attribute is not an element array")], complete: true)
+                }
+                currentWindows = elements
+            case .noValue:
+                return ColdQuitWindowScan(states: [.failed("AX windows attribute has no value")], complete: true)
+            case .transient(let error):
+                return ColdQuitWindowScan(states: [.transient(error)], complete: true)
+            case .failed(let message):
+                return ColdQuitWindowScan(states: [.failed(message)], complete: true)
             }
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
-        }
-        try require(process.isTerminated && NSRunningApplication(processIdentifier: options.pid) == nil, "Quit outcome unknown; inspect and do not retry")
+            return scanColdQuitWindows(currentWindows, deadline: deadline, now: { ProcessInfo.processInfo.systemUptime }) { window in
+                observeColdQuitWindow(deadline: deadline, now: { ProcessInfo.processInfo.systemUptime }) {
+                    coldQuitAttributeState(window, $0)
+                }
+            }
+        }, now: { ProcessInfo.processInfo.systemUptime }, wait: { interval in
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(interval))
+        })
+        try require(observation == .exited, "Quit prompt appeared; no prompt was accepted; inspect and do not retry")
         try require(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }.isEmpty, "another Live process remains; reopen stopped")
         let afterQuitSet = try setPin(source), afterQuitApp = try lifecycleAppPin(appPath, bundleID: options.bundleID)
         try require(samePin(pin, afterQuitSet), "Set changed during Quit")

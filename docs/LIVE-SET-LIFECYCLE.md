@@ -42,6 +42,19 @@ it does not prove the host completed Save. It is separately labeled in the
 receipt and cannot override AX Edited=true or an AX error. Live may show a Quit
 prompt if the evidence is wrong; the helper never accepts a prompt or retries.
 
+After the one normal Quit request, the helper observes passively within a
+30-second monotonic deadline. It keeps checking the pinned original process and
+does not inspect windows after its PID is reused or its process identity changes.
+Dialog, sheet, alert and modal windows stop the operation without dismissal. A
+window-list or per-window AX `cannotComplete` or `invalidUIElement` read may be
+observed again on a later poll within that deadline; other AX errors, malformed
+values, or ambiguous process state stop as unknown. A readable empty window list
+does not count as exit. A blocker remains a blocker even if another window read
+fails. Open is permitted only after the original process is terminated, its PID
+is positively absent, no competing Live process remains, and the existing Set
+and Beta app pins still match. A late or incomplete observation never advances
+to Open.
+
 Pass the evidence only as a complete group:
 
 ```sh
