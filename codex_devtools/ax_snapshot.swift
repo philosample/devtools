@@ -14,6 +14,7 @@ struct Options {
     var windowTitle: String?
     var captureMetadata = false
     var expectedLiveBetaGeneration: Int64?
+    var observeTrackSelection = false
 }
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
@@ -28,8 +29,9 @@ func parseOptions() -> Options {
     while index < args.count {
         let key = args[index]
         if key == "--capture-metadata" { options.captureMetadata = true; index += 1; continue }
+        if key == "--observe-track-selection" { options.observeTrackSelection = true; index += 1; continue }
         if key == "--help" {
-            print("Usage: ax_snapshot.swift --pid PID [--window-title EXACT] [--max-elements N] [--max-depth N]")
+            print("Usage: ax_snapshot.swift --pid PID [--window-title EXACT] [--max-elements N] [--max-depth N] [--observe-track-selection]")
             exit(0)
         }
         guard index + 1 < args.count else { fail("missing value for \(key)") }
@@ -143,6 +145,30 @@ func exactWindowIndexIsInventoried(_ index: Int) -> Bool {
     (0..<maximumWindows).contains(index)
 }
 
+func isTrackTitleBarCandidate(_ identifier: String) -> Bool {
+    identifier.hasPrefix("SessionView.Track[") && identifier.hasSuffix("].TitleBar")
+}
+
+func trackSelectionAttributeRecord(value: Any?, error: Int32?) -> [String: Any] {
+    if let error {
+        let state: String
+        if error == AXError.attributeUnsupported.rawValue {
+            state = "unsupported"
+        } else if error == AXError.noValue.rawValue {
+            state = "no_value"
+        } else {
+            state = "read_error"
+        }
+        return ["state": state, "ax_error": error]
+    }
+    guard let value,
+          let number = value as? NSNumber,
+          CFGetTypeID(number) == CFBooleanGetTypeID() else {
+        return ["state": "malformed"]
+    }
+    return ["state": "present", "selected": number.boolValue]
+}
+
 func attributeText(_ element: AXUIElement, _ attribute: String) -> String? {
     let (value, _) = axValue(element, attribute)
     guard let value else { return nil }
@@ -150,7 +176,13 @@ func attributeText(_ element: AXUIElement, _ attribute: String) -> String? {
     return nil
 }
 
-func elementRecord(_ element: AXUIElement, index: Int, parent: Int?, depth: Int) -> [String: Any] {
+func elementRecord(
+    _ element: AXUIElement,
+    index: Int,
+    parent: Int?,
+    depth: Int,
+    observeTrackSelection: Bool = false
+) -> [String: Any] {
     let attributes: [(String, String)] = [
         ("role", kAXRoleAttribute as String),
         ("subrole", kAXSubroleAttribute as String),
@@ -187,6 +219,15 @@ func elementRecord(_ element: AXUIElement, index: Int, parent: Int?, depth: Int)
     }
     if !errors.isEmpty { record["attribute_errors"] = errors }
     if !truncatedAttributes.isEmpty { record["truncated_attributes"] = truncatedAttributes }
+    if observeTrackSelection,
+       let identifier = record["identifier"] as? String,
+       isTrackTitleBarCandidate(identifier) {
+        let (value, error) = axValue(element, "AXSelected")
+        record["track_selection_attribute"] = trackSelectionAttributeRecord(
+            value: value,
+            error: error
+        )
+    }
     return record
 }
 
@@ -466,7 +507,15 @@ func main() {
             )
             if !inserted { continue }
             let index = total
-            records.append(elementRecord(element, index: index, parent: parent, depth: depth))
+            records.append(
+                elementRecord(
+                    element,
+                    index: index,
+                    parent: parent,
+                    depth: depth,
+                    observeTrackSelection: options.observeTrackSelection
+                )
+            )
             total += 1
             if depth < options.maxDepth {
                 let childRead = children(element)

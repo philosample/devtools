@@ -184,6 +184,39 @@ In the manifest, `window_id` is the CoreGraphics window number matched to a visi
 
 This is observational evidence. It does not establish device placement, selection, editor association, visual content, occlusion, authorization to act, or host/runtime behavior. A matching screenshot hash only pins the captured bytes. The command does not click, activate, move, or resize windows.
 
+The default saved-Set capture also has an explicit opt-in read-only Track
+selection observation. It requests `AXSelected` from every serialized
+`SessionView.Track[i].TitleBar` candidate and samples the full title-row and
+`SessionView.Track[i].Mixer` ordinal inventories before and after the PNG
+capture. The exact process generation and saved-Set SHA-256 are required. An
+expected ordinal and title can be supplied together; omitting both records a
+selection observation without claiming a target match:
+
+```sh
+python3 -m codex_devtools ax live-document-capture \
+  --pid "$LIVE_PID" \
+  --set "/absolute/path/to/Owned Set/Owned Set.als" \
+  --out "/absolute/path/to/new-evidence-directory" \
+  --expected-generation "$LIVE_GENERATION" \
+  --expected-set-sha256 "$SET_SHA256" \
+  --observe-track-selection \
+  --expected-track-ordinal-one-based 25 \
+  --expected-track-title "25-MIDI"
+```
+
+Only `track_selection_observation.status == "verified"` means both bounded
+samples reported the same unique selected row and complete stable Track
+inventory, and that row matched the requested ordinal and title. Without an
+expected Track, a stable unique row is reported as `observed`. Missing,
+ambiguous, unsupported, no-value, read-error, malformed, partial, changed,
+inventory-changed, and mismatch outcomes remain explicit in the manifest and
+the raw `ax-before.json`/`ax-after.json` members. Top-level `status: "captured"`
+means the capture bundle was written; it never implies a Track was selected or
+verified. AX state is sampled sequentially, not atomically. The option does
+not select, click, focus, or otherwise act on a Track, and it does not establish
+authorization or downstream action eligibility. It is unavailable in named
+editor mode.
+
 ## Read-only named-editor observation
 
 To observe one editor while independently pinning its saved Set, opt into editor
