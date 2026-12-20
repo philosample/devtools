@@ -1784,7 +1784,10 @@ func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [Stri
     let intentKeys: Set<String> = ["action", "ax_sha256", "backup_path", "backup_sha256", "format", "generation", "notification_sha256", "pid", "sdk_sha256", "set_path", "set_sha256_before", "status", "transport_sha256"]
     let saveKeys: Set<String> = ["backup_path", "backup_sha256", "bytes_after", "format", "hash_changed", "intent_sha256", "interpretation", "recorded_at_utc", "set_path", "set_sha256_after", "set_sha256_before", "status"]
     try require(Set(intent.keys) == intentKeys && Set(save.keys) == saveKeys, "normal Save evidence schema mismatch")
-    try require(intent["format"] as? String == "tr41-row7-normal-save-once/v1" && save["format"] as? String == "tr41-row7-normal-save-once/v1", "normal Save evidence format mismatch")
+    let intentFormat = intent["format"] as? String
+    let resultFormat = save["format"] as? String
+    let acceptedFormats: Set<String> = ["tr41-row7-normal-save-once/v1", "row7-single-normal-save/v1"]
+    try require(intentFormat.map(acceptedFormats.contains) == true && resultFormat == intentFormat, "normal Save evidence format mismatch")
     try require(intent["action"] as? String == "one standard Command-S to exact active Row7; no Save As, reload, or close", "normal Save intent action mismatch")
     try require(save["interpretation"] as? String == "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry", "normal Save result interpretation mismatch")
     try require(intent["status"] as? String == "dispatching_no_retry_if_uncertain" && save["status"] as? String == "command_dispatched", "normal Save evidence does not describe one dispatched Save")

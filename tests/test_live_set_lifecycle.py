@@ -1922,7 +1922,14 @@ if processGenerationValue(date)! / 1000 != expected / 1000 { fatalError("millise
 let o=CommandLine.arguments
 let opts=Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97733,expectedGeneration:expected)
 let current:[String:Any] = ["sha256":o[5],"bytes":67820]
-if try validateColdSaveEvidence(opts,source:URL(fileURLWithPath:o[6]),currentPin:current) != true { fatalError("valid paired Save evidence rejected") }
+let expectRejected = o.count > 7 && o[7] == "reject"
+do {
+  if try validateColdSaveEvidence(opts,source:URL(fileURLWithPath:o[6]),currentPin:current) != true { fatalError("valid paired Save evidence rejected") }
+  if expectRejected { fatalError("invalid Save evidence accepted") }
+} catch let failure as LifecycleFailure {
+  if !expectRejected { throw failure }
+  print(failure.message)
+}
 func rejects(_ candidate: Options, _ pin: [String:Any]) throws {
   do { _ = try validateColdSaveEvidence(candidate,source:URL(fileURLWithPath:o[6]),currentPin:pin); fatalError("invalid Save evidence accepted") }
   catch is LifecycleFailure { }
@@ -1943,7 +1950,7 @@ try rejects(opts,["sha256":String(repeating:"0",count:64),"bytes":67820])
                 "ax_sha256": "a" * 64,
                 "backup_path": str(root / "backup.als"),
                 "backup_sha256": before,
-                "format": "tr41-row7-normal-save-once/v1",
+                "format": "row7-single-normal-save/v1",
                 "generation": "2026-12-19T16:51:12.829Z",
                 "notification_sha256": "b" * 64,
                 "pid": 97733,
@@ -1959,7 +1966,7 @@ try rejects(opts,["sha256":String(repeating:"0",count:64),"bytes":67820])
                 "backup_path": intent["backup_path"],
                 "backup_sha256": before,
                 "bytes_after": 67820,
-                "format": "tr41-row7-normal-save-once/v1",
+                "format": "row7-single-normal-save/v1",
                 "hash_changed": True,
                 "intent_sha256": intent_sha,
                 "interpretation": "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry",
@@ -1997,6 +2004,68 @@ try rejects(opts,["sha256":String(repeating:"0",count:64),"bytes":67820])
                 text=True,
                 timeout=10,
             )
+
+            def run_pair(expect_rejected=False):
+                return subprocess.run(
+                    [
+                        str(binary),
+                        str(intent_path),
+                        intent_sha,
+                        str(result_path),
+                        hashlib.sha256(result_bytes).hexdigest(),
+                        after,
+                        source_path,
+                        *(["reject"] if expect_rejected else []),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+
+            result["format"] = "tr41-row7-normal-save-once/v1"
+            result_bytes = json.dumps(result, separators=(",", ":")).encode()
+            result_path.write_bytes(result_bytes)
+            rejected_pair = run_pair(expect_rejected=True)
+            self.assertIn("normal Save evidence format mismatch", rejected_pair.stdout)
+            intent["format"] = "tr41-row7-normal-save-once/v1"
+            intent_bytes = json.dumps(intent, separators=(",", ":")).encode()
+            intent_path.write_bytes(intent_bytes)
+            intent_sha = hashlib.sha256(intent_bytes).hexdigest()
+            result["format"] = "tr41-row7-normal-save-once/v1"
+            result["intent_sha256"] = intent_sha
+            result_bytes = json.dumps(result, separators=(",", ":")).encode()
+            result_path.write_bytes(result_bytes)
+            subprocess.run(
+                [
+                    str(binary),
+                    str(intent_path),
+                    intent_sha,
+                    str(result_path),
+                    hashlib.sha256(result_bytes).hexdigest(),
+                    after,
+                    source_path,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            result["format"] = "row7-single-normal-save/v1"
+            result_bytes = json.dumps(result, separators=(",", ":")).encode()
+            result_path.write_bytes(result_bytes)
+            mixed_pair = run_pair(expect_rejected=True)
+            self.assertIn("normal Save evidence format mismatch", mixed_pair.stdout)
+            intent["format"] = "forged-row7-save/v1"
+            result["format"] = "forged-row7-save/v1"
+            intent_bytes = json.dumps(intent, separators=(",", ":")).encode()
+            intent_path.write_bytes(intent_bytes)
+            intent_sha = hashlib.sha256(intent_bytes).hexdigest()
+            result["intent_sha256"] = intent_sha
+            result_bytes = json.dumps(result, separators=(",", ":")).encode()
+            result_path.write_bytes(result_bytes)
+            forged_pair = run_pair(expect_rejected=True)
+            self.assertIn("normal Save evidence format mismatch", forged_pair.stdout)
 
 
 if __name__ == "__main__":
