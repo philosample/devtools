@@ -1779,21 +1779,228 @@ func strictReceiptInteger(_ value: Any?) -> Int64? {
     return number.int64Value
 }
 
+func strictReceiptBoolean(_ value: Any?) -> Bool? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+    return number.boolValue
+}
+
+func validReceiptSHA256(_ value: Any?) -> Bool {
+    (value as? String)?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+}
+
+func exactReceiptKeys(_ value: [String: Any], _ keys: Set<String>) -> Bool {
+    Set(value.keys) == keys
+}
+
+func canonicalGenerationText(_ generation: Int64) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: Date(timeIntervalSince1970: Double(generation) / 1_000_000))
+}
+
+func validateJointSaveCapture(_ intent: [String: Any], _ save: [String: Any],
+                              expectedGeneration: Int64, generationText: String) throws {
+    let intentKeys: Set<String> = ["action", "ax_sha256", "backup_path", "backup_sha256", "format", "generation", "generation_microseconds", "main_capture_manifest_path", "main_capture_manifest_sha256", "no_edits_since_save_attestation", "pid", "raw_ax_edited_path", "raw_ax_edited_sha256", "set_path", "set_sha256_before", "stage_path", "stage_sha256", "status", "transport_sha256"]
+    let saveKeys: Set<String> = ["backup_path", "backup_sha256", "bytes_after", "format", "hash_changed", "intent_sha256", "interpretation", "post_dispatch_windows", "post_save_raw_ax_edited", "pre_save_raw_ax_edited_path", "pre_save_raw_ax_edited_sha256", "recorded_at_utc", "set_path", "set_sha256_after", "set_sha256_before", "stage_path", "stage_sha256", "status"]
+    try require(exactReceiptKeys(intent, intentKeys) && exactReceiptKeys(save, saveKeys), "joint normal Save evidence schema mismatch")
+    try require(intent["format"] as? String == "row7-single-normal-save/v1" && save["format"] as? String == intent["format"] as? String, "joint normal Save format mismatch")
+    try require(intent["action"] as? String == "one standard Command-S to the exact active focused Row7 Set; no Save As, reload, or close", "joint normal Save intent action mismatch")
+    try require(save["interpretation"] as? String == "one guarded Command-S was posted to the exact active Set; this records dispatch, not completed Save; compare the saved archive and do not retry", "joint normal Save result interpretation mismatch")
+    try require(intent["no_edits_since_save_attestation"] as? String == "not applicable before dispatch; no host actions after this dispatch are authorized pending review", "joint Save cannot supply a no-edits attestation")
+    guard let generationMicroseconds = strictReceiptInteger(intent["generation_microseconds"]) else {
+        throw LifecycleFailure(phase: phase, message: "joint Save exact process generation/PID malformed")
+    }
+    try require(generationMicroseconds == expectedGeneration && generationText == canonicalGenerationText(expectedGeneration),
+                "joint Save exact process generation mismatch")
+}
+
+func validateJointRawEdited(_ raw: [String: Any], pid: Int32, generation: Int64,
+                            source: URL, hash: String, requiredFormat: String,
+                            requiredStatus: String) throws -> Date {
+    let isPreDispatch = requiredFormat == "row7-raw-ax-edited/v1"
+    let keys: Set<String> = isPreDispatch
+        ? ["attribute", "ax_error", "ax_error_name", "boolean_value", "bundle_id", "cf_type_id", "format", "frontmost_pid", "generation_microseconds", "pid", "recorded_at_utc", "set_path", "set_sha256", "set_url", "status"]
+        : ["attribute", "ax_error", "ax_error_name", "boolean_value", "cf_type_id", "format", "generation_microseconds", "pid", "recorded_at_utc", "set_path", "set_sha256", "set_url", "status"]
+    try require(exactReceiptKeys(raw, keys) && raw["format"] as? String == requiredFormat &&
+                raw["status"] as? String == requiredStatus && raw["attribute"] as? String == "kAXEditedAttribute" &&
+                (!isPreDispatch || raw["bundle_id"] as? String == "com.ableton.live") && raw["set_path"] as? String == source.path &&
+                raw["set_url"] as? String == source.absoluteString && raw["set_sha256"] as? String == hash &&
+                raw["boolean_value"] is NSNull && raw["cf_type_id"] is NSNull,
+                "joint raw AX Edited receipt fields mismatch")
+    try require(strictReceiptInteger(raw["pid"]) == Int64(pid) &&
+                (!isPreDispatch || strictReceiptInteger(raw["frontmost_pid"]) == Int64(pid)) &&
+                strictReceiptInteger(raw["generation_microseconds"]) == generation &&
+                strictReceiptInteger(raw["ax_error"]) == -25205 &&
+                raw["ax_error_name"] as? String == "kAXErrorAttributeUnsupported",
+                "joint raw AX Edited receipt identity/error mismatch")
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let timestamp = (raw["recorded_at_utc"] as? String).flatMap(formatter.date(from:)) else {
+        throw LifecycleFailure(phase: phase, message: "joint raw AX Edited timestamp malformed")
+    }
+    return timestamp
+}
+
+func validateJointSaveProvenance(_ intent: [String: Any], _ save: [String: Any],
+                                 source: URL, pid: Int32, generation: Int64,
+                                 beforeHash: String, afterHash: String) throws {
+    for key in ["backup_sha256", "ax_sha256", "main_capture_manifest_sha256", "raw_ax_edited_sha256", "stage_sha256", "transport_sha256"] {
+        try require(validReceiptSHA256(intent[key]), "joint Save digest malformed: \(key)")
+    }
+    for key in ["backup_path", "main_capture_manifest_path", "raw_ax_edited_path", "set_path", "stage_path"] {
+        try require((intent[key] as? String)?.hasPrefix("/") == true, "joint Save path is not absolute: \(key)")
+    }
+    try require(save["stage_path"] as? String == intent["stage_path"] as? String &&
+                save["stage_sha256"] as? String == intent["stage_sha256"] as? String &&
+                save["pre_save_raw_ax_edited_path"] as? String == intent["raw_ax_edited_path"] as? String &&
+                save["pre_save_raw_ax_edited_sha256"] as? String == intent["raw_ax_edited_sha256"] as? String,
+                "joint Save provenance pins are not paired")
+    guard let manifestPath = intent["main_capture_manifest_path"] as? String,
+          let manifestSHA = intent["main_capture_manifest_sha256"] as? String,
+          let rawPath = intent["raw_ax_edited_path"] as? String,
+          let rawSHA = intent["raw_ax_edited_sha256"] as? String else {
+        throw LifecycleFailure(phase: phase, message: "joint Save evidence paths or digests malformed")
+    }
+    try require(URL(fileURLWithPath: manifestPath).lastPathComponent == "manifest.json" &&
+                URL(fileURLWithPath: rawPath).lastPathComponent == "save-raw-ax-edited.json",
+                "joint Save auxiliary JSON basename mismatch")
+    let manifest = try readPinnedJSONReceipt(manifestPath, expectedSHA256: manifestSHA)
+    try require(manifest["format"] as? String == "codex-devtools-live-document-capture-v1" &&
+                manifest["status"] as? String == "captured" && strictReceiptBoolean(manifest["read_only"]) == true &&
+                strictReceiptInteger(manifest["pid"]) == Int64(pid) &&
+                strictReceiptInteger(manifest["process_generation"]) == generation &&
+                manifest["launch_date"] as? String == intent["generation"] as? String &&
+                manifest["set_path"] as? String == source.path && manifest["set_sha256"] as? String == beforeHash &&
+                manifest["bundle_path"] as? String == "/Applications/Ableton Live 12 Beta.app" &&
+                manifest["executable_path"] as? String == "/Applications/Ableton Live 12 Beta.app/Contents/MacOS/Live",
+                "joint Save capture manifest identity mismatch")
+    try require((strictReceiptInteger(manifest["window_id"]) ?? 0) > 0 &&
+                manifest["window_title"] as? String == "Markov Row7 Disconnected",
+                "joint Save capture window identity mismatch")
+    guard let captureFocus = manifest["focus_comparison"] as? [String: Any],
+          let selectedWindow = captureFocus["selected_window"] as? [String: Any],
+          let appFocus = captureFocus["app_focused_window"] as? [String: Any],
+          let elementFocus = captureFocus["focused_ui_element_ax_window"] as? [String: Any],
+          let afterInterval = manifest["after_observation_interval"] as? [String: Any],
+          let axEndText = afterInterval["ax_end_utc"] as? String else {
+        throw LifecycleFailure(phase: phase, message: "joint Save capture focus/time evidence malformed")
+    }
+    try require(selectedWindow["title"] as? String == "Markov Row7 Disconnected" &&
+                strictReceiptInteger(selectedWindow["index"]) == 1 &&
+                appFocus["state"] as? String == "present" && elementFocus["state"] as? String == "present" &&
+                appFocus["relation_to_selected_window"] as? String == "equal" &&
+                elementFocus["relation_to_selected_window"] as? String == "equal",
+                "joint Save capture does not bind the selected Row7 focus")
+    guard let members = manifest["members"] as? [String: Any],
+          let axMember = members["ax-after.json"] as? [String: Any],
+          let transportMember = members["transport-after.json"] as? [String: Any] else {
+        throw LifecycleFailure(phase: phase, message: "joint Save capture manifest members are missing")
+    }
+    guard let axBytes = strictReceiptInteger(axMember["bytes"]),
+          let transportBytes = strictReceiptInteger(transportMember["bytes"]) else {
+        throw LifecycleFailure(phase: phase, message: "joint Save capture member byte counts malformed")
+    }
+    try require(exactReceiptKeys(axMember, ["bytes", "path", "sha256"]) &&
+                axMember["path"] as? String == "ax-after.json" && validReceiptSHA256(axMember["sha256"]) &&
+                axMember["sha256"] as? String == intent["ax_sha256"] as? String &&
+                axBytes > 0 && axBytes <= 8 * 1024 * 1024 &&
+                exactReceiptKeys(transportMember, ["bytes", "path", "sha256"]) &&
+                transportMember["path"] as? String == "transport-after.json" &&
+                validReceiptSHA256(transportMember["sha256"]) &&
+                transportBytes > 0 && transportBytes <= 65536 &&
+                transportMember["sha256"] as? String == intent["transport_sha256"] as? String,
+                "joint Save capture member pins mismatch")
+    let captureDirectory = URL(fileURLWithPath: manifestPath).deletingLastPathComponent()
+    guard let transportSHA = transportMember["sha256"] as? String else {
+        throw LifecycleFailure(phase: phase, message: "joint Save transport member digest malformed")
+    }
+    let transportPath = captureDirectory.appendingPathComponent("transport-after.json").path
+    let transport = try readPinnedJSONReceipt(transportPath, expectedSHA256: transportSHA,
+                                              expectedBytes: Int(transportBytes))
+    try require(transport["format"] as? String == "codex-devtools-live-transport-receipt-v1" &&
+                transport["status"] as? String == "observed" && strictReceiptBoolean(transport["read_only"]) == true &&
+                transport["action"] as? String == "inspect" && transport["phase"] as? String == "complete" &&
+                strictReceiptBoolean(transport["manual_inspection_required"]) == false &&
+                strictReceiptBoolean(transport["guarded_action_eligible"]) == true &&
+                transport["clock_id"] as? String == "devtools.macos.dispatch-time.uptime-ns/v1" &&
+                exactReceiptKeys(transport, ["action", "actions", "clock_id", "format", "guarded_action_eligible", "manual_inspection_required", "phase", "read_only", "set_url", "set_window_title", "status", "target", "transport"]) &&
+                transport["actions"] is [String: Any] && exactReceiptKeys(transport["actions"] as? [String: Any] ?? [:], []) &&
+                transport["set_window_title"] as? String == "Markov Row7 Disconnected" &&
+                transport["set_url"] as? String == source.absoluteString &&
+                strictReceiptInteger((transport["target"] as? [String: Any])?["pid"]) == Int64(pid) &&
+                exactReceiptKeys(transport["target"] as? [String: Any] ?? [:], ["bundle_identifier", "pid", "process_name"]) &&
+                (transport["target"] as? [String: Any])?["bundle_identifier"] as? String == "com.ableton.live" &&
+                (transport["target"] as? [String: Any])?["process_name"] as? String == "Live",
+                "joint Save transport capture identity mismatch")
+    guard let flags = transport["transport"] as? [String: Any],
+          exactReceiptKeys(flags, ["arrangement_record", "link", "play", "session_record"]) &&
+          ["play", "arrangement_record", "session_record", "link"].allSatisfy({ strictReceiptInteger(flags[$0]) == 0 }) else {
+        throw LifecycleFailure(phase: phase, message: "joint Save transport capture is malformed")
+    }
+    let raw = try readPinnedJSONReceipt(rawPath, expectedSHA256: rawSHA)
+    let rawTimestamp = try validateJointRawEdited(raw, pid: pid, generation: generation, source: source,
+                                                  hash: beforeHash, requiredFormat: "row7-raw-ax-edited/v1",
+                                                  requiredStatus: "observed")
+    guard let afterRaw = save["post_save_raw_ax_edited"] as? [String: Any] else {
+        throw LifecycleFailure(phase: phase, message: "joint post-save raw AX Edited receipt malformed")
+    }
+    let afterTimestamp = try validateJointRawEdited(afterRaw, pid: pid, generation: generation, source: source,
+                                                    hash: afterHash, requiredFormat: "row7-raw-ax-edited-post-save/v1",
+                                                    requiredStatus: "observed_after_dispatch")
+    let resultFormatter = ISO8601DateFormatter()
+    resultFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let resultTimestamp = (save["recorded_at_utc"] as? String).flatMap(resultFormatter.date(from:)),
+          axEndText.range(of: #"\.\d{6}\+00:00$"#, options: .regularExpression) != nil else {
+        throw LifecycleFailure(phase: phase, message: "joint Save result timestamp malformed")
+    }
+    let generationFormatter = ISO8601DateFormatter()
+    generationFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let generationDate = (intent["generation"] as? String).flatMap(generationFormatter.date(from:)),
+          let axEnd = generationFormatter.date(from: axEndText) else {
+        throw LifecycleFailure(phase: phase, message: "joint Save evidence timestamp malformed")
+    }
+    try require(axEnd >= generationDate && rawTimestamp >= axEnd &&
+                afterTimestamp >= rawTimestamp && resultTimestamp >= afterTimestamp,
+                "joint Save evidence time order mismatch")
+    if let snapshots = save["post_dispatch_windows"] as? [[String: Any]], !snapshots.isEmpty, snapshots.count <= 32 {
+        let expectedWindowKeys: Set<String> = ["modal", "role", "subrole", "title"]
+        try require(snapshots.allSatisfy {
+            exactReceiptKeys($0, expectedWindowKeys) && strictReceiptBoolean($0["modal"]) != nil &&
+                $0["role"] is String && $0["subrole"] is String && $0["title"] is String
+        } && !snapshots.contains(where: { ($0["modal"] as? Bool) == true }) &&
+            snapshots.contains(where: {
+                $0["role"] as? String == "AXWindow" && $0["subrole"] as? String == "AXStandardWindow" &&
+                    $0["title"] as? String == "Markov Row7 Disconnected"
+            }), "joint Save post-dispatch window inventory malformed")
+    } else {
+        throw LifecycleFailure(phase: phase, message: "joint Save post-dispatch window inventory malformed")
+    }
+}
+
 func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [String: Any]) throws -> Bool {
     guard let intentPath = options.coldSaveIntent, let intentSHA = options.coldSaveIntentSHA256,
           let resultPath = options.coldSaveResult, let resultSHA = options.coldSaveResultSHA256 else { return false }
     try require(options.confirmNoEditsSinceSave, "explicit no-edits-since-save operator attestation required")
     let intent = try readPinnedJSONReceipt(intentPath, expectedSHA256: intentSHA)
     let save = try readPinnedJSONReceipt(resultPath, expectedSHA256: resultSHA)
-    let intentKeys: Set<String> = ["action", "ax_sha256", "backup_path", "backup_sha256", "format", "generation", "notification_sha256", "pid", "sdk_sha256", "set_path", "set_sha256_before", "status", "transport_sha256"]
-    let saveKeys: Set<String> = ["backup_path", "backup_sha256", "bytes_after", "format", "hash_changed", "intent_sha256", "interpretation", "recorded_at_utc", "set_path", "set_sha256_after", "set_sha256_before", "status"]
-    try require(Set(intent.keys) == intentKeys && Set(save.keys) == saveKeys, "normal Save evidence schema mismatch")
     let intentFormat = intent["format"] as? String
     let resultFormat = save["format"] as? String
     let acceptedFormats: Set<String> = ["tr41-row7-normal-save-once/v1", "row7-single-normal-save/v1"]
     try require(intentFormat.map(acceptedFormats.contains) == true && resultFormat == intentFormat, "normal Save evidence format mismatch")
-    try require(intent["action"] as? String == "one standard Command-S to exact active Row7; no Save As, reload, or close", "normal Save intent action mismatch")
-    try require(save["interpretation"] as? String == "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry", "normal Save result interpretation mismatch")
+    let jointVariant = intent["generation_microseconds"] != nil
+    if jointVariant {
+        guard let expectedGeneration = options.expectedGeneration,
+              let generationText = intent["generation"] as? String else {
+            throw LifecycleFailure(phase: phase, message: "joint Save generation is malformed")
+        }
+        try validateJointSaveCapture(intent, save, expectedGeneration: expectedGeneration, generationText: generationText)
+    } else {
+        let intentKeys: Set<String> = ["action", "ax_sha256", "backup_path", "backup_sha256", "format", "generation", "notification_sha256", "pid", "sdk_sha256", "set_path", "set_sha256_before", "status", "transport_sha256"]
+        let saveKeys: Set<String> = ["backup_path", "backup_sha256", "bytes_after", "format", "hash_changed", "intent_sha256", "interpretation", "recorded_at_utc", "set_path", "set_sha256_after", "set_sha256_before", "status"]
+        try require(Set(intent.keys) == intentKeys && Set(save.keys) == saveKeys, "normal Save evidence schema mismatch")
+        try require(intent["action"] as? String == "one standard Command-S to exact active Row7; no Save As, reload, or close", "normal Save intent action mismatch")
+        try require(save["interpretation"] as? String == "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry", "normal Save result interpretation mismatch")
+    }
     try require(intent["status"] as? String == "dispatching_no_retry_if_uncertain" && save["status"] as? String == "command_dispatched", "normal Save evidence does not describe one dispatched Save")
     try require(save["intent_sha256"] as? String == intentSHA, "Save result is not paired to reviewed intent")
     try require(intent["set_path"] as? String == source.path && save["set_path"] as? String == source.path, "Save evidence Set path mismatch")
@@ -1806,7 +2013,9 @@ func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [Stri
         throw LifecycleFailure(phase: phase, message: "Save evidence generation is malformed")
     }
     guard let generationValue = processGenerationValue(generationDate) else { throw LifecycleFailure(phase: phase, message: "Save evidence generation is invalid") }
-    try require(generationValue / 1000 == expectedGeneration / 1000, "Save evidence generation mismatch")
+    if !jointVariant {
+        try require(generationValue / 1000 == expectedGeneration / 1000, "Save evidence generation mismatch")
+    }
     guard let beforeHash = intent["set_sha256_before"] as? String,
           let resultBefore = save["set_sha256_before"] as? String,
           let afterHash = save["set_sha256_after"] as? String,
@@ -1819,7 +2028,8 @@ func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [Stri
         throw LifecycleFailure(phase: phase, message: "normal Save result hash_changed is not Boolean")
     }
     try require(beforeHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil && afterHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, "normal Save file hashes are malformed")
-    for key in ["backup_sha256", "ax_sha256", "notification_sha256", "sdk_sha256", "transport_sha256"] {
+    let digestKeys = ["backup_sha256", "ax_sha256", "notification_sha256", "sdk_sha256", "transport_sha256"]
+    for key in jointVariant ? [] : digestKeys {
         try require((intent[key] as? String)?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil, "normal Save intent digest malformed: \(key)")
     }
     try require(beforeHash == resultBefore && beforeHash != afterHash && CFBooleanGetValue(unsafeBitCast(changed, to: CFBoolean.self)) && currentHash == afterHash && currentBytes == bytesAfter && bytesAfter > 0, "normal Save result does not match current Set bytes/hash")
@@ -1830,6 +2040,10 @@ func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [Stri
         throw LifecycleFailure(phase: phase, message: "normal Save result timestamp malformed")
     }
     try require(resultTimestamp >= generationDate, "normal Save result predates pinned Live process")
+    if jointVariant {
+        try validateJointSaveProvenance(intent, save, source: source, pid: options.pid,
+                                        generation: expectedGeneration, beforeHash: beforeHash, afterHash: afterHash)
+    }
     return true
 }
 
@@ -2573,7 +2787,7 @@ func canWaitAfterTransientPostCancelRead(_ error: Error, process: NSRunningAppli
         readState: .transientUnavailable))
 }
 
-func readPinnedJSONReceipt(_ path: String, expectedSHA256: String) throws -> [String: Any] {
+func readPinnedJSONReceipt(_ path: String, expectedSHA256: String, expectedBytes: Int? = nil) throws -> [String: Any] {
     try require(expectedSHA256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
                 "reviewed receipt SHA-256 is malformed")
     let url = URL(fileURLWithPath: try lexicalPath(path))
@@ -2585,7 +2799,8 @@ func readPinnedJSONReceipt(_ path: String, expectedSHA256: String) throws -> [St
                 "reviewed receipt must be a bounded current-user regular file")
     let data = try Data(contentsOf: url, options: .mappedIfSafe)
     let after = try fileIdentity(url)
-    try require(sameFileIdentity(before, after) && data.count > 0 && data.count <= 65536,
+    try require(sameFileIdentity(before, after) && data.count > 0 && data.count <= 65536 &&
+                (expectedBytes == nil || data.count == expectedBytes),
                 "reviewed receipt changed or exceeded its bound")
     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     try require(digest == expectedSHA256, "reviewed receipt SHA-256 mismatch")
