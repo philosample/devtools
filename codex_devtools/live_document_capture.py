@@ -140,10 +140,8 @@ def _observe(pid: int, set_path: Path) -> dict[str, Any]:
         )
     if focus.get("selected_window") != {"index": window.get("index"), "title": title}:
         raise ValueError("focus comparison does not name the exact selected AX window")
-    expected_generation_ms = int(
-        _utc_datetime(launch, field="process launch identity").timestamp() * 1_000
-    )
-    if metadata["generation"] // 1_000 != expected_generation_ms:
+    launch_date = _utc_datetime(launch, field="process launch identity")
+    if not _launch_matches_generation(launch_date, metadata["generation"]):
         raise ValueError("precise process generation does not match launch date")
     # Keep observation intervals in the receipt for audit and freshness checks.
     interval = {
@@ -490,6 +488,18 @@ def _launch_milliseconds(value: datetime) -> int:
     return delta.days * 86_400_000 + delta.seconds * 1_000 + delta.microseconds // 1_000
 
 
+def _generation_milliseconds(generation: int) -> int:
+    return (generation + 500) // 1_000
+
+
+def _launch_matches_generation(launch_date: datetime, generation: int) -> bool:
+    # AX launch dates already carry the formatter's millisecond rounding. Keep
+    # their serialized millisecond exact while rounding only the precise pin.
+    return launch_date.microsecond % 1_000 == 0 and _launch_milliseconds(
+        launch_date
+    ) == _generation_milliseconds(generation)
+
+
 def _editor_sample(
     pid: int, set_path: Path, editor_title: str, expected_generation: int
 ) -> dict[str, Any]:
@@ -509,7 +519,7 @@ def _editor_sample(
     launch_date = _utc_datetime(
         editor_ax["target"].get("launch_date"), field="process launch identity"
     )
-    if abs(_launch_milliseconds(launch_date) - expected_generation // 1_000) > 1:
+    if not _launch_matches_generation(launch_date, expected_generation):
         raise ValueError(
             "Live process launch date differs from expected generation at AX precision"
         )

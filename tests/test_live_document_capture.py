@@ -15,6 +15,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from codex_devtools.cli import main
+from codex_devtools.live_document_capture import (
+    _generation_milliseconds,
+    _launch_matches_generation,
+    _launch_milliseconds,
+)
 
 PID = 4242
 APP = "/Applications/Ableton Live 12 Beta.app"
@@ -252,6 +257,104 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
             "captured",
         )
 
+    def test_cli_accepts_foundation_rounded_launch_millisecond(self):
+        self.generation = 1_797_742_214_808_619
+        self.launch = "2026-12-20T04:50:14.809Z"
+
+        code, _, _, manifest, mocks, _ = self._run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(manifest["process_generation"], self.generation)
+        self.assertEqual(manifest["launch_date"], self.launch)
+        mocks[2].assert_called_once()
+
+    def test_cli_rejects_launch_millisecond_that_does_not_match_rounding(self):
+        self.generation = 1_797_742_214_808_619
+        for index, launch in enumerate(
+            (
+                "2026-12-20T04:50:14.808Z",
+                "2026-12-20T04:50:14.808999Z",
+                "2026-12-20T04:50:14.809001Z",
+            )
+        ):
+            with self.subTest(launch=launch):
+                self.launch = launch
+                self.output = self.root / f"refusal-{index}"
+                code, _, stderr, _, mocks, _ = self._run()
+                self.assertNotEqual(code, 0)
+                self.assertIn(
+                    "precise process generation does not match launch date", stderr
+                )
+                mocks[2].assert_not_called()
+
+    def test_editor_cli_accepts_rounded_pair_and_rejects_submillisecond_neighbor(self):
+        self.generation = 1_797_742_214_808_619
+        self.launch = "2026-12-20T04:50:14.809Z"
+
+        code, stdout, stderr, ax_mock, capture_mock, calls = self._run_editor()
+
+        self.assertEqual(code, 0, stderr)
+        manifest = json.loads(stdout)
+        self.assertEqual(manifest["process_generation"], self.generation)
+        self.assertEqual(calls, 6)
+        self.assertEqual(ax_mock.call_count, 6)
+        capture_mock.assert_not_called()
+
+        for index, launch in enumerate(
+            (
+                "2026-12-20T04:50:14.808Z",
+                "2026-12-20T04:50:14.808999Z",
+                "2026-12-20T04:50:14.809001Z",
+            )
+        ):
+            with self.subTest(launch=launch):
+                self.output = self.root / f"editor-refusal-{index}"
+                self.launch = launch
+                code, _, stderr, ax_mock, capture_mock, calls = self._run_editor()
+                self.assertNotEqual(code, 0)
+                self.assertIn("launch date differs from expected generation", stderr)
+                self.assertEqual(calls, 1)
+                self.assertEqual(ax_mock.call_count, 1)
+                capture_mock.assert_not_called()
+
+    def test_launch_generation_rounding_boundaries_and_second_rollover(self):
+        cases = (
+            (1_797_742_214_808_499, "2026-12-20T04:50:14.808Z"),
+            (1_797_742_214_808_500, "2026-12-20T04:50:14.809Z"),
+            (1_797_742_214_808_501, "2026-12-20T04:50:14.809Z"),
+            (1_797_742_214_999_499, "2026-12-20T04:50:14.999Z"),
+            (1_797_742_214_999_500, "2026-12-20T04:50:15.000Z"),
+        )
+        for generation, launch in cases:
+            with self.subTest(generation=generation, launch=launch):
+                launch_date = datetime.fromisoformat(launch.replace("Z", "+00:00"))
+                self.assertEqual(
+                    _launch_milliseconds(launch_date),
+                    _generation_milliseconds(generation),
+                )
+        for launch in (
+            "2026-12-20T04:50:14.808999+00:00",
+            "2026-12-20T04:50:14.809001+00:00",
+        ):
+            with self.subTest(launch=launch):
+                noncanonical = datetime.fromisoformat(launch)
+                self.assertFalse(
+                    _launch_matches_generation(noncanonical, 1_797_742_214_808_619)
+                )
+
+    def test_cli_refuses_malformed_launch_or_nonpositive_generation(self):
+        for launch, generation in (
+            ("not-a-timestamp", self.generation),
+            (self.launch, 0),
+            (self.launch, -1),
+        ):
+            with self.subTest(launch=launch, generation=generation):
+                self.launch = launch
+                self.generation = generation
+                code, _, _, _, mocks, _ = self._run()
+                self.assertNotEqual(code, 0)
+                mocks[2].assert_not_called()
+
     def test_refuses_wrong_beta_before_capture(self):
         self.ax_mutations = [
             {
@@ -342,17 +445,28 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                     },
                 }
             },
+        ):
+            self.ax_mutations = [{}, mutation]
+            code, _, _, _, mocks, _ = self._run()
+            self.assertNotEqual(code, 0)
+            mocks[2].assert_called_once()
+
+    def test_refuses_one_microsecond_generation_drift_inside_same_millisecond(self):
+        self.ax_mutations = [
+            {},
             {
                 "target": {
                     **self.ax()["target"],
                     "process_generation": self.generation + 1,
                 }
             },
-        ):
-            self.ax_mutations = [{}, mutation]
-            code, _, _, _, mocks, _ = self._run()
-            self.assertNotEqual(code, 0)
-            mocks[2].assert_called_once()
+        ]
+
+        code, _, stderr, _, mocks, _ = self._run()
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("process or exact AX/CG window identity changed", stderr)
+        mocks[2].assert_called_once()
 
     def test_refuses_capture_receipt_window_mismatch(self):
         for change in (
