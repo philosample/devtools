@@ -2048,25 +2048,49 @@ func validateColdSaveEvidence(_ options: Options, source: URL, currentPin: [Stri
 }
 
 enum ColdQuitProcessState {
-    case running
+    case running(String)
+    case pending(String, pidAbsent: Bool)
+    case pendingLive(String)
     case exited
     case ambiguous(String)
 }
 
-func coldQuitProcessObservation(instanceTerminated: Bool,
-                                pidAbsent: Bool,
-                                pidPresent: Bool,
-                                instancePinMatches: Bool,
-                                liveProcessCount: Int) -> ColdQuitProcessState {
-    if instanceTerminated {
-        guard pidAbsent else { return .ambiguous("original PID absence is uncertain; inspect and do not retry") }
-        guard liveProcessCount == 0 else { return .ambiguous("another Live process remains; reopen stopped") }
-        return .exited
+func coldQuitProbeDiagnostic(instanceTerminated: Bool, pidProbeResult: Int32, pidProbeErrno: Int32,
+                             lookupPresent: Bool, lookupTerminated: Bool?, exactPinMatches: Bool,
+                             liveProcessCount: Int, soleWorkspacePIDMatches: Bool) -> String {
+    let lookupState = lookupTerminated.map { $0 ? "terminated" : "running" } ?? "unknown"
+    return "originalTerminated=\(instanceTerminated), killResult=\(pidProbeResult), errno=\(pidProbeErrno), " +
+        "appLookup=\(lookupPresent), lookupState=\(lookupState), exactPin=\(exactPinMatches), " +
+        "liveProcessCount=\(liveProcessCount), soleWorkspacePIDMatches=\(soleWorkspacePIDMatches)"
+}
+
+func coldQuitProcessObservation(instanceTerminated: Bool, pidProbeResult: Int32, pidProbeErrno: Int32,
+                                lookupPresent: Bool, lookupTerminated: Bool?, exactPinMatches: Bool,
+                                liveProcessCount: Int, soleWorkspacePIDMatches: Bool) -> ColdQuitProcessState {
+    let diagnostic = coldQuitProbeDiagnostic(instanceTerminated: instanceTerminated,
+                                             pidProbeResult: pidProbeResult,
+                                             pidProbeErrno: pidProbeErrno,
+                                             lookupPresent: lookupPresent,
+                                             lookupTerminated: lookupTerminated,
+                                             exactPinMatches: exactPinMatches,
+                                             liveProcessCount: liveProcessCount,
+                                             soleWorkspacePIDMatches: soleWorkspacePIDMatches)
+    if pidProbeResult == -1 && pidProbeErrno == ESRCH {
+        if instanceTerminated && !lookupPresent && liveProcessCount == 0 { return .exited }
+        if instanceTerminated && lookupPresent && lookupTerminated != nil && exactPinMatches &&
+            liveProcessCount == 1 && soleWorkspacePIDMatches {
+            return .pending(diagnostic, pidAbsent: true)
+        }
+        return .ambiguous("original PID absence or identity is uncertain; \(diagnostic); inspect and do not retry")
     }
-    guard pidPresent && !pidAbsent && instancePinMatches && liveProcessCount == 1 else {
-        return .ambiguous("original Live process identity changed during Quit observation; inspect and do not retry")
+    if pidProbeResult == 0 && lookupPresent && lookupTerminated != nil && exactPinMatches &&
+        liveProcessCount == 1 && soleWorkspacePIDMatches {
+        if instanceTerminated {
+            return lookupTerminated == false ? .pendingLive(diagnostic) : .pending(diagnostic, pidAbsent: false)
+        }
+        if lookupTerminated == false { return .running(diagnostic) }
     }
-    return .running
+    return .ambiguous("original PID probe or identity is uncertain; \(diagnostic); inspect and do not retry")
 }
 
 enum ColdQuitWindowState: Equatable {
@@ -2228,20 +2252,49 @@ func observeColdQuitUntilExit(deadline: TimeInterval,
                               windows: () throws -> ColdQuitWindowScan,
                               now: () -> TimeInterval,
                               wait: (TimeInterval) -> Void) throws -> ColdQuitObservationResult {
+    var lastPendingDetail: String?
+    var sawESRCH = false
+    func pendingSuffix() -> String {
+        lastPendingDetail.map { "; last pending probe: \($0)" } ?? ""
+    }
     while now() < deadline {
         switch processState() {
         case .exited:
             guard now() < deadline else {
-                throw LifecycleFailure(phase: phase, message: "Quit exit observation completed after deadline; inspect and do not retry")
+                throw LifecycleFailure(phase: phase, message: "Quit exit observation completed after deadline\(pendingSuffix()); inspect and do not retry")
             }
             return .exited
         case .ambiguous(let message):
             throw LifecycleFailure(phase: phase, message: message)
-        case .running:
+        case .pending(let diagnostic, let pidAbsent):
+            guard !sawESRCH || pidAbsent else {
+                throw LifecycleFailure(phase: phase,
+                                       message: "PID probe returned present after prior ESRCH; current probe: \(diagnostic)\(pendingSuffix()); inspect and do not retry")
+            }
+            lastPendingDetail = diagnostic
+            if pidAbsent { sawESRCH = true }
+            let remaining = deadline - now()
+            guard remaining > 0 else {
+                throw LifecycleFailure(phase: phase,
+                                       message: "Quit outcome unknown at observation deadline; last pending probe: \(diagnostic); inspect and do not retry")
+            }
+            wait(min(0.05, remaining))
+            continue
+        case .pendingLive(let diagnostic):
+            guard !sawESRCH else {
+                throw LifecycleFailure(phase: phase,
+                                       message: "PID probe returned present after prior ESRCH; current probe: \(diagnostic)\(pendingSuffix()); inspect and do not retry")
+            }
+            lastPendingDetail = diagnostic
+        case .running(let diagnostic):
+            guard !sawESRCH else {
+                throw LifecycleFailure(phase: phase,
+                                       message: "PID probe returned present after prior ESRCH; current probe: \(diagnostic)\(pendingSuffix()); inspect and do not retry")
+            }
             break
         }
         guard now() < deadline else {
-            throw LifecycleFailure(phase: phase, message: "Quit process observation completed after deadline; inspect and do not retry")
+            throw LifecycleFailure(phase: phase, message: "Quit process observation completed after deadline\(pendingSuffix()); inspect and do not retry")
         }
         let scan = try windows()
         var blockerSeen = false
@@ -2265,11 +2318,12 @@ func observeColdQuitUntilExit(deadline: TimeInterval,
         }
         let remaining = deadline - now()
         guard remaining > 0 else {
-            throw LifecycleFailure(phase: phase, message: "Quit outcome unknown at observation deadline; inspect and do not retry")
+            throw LifecycleFailure(phase: phase, message: "Quit outcome unknown at observation deadline\(pendingSuffix()); inspect and do not retry")
         }
         wait(min(0.05, remaining))
     }
-    throw LifecycleFailure(phase: phase, message: "Quit outcome unknown at observation deadline; inspect and do not retry")
+    throw LifecycleFailure(phase: phase,
+                           message: "Quit outcome unknown at observation deadline\(pendingSuffix()); inspect and do not retry")
 }
 
 func coldReopenEffectSequence<Receipt>(preQuit: () throws -> Void,
@@ -2342,19 +2396,21 @@ func runColdReopen(_ options: Options, process: NSRunningApplication, source: UR
             let current = NSRunningApplication(processIdentifier: options.pid)
             errno = 0
             let pidResult = kill(options.pid, 0)
-            let pidAbsent = pidResult == -1 && errno == ESRCH && current == nil
-            let pidPresent = pidResult == 0 && current != nil
+            let pidProbeErrno = errno
             let running = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == options.bundleID }
-            let instancePinMatches = !process.isTerminated && current?.isTerminated == false &&
+            let exactPinMatches = current?.processIdentifier == options.pid &&
                 current?.bundleIdentifier == options.bundleID && current?.bundleURL?.path == appPath &&
                 current?.executableURL?.path == pinnedExecutable &&
-                current?.launchDate.flatMap(processGenerationValue) == options.expectedGeneration &&
-                running.count == 1 && running.first?.processIdentifier == options.pid
+                current?.launchDate.flatMap(processGenerationValue) == options.expectedGeneration
+            let soleWorkspacePIDMatches = running.count == 1 && running.first?.processIdentifier == options.pid
             return coldQuitProcessObservation(instanceTerminated: process.isTerminated,
-                                              pidAbsent: pidAbsent,
-                                              pidPresent: pidPresent,
-                                              instancePinMatches: instancePinMatches,
-                                              liveProcessCount: running.count)
+                                              pidProbeResult: pidResult,
+                                              pidProbeErrno: pidProbeErrno,
+                                              lookupPresent: current != nil,
+                                              lookupTerminated: current?.isTerminated,
+                                              exactPinMatches: exactPinMatches,
+                                              liveProcessCount: running.count,
+                                              soleWorkspacePIDMatches: soleWorkspacePIDMatches)
         }, windows: {
             let listState = coldQuitAttributeState(appElement, kAXWindowsAttribute as String)
             let currentWindows: [AXUIElement]
