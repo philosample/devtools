@@ -1861,6 +1861,168 @@ for (failure, expected) in cases { if try run(failure) != expected { fatalError(
         sys.platform == "darwin" and shutil.which("swiftc"),
         "offline Swift driver requires macOS Swift",
     )
+    def test_swift_bounded_cold_quit_observer_is_injectable(self):
+        swift = Path(lifecycle.__file__).with_suffix(".swift").read_text()
+
+        def extract(signature):
+            begin = swift.index(signature)
+            brace = swift.index("{", begin)
+            depth, cursor = 0, brace
+            while cursor < len(swift):
+                if swift[cursor] == "{":
+                    depth += 1
+                elif swift[cursor] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return swift[begin : cursor + 1]
+                cursor += 1
+            raise AssertionError(f"unterminated Swift helper {signature}")
+
+        snippets = "\n".join(
+            extract(signature)
+            for signature in (
+                "struct LifecycleFailure",
+                "enum ColdQuitProcessState",
+                "func coldQuitProcessObservation",
+                "enum ColdQuitWindowState",
+                "struct ColdQuitWindowScan",
+                "enum ColdQuitAttributeState",
+                "enum ColdQuitObservationResult",
+                "func isRetryableColdQuitAXError",
+                "func coldQuitWindowState(role:",
+                "func coldQuitDialogSubroleIsBlocking",
+                "func observeColdQuitWindow",
+                "func scanColdQuitWindows<",
+                "func observeColdQuitUntilExit",
+                "func coldReopenEffectSequence<Receipt>",
+            )
+        )
+        driver = (
+            """import ApplicationServices
+import Foundation
+var phase = "offline-quit-observer"
+"""
+            + snippets
+            + """
+func observe(
+  _ processes: [ColdQuitProcessState],
+  _ scans: [[ColdQuitWindowState]],
+  deadline: Double = 0.15,
+  scanDelay: Double = 0
+) throws -> (ColdQuitObservationResult, Int, Int, Double) {
+  var clock = 0.0
+  var processIndex = 0
+  var scanIndex = 0
+  let result = try observeColdQuitUntilExit(deadline: deadline, processState: {
+    let state = processIndex < processes.count ? processes[processIndex] : .running
+    processIndex += 1
+    if case .exited = state, scanDelay > 0 { clock += scanDelay }
+    return state
+  }, windows: {
+    let states = scanIndex < scans.count ? scans[scanIndex] : []
+    scanIndex += 1
+    clock += scanDelay
+    return ColdQuitWindowScan(states: states, complete: true)
+  }, now: { clock }, wait: { clock += $0 })
+  return (result, processIndex, scanIndex, clock)
+}
+func mustFail(_ body: () throws -> Void, _ fragment: String) throws {
+  do { try body(); fatalError("observer unexpectedly succeeded") }
+  catch let failure as LifecycleFailure {
+    if !failure.message.contains(fragment) { fatalError("wrong failure: \\(failure.message)") }
+  }
+}
+for scan in [
+  [ColdQuitWindowState.blocker, .failed("cannot read later window")],
+  [.transient(.cannotComplete), .blocker],
+  [.failed("cannot read first window"), .blocker]
+] {
+  let (result, polls, scans, _) = try observe([.running], [scan])
+  if result != .blockerObserved || polls != 1 || scans != 1 { fatalError("known blocker lost in mixed scan") }
+}
+if !isRetryableColdQuitAXError(.cannotComplete) || !isRetryableColdQuitAXError(.invalidUIElement) || isRetryableColdQuitAXError(.attributeUnsupported) || isRetryableColdQuitAXError(.apiDisabled) { fatalError("retryable AX error classification mismatch") }
+if !coldQuitDialogSubroleIsBlocking("AXDialog") || !coldQuitDialogSubroleIsBlocking("AXSheet") || !coldQuitDialogSubroleIsBlocking("AXAlert") || !coldQuitDialogSubroleIsBlocking("AXSystemDialog") || coldQuitDialogSubroleIsBlocking("AXStandardWindow") || coldQuitDialogSubroleIsBlocking(nil) { fatalError("dialog subrole classification mismatch") }
+func value(_ value: CFTypeRef) -> ColdQuitAttributeState { .value(value) }
+let normalRole=value("AXWindow" as CFString), none=ColdQuitAttributeState.noValue
+let alert=coldQuitWindowState(role:value("AXAlert" as CFString),identifier:.failed("other read"),modal:none,subrole:none)
+if alert != .blocker { fatalError("AXAlert role did not dominate read failure") }
+let modalPrompt=coldQuitWindowState(role:normalRole,identifier:none,modal:value(kCFBooleanTrue),subrole:none)
+let subrolePrompt=coldQuitWindowState(role:normalRole,identifier:none,modal:none,subrole:value("AXSystemDialog" as CFString))
+if modalPrompt != .blocker || subrolePrompt != .blocker { fatalError("modal or system-dialog subrole was not blocked") }
+if coldQuitWindowState(role:normalRole,identifier:value(NSNumber(value:1)),modal:none,subrole:none) != .failed("AXIdentifier is not a string") || coldQuitWindowState(role:normalRole,identifier:none,modal:value(NSNumber(value:1)),subrole:none) != .failed("AXModal state is not boolean") || coldQuitWindowState(role:normalRole,identifier:none,modal:none,subrole:value(NSNumber(value:1))) != .failed("AXSubrole is not a string") || coldQuitWindowState(role:none,identifier:none,modal:none,subrole:none) != .failed("AXRole has no value") { fatalError("malformed or missing AX attribute was not rejected") }
+if coldQuitWindowState(role:value("AXOther" as CFString),identifier:none,modal:none,subrole:none) != .failed("unrecognized AXRole: AXOther") { fatalError("unknown role was accepted") }
+if coldQuitWindowState(role:normalRole,identifier:.transient(.cannotComplete),modal:none,subrole:none) != .transient(.cannotComplete) { fatalError("typed transient attribute was not preserved") }
+var reads: [String] = []
+let promptRead = observeColdQuitWindow(deadline:1,now:{0},read:{ name in reads.append(name); return name == (kAXRoleAttribute as String) ? value("AXAlert" as CFString) : .failed("must not read sibling") })
+if promptRead != .blocker || reads != [kAXRoleAttribute as String] { fatalError("known alert did not stop attribute reads immediately") }
+if case .exited = coldQuitProcessObservation(instanceTerminated:true,pidAbsent:true,pidPresent:false,instancePinMatches:false,liveProcessCount:0) {} else { fatalError("positive exact process exit was not recognized") }
+if case .ambiguous = coldQuitProcessObservation(instanceTerminated:true,pidAbsent:false,pidPresent:false,instancePinMatches:false,liveProcessCount:1) {} else { fatalError("reused PID was accepted as exit") }
+if case .ambiguous = coldQuitProcessObservation(instanceTerminated:true,pidAbsent:true,pidPresent:false,instancePinMatches:false,liveProcessCount:1) {} else { fatalError("competing process was accepted as exit") }
+if case .running = coldQuitProcessObservation(instanceTerminated:false,pidAbsent:false,pidPresent:true,instancePinMatches:true,liveProcessCount:1) {} else { fatalError("unchanged pinned process was not retained") }
+if case .ambiguous = coldQuitProcessObservation(instanceTerminated:false,pidAbsent:false,pidPresent:false,instancePinMatches:true,liveProcessCount:1) {} else { fatalError("unconfirmed PID presence was accepted") }
+if case .ambiguous = coldQuitProcessObservation(instanceTerminated:false,pidAbsent:false,pidPresent:true,instancePinMatches:false,liveProcessCount:1) {} else { fatalError("changed process pin was accepted") }
+let (transientExit, transientPolls, transientScans, _) = try observe([.running, .exited], [[.transient(.cannotComplete)]])
+if transientExit != .exited || transientPolls != 2 || transientScans != 1 { fatalError("transient observation did not re-poll to confirmed exit") }
+let (emptyExit, emptyPolls, emptyScans, _) = try observe([.running, .exited], [[]])
+if emptyExit != .exited || emptyPolls != 2 || emptyScans != 1 { fatalError("empty window list was treated as process exit") }
+try mustFail({ _ = try observe([.ambiguous("changed PID/process pin")], []) }, "changed PID/process pin")
+try mustFail({ _ = try observe([.running], [[.failed("unsupported AX role")]]) }, "unsupported AX role")
+try mustFail({ _ = try observe([.running], [[]], deadline: 0.1) }, "deadline")
+try mustFail({ _ = try observe([.exited], [], deadline: 0.1, scanDelay: 0.11) }, "after deadline")
+let (lateBlocker, _, _, _) = try observe([.running], [[.clear, .blocker]], deadline: 0.1, scanDelay: 0.11)
+if lateBlocker != .blockerObserved { fatalError("late blocker was lost to elapsed deadline") }
+var scanClock = 0.0
+let boundedScan = scanColdQuitWindows([0, 1, 2], deadline: 0.1, now: { scanClock }, inspect: { item in
+  if item == 0 { scanClock = 0.11; return .clear }
+  return .blocker
+})
+if boundedScan.complete || boundedScan.states.count != 1 { fatalError("window scan continued after deadline") }
+var scanWithLateBlockerClock = 0.0
+let lateRead = scanColdQuitWindows([0], deadline: 0.1, now: { scanWithLateBlockerClock }, inspect: { _ in
+  scanWithLateBlockerClock = 0.11
+  return .blocker
+})
+if lateRead.complete || lateRead.states.first != .blocker { fatalError("slow blocking read was discarded") }
+var sequenceEvents: [String] = []
+func sequence(_ processState: ColdQuitProcessState, _ scan: [ColdQuitWindowState], pinsStable: Bool) throws -> [String] {
+  sequenceEvents = []
+  _ = try coldReopenEffectSequence(preQuit:{sequenceEvents.append("preQuit")},quit:{sequenceEvents.append("quit")},verifyExit:{
+    sequenceEvents.append("verifyExit")
+    let result = try observe([processState],[scan])
+    if result.0 != .exited { throw LifecycleFailure(phase:phase,message:"blocker stopped observer") }
+    sequenceEvents.append("pinChecks")
+    if !pinsStable { throw LifecycleFailure(phase:phase,message:"Set or app pins changed") }
+  },open:{sequenceEvents.append("open"); return "opened"},verifyOpen:{_ in sequenceEvents.append("verifyOpen")})
+  return sequenceEvents
+}
+try mustFail({ _ = try sequence(.running,[.blocker],pinsStable:true) },"blocker stopped observer")
+if sequenceEvents.contains("open") { fatalError("blocker allowed Open") }
+try mustFail({ _ = try sequence(.ambiguous("changed process"),[],pinsStable:true) },"changed process")
+if sequenceEvents.contains("open") { fatalError("ambiguous exit allowed Open") }
+try mustFail({ _ = try sequence(.exited,[],pinsStable:false) },"Set or app pins changed")
+if sequenceEvents.contains("open") { fatalError("changed Set/app pin allowed Open") }
+if try sequence(.exited,[],pinsStable:true) != ["preQuit","quit","verifyExit","pinChecks","open","verifyOpen"] { fatalError("successful cold sequence did not dispatch each boundary once") }
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "cold-quit-observer.swift"
+            binary = Path(directory) / "cold-quit-observer"
+            source.write_text(driver)
+            subprocess.run(
+                ["swiftc", str(source), "-o", str(binary)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            subprocess.run(
+                [str(binary)], check=True, capture_output=True, text=True, timeout=10
+            )
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which("swiftc"),
+        "offline Swift driver requires macOS Swift",
+    )
     def test_swift_save_evidence_and_typed_ax_reader_are_injectable_offline(self):
         swift = Path(lifecycle.__file__).with_suffix(".swift").read_text()
 
