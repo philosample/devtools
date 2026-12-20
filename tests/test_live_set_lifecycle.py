@@ -2047,6 +2047,13 @@ if try sequence(.exited,[],pinsStable:true) != ["preQuit","quit","verifyExit","p
                 "func coldEditedState(error:",
                 "func coldEditedAllowsQuit",
                 "func strictReceiptInteger",
+                "func strictReceiptBoolean",
+                "func validReceiptSHA256",
+                "func exactReceiptKeys",
+                "func canonicalGenerationText",
+                "func validateJointSaveCapture",
+                "func validateJointRawEdited",
+                "func validateJointSaveProvenance",
                 "func validateColdSaveEvidence",
             )
         )
@@ -2059,8 +2066,9 @@ struct LifecycleFailure: Error { let phase: String; let message: String }
 var phase = "offline-test"
 func require(_ condition: @autoclosure () -> Bool, _ message: String) throws { if !condition() { throw LifecycleFailure(phase: phase, message: message) } }
 func processGenerationValue(_ date: Date) -> Int64? { Int64((date.timeIntervalSince1970 * 1_000_000).rounded(.towardZero)) }
-func readPinnedJSONReceipt(_ path: String, expectedSHA256: String) throws -> [String: Any] {
+func readPinnedJSONReceipt(_ path: String, expectedSHA256: String, expectedBytes: Int? = nil) throws -> [String: Any] {
  let data = try Data(contentsOf: URL(fileURLWithPath:path)); let digest = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+ try require(data.count > 0 && data.count <= 65536 && (expectedBytes == nil || expectedBytes == data.count), "receipt size mismatch")
  try require(digest == expectedSHA256, "digest mismatch")
  return try JSONSerialization.jsonObject(with:data) as! [String:Any]
 }
@@ -2079,12 +2087,16 @@ if !coldEditedAllowsQuit(clean,verifiedSave:false) || !coldEditedAllowsQuit(clea
 do { _ = try coldEditedState(error:.cannotComplete,value:nil); fatalError("AX error was accepted") } catch is LifecycleFailure { }
 let f=ISO8601DateFormatter(); f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
 let date=f.date(from:"2026-12-19T16:51:12.829Z")!
-let expected:Int64=1797699072829422
-if processGenerationValue(date)! / 1000 != expected / 1000 { fatalError("millisecond intent generation comparison mismatch") }
+let defaultExpected:Int64=1797699072829422
+if processGenerationValue(date)! / 1000 != defaultExpected / 1000 { fatalError("millisecond intent generation comparison mismatch") }
 let o=CommandLine.arguments
-let opts=Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97733,expectedGeneration:expected)
-let current:[String:Any] = ["sha256":o[5],"bytes":67820]
-let expectRejected = o.count > 7 && o[7] == "reject"
+let joint = o.count > 7 && o[7] == "joint"
+let expected = joint ? Int64(o[8])! : defaultExpected
+let pid = joint ? Int32(o[9])! : Int32(97733)
+let bytes = joint ? Int64(o[10])! : Int64(67820)
+let opts=Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:!o.contains("no-attestation"),pid:pid,expectedGeneration:expected)
+let current:[String:Any] = ["sha256":o[5],"bytes":bytes]
+let expectRejected = o.contains("reject")
 do {
   if try validateColdSaveEvidence(opts,source:URL(fileURLWithPath:o[6]),currentPin:current) != true { fatalError("valid paired Save evidence rejected") }
   if expectRejected { fatalError("invalid Save evidence accepted") }
@@ -2096,9 +2108,9 @@ func rejects(_ candidate: Options, _ pin: [String:Any]) throws {
   do { _ = try validateColdSaveEvidence(candidate,source:URL(fileURLWithPath:o[6]),currentPin:pin); fatalError("invalid Save evidence accepted") }
   catch is LifecycleFailure { }
 }
-try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97734,expectedGeneration:expected),current)
-try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:97733,expectedGeneration:expected + 1000),current)
-try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:false,pid:97733,expectedGeneration:expected),current)
+try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:pid + 1,expectedGeneration:expected),current)
+try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:true,pid:pid,expectedGeneration:expected + 1000),current)
+try rejects(Options(coldSaveIntent:o[1],coldSaveIntentSHA256:o[2],coldSaveResult:o[3],coldSaveResultSHA256:o[4],confirmNoEditsSinceSave:false,pid:pid,expectedGeneration:expected),current)
 try rejects(opts,["sha256":String(repeating:"0",count:64),"bytes":67820])
 """
         )
@@ -2228,6 +2240,299 @@ try rejects(opts,["sha256":String(repeating:"0",count:64),"bytes":67820])
             result_path.write_bytes(result_bytes)
             forged_pair = run_pair(expect_rejected=True)
             self.assertIn("normal Save evidence format mismatch", forged_pair.stdout)
+
+            joint_root = root / "joint"
+            capture = joint_root / "capture"
+            joint_root.mkdir()
+            capture.mkdir()
+            joint_source = str(joint_root / "Row7.als")
+            joint_generation = 1797742214808619
+            joint_generation_text = "2026-12-20T04:50:14.809Z"
+            joint_before = "3" * 64
+            joint_after = "9" * 64
+            stage_sha = "f" * 64
+            ax_payload = b'{"synthetic":"capture member only"}'
+            ax_after = capture / "ax-after.json"
+            ax_after.write_bytes(ax_payload)
+            transport = {
+                "action": "inspect",
+                "actions": {},
+                "clock_id": "devtools.macos.dispatch-time.uptime-ns/v1",
+                "format": "codex-devtools-live-transport-receipt-v1",
+                "guarded_action_eligible": True,
+                "manual_inspection_required": False,
+                "phase": "complete",
+                "read_only": True,
+                "set_url": Path(joint_source).as_uri(),
+                "set_window_title": "Markov Row7 Disconnected",
+                "status": "observed",
+                "target": {
+                    "bundle_identifier": "com.ableton.live",
+                    "pid": 51733,
+                    "process_name": "Live",
+                },
+                "transport": {
+                    "arrangement_record": 0,
+                    "link": 0,
+                    "play": 0,
+                    "session_record": 0,
+                },
+            }
+            transport_path = capture / "transport-after.json"
+            transport_bytes = json.dumps(transport, separators=(",", ":")).encode()
+            transport_path.write_bytes(transport_bytes)
+            transport_sha = hashlib.sha256(transport_bytes).hexdigest()
+            manifest = {
+                "format": "codex-devtools-live-document-capture-v1",
+                "status": "captured",
+                "read_only": True,
+                "pid": 51733,
+                "process_generation": joint_generation,
+                "launch_date": joint_generation_text,
+                "set_path": joint_source,
+                "set_sha256": joint_before,
+                "bundle_path": "/Applications/Ableton Live 12 Beta.app",
+                "executable_path": "/Applications/Ableton Live 12 Beta.app/Contents/MacOS/Live",
+                "window_id": 7386,
+                "window_title": "Markov Row7 Disconnected",
+                "focus_comparison": {
+                    "selected_window": {
+                        "index": 1,
+                        "title": "Markov Row7 Disconnected",
+                    },
+                    "app_focused_window": {
+                        "state": "present",
+                        "relation_to_selected_window": "equal",
+                    },
+                    "focused_ui_element_ax_window": {
+                        "state": "present",
+                        "relation_to_selected_window": "equal",
+                    },
+                },
+                "after_observation_interval": {
+                    "ax_end_utc": "2026-12-20T10:39:20.078096+00:00",
+                },
+                "members": {
+                    "ax-after.json": {
+                        "bytes": len(ax_payload),
+                        "path": "ax-after.json",
+                        "sha256": hashlib.sha256(ax_payload).hexdigest(),
+                    },
+                    "transport-after.json": {
+                        "bytes": len(transport_bytes),
+                        "path": "transport-after.json",
+                        "sha256": transport_sha,
+                    },
+                },
+            }
+            manifest_path = capture / "manifest.json"
+            manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode()
+            manifest_path.write_bytes(manifest_bytes)
+            raw_path = joint_root / "save-raw-ax-edited.json"
+            raw_pre = {
+                "attribute": "kAXEditedAttribute",
+                "ax_error": -25205,
+                "ax_error_name": "kAXErrorAttributeUnsupported",
+                "boolean_value": None,
+                "bundle_id": "com.ableton.live",
+                "cf_type_id": None,
+                "format": "row7-raw-ax-edited/v1",
+                "frontmost_pid": 51733,
+                "generation_microseconds": joint_generation,
+                "pid": 51733,
+                "recorded_at_utc": "2026-12-20T10:39:50.402Z",
+                "set_path": joint_source,
+                "set_sha256": joint_before,
+                "set_url": Path(joint_source).as_uri(),
+                "status": "observed",
+            }
+            raw_bytes = json.dumps(raw_pre, separators=(",", ":")).encode()
+            raw_path.write_bytes(raw_bytes)
+            raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+            joint_intent = {
+                "action": "one standard Command-S to the exact active focused Row7 Set; no Save As, reload, or close",
+                "ax_sha256": manifest["members"]["ax-after.json"]["sha256"],
+                "backup_path": str(joint_root / "unused-backup.als"),
+                "backup_sha256": joint_before,
+                "format": "row7-single-normal-save/v1",
+                "generation": joint_generation_text,
+                "generation_microseconds": joint_generation,
+                "main_capture_manifest_path": str(manifest_path),
+                "main_capture_manifest_sha256": hashlib.sha256(
+                    manifest_bytes
+                ).hexdigest(),
+                "no_edits_since_save_attestation": "not applicable before dispatch; no host actions after this dispatch are authorized pending review",
+                "pid": 51733,
+                "raw_ax_edited_path": str(raw_path),
+                "raw_ax_edited_sha256": raw_sha,
+                "set_path": joint_source,
+                "set_sha256_before": joint_before,
+                "stage_path": str(joint_root / "unused-stage.amxd"),
+                "stage_sha256": stage_sha,
+                "status": "dispatching_no_retry_if_uncertain",
+                "transport_sha256": transport_sha,
+            }
+            joint_intent_path = joint_root / "save-intent.json"
+            joint_result_path = joint_root / "save-result.json"
+
+            def write_joint_pair(result_format="row7-single-normal-save/v1"):
+                intent_blob = json.dumps(joint_intent, separators=(",", ":")).encode()
+                joint_intent_path.write_bytes(intent_blob)
+                intent_digest = hashlib.sha256(intent_blob).hexdigest()
+                joint_result = {
+                    "backup_path": joint_intent["backup_path"],
+                    "backup_sha256": joint_before,
+                    "bytes_after": 95047,
+                    "format": result_format,
+                    "hash_changed": True,
+                    "intent_sha256": intent_digest,
+                    "interpretation": "one guarded Command-S was posted to the exact active Set; this records dispatch, not completed Save; compare the saved archive and do not retry",
+                    "post_dispatch_windows": [
+                        {
+                            "modal": False,
+                            "role": "AXWindow",
+                            "subrole": "AXDialog",
+                            "title": "Window",
+                        },
+                        {
+                            "modal": False,
+                            "role": "AXWindow",
+                            "subrole": "AXStandardWindow",
+                            "title": "Markov Row7 Disconnected",
+                        },
+                    ],
+                    "post_save_raw_ax_edited": {
+                        "attribute": "kAXEditedAttribute",
+                        "ax_error": -25205,
+                        "ax_error_name": "kAXErrorAttributeUnsupported",
+                        "boolean_value": None,
+                        "cf_type_id": None,
+                        "format": "row7-raw-ax-edited-post-save/v1",
+                        "generation_microseconds": joint_generation,
+                        "pid": 51733,
+                        "recorded_at_utc": "2026-12-20T10:39:51.453Z",
+                        "set_path": joint_source,
+                        "set_sha256": joint_after,
+                        "set_url": Path(joint_source).as_uri(),
+                        "status": "observed_after_dispatch",
+                    },
+                    "pre_save_raw_ax_edited_path": str(raw_path),
+                    "pre_save_raw_ax_edited_sha256": raw_sha,
+                    "recorded_at_utc": "2026-12-20T10:39:51.460Z",
+                    "set_path": joint_source,
+                    "set_sha256_after": joint_after,
+                    "set_sha256_before": joint_before,
+                    "stage_path": joint_intent["stage_path"],
+                    "stage_sha256": stage_sha,
+                    "status": "command_dispatched",
+                }
+                result_blob = json.dumps(joint_result, separators=(",", ":")).encode()
+                joint_result_path.write_bytes(result_blob)
+                return hashlib.sha256(intent_blob).hexdigest(), hashlib.sha256(
+                    result_blob
+                ).hexdigest()
+
+            def invoke_joint(
+                intent_digest, result_digest, current_hash=joint_after, *flags
+            ):
+                return subprocess.run(
+                    [
+                        str(binary),
+                        str(joint_intent_path),
+                        intent_digest,
+                        str(joint_result_path),
+                        result_digest,
+                        current_hash,
+                        joint_source,
+                        "joint",
+                        str(joint_generation),
+                        "51733",
+                        "95047",
+                        *flags,
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+
+            joint_intent_digest, joint_result_digest = write_joint_pair()
+            valid_joint = invoke_joint(joint_intent_digest, joint_result_digest)
+            self.assertEqual(valid_joint.returncode, 0, valid_joint.stderr)
+            mixed_intent_digest, mixed_result_digest = write_joint_pair(
+                "tr41-row7-normal-save-once/v1"
+            )
+            mixed_joint = invoke_joint(
+                mixed_intent_digest, mixed_result_digest, joint_after, "reject"
+            )
+            self.assertEqual(mixed_joint.returncode, 0)
+            self.assertIn("normal Save evidence format mismatch", mixed_joint.stdout)
+            current_intent_bytes = joint_intent_path.read_bytes()
+            current_intent_sha = hashlib.sha256(current_intent_bytes).hexdigest()
+            legacy_shaped_result = {
+                "backup_path": joint_intent["backup_path"],
+                "backup_sha256": joint_before,
+                "bytes_after": 95047,
+                "format": "row7-single-normal-save/v1",
+                "hash_changed": True,
+                "intent_sha256": current_intent_sha,
+                "interpretation": "one guarded Command-S was posted to the exact active Set; archive changes or unchanged bytes require offline content comparison; do not retry",
+                "recorded_at_utc": "2026-12-20T10:39:51.460Z",
+                "set_path": joint_source,
+                "set_sha256_after": joint_after,
+                "set_sha256_before": joint_before,
+                "status": "command_dispatched",
+            }
+            hybrid_bytes = json.dumps(
+                legacy_shaped_result, separators=(",", ":")
+            ).encode()
+            joint_result_path.write_bytes(hybrid_bytes)
+            same_label_hybrid = invoke_joint(
+                current_intent_sha,
+                hashlib.sha256(hybrid_bytes).hexdigest(),
+                joint_after,
+                "reject",
+            )
+            self.assertEqual(same_label_hybrid.returncode, 0)
+            self.assertIn(
+                "joint normal Save evidence schema mismatch", same_label_hybrid.stdout
+            )
+            joint_intent["generation_microseconds"] += 1
+            drift_intent, drift_result = write_joint_pair()
+            drifted_generation = invoke_joint(
+                drift_intent, drift_result, joint_after, "reject"
+            )
+            self.assertEqual(drifted_generation.returncode, 0)
+            self.assertIn(
+                "exact process generation mismatch", drifted_generation.stdout
+            )
+            joint_intent["generation_microseconds"] -= 1
+            valid_intent_digest, valid_result_digest = write_joint_pair()
+            stale_current = invoke_joint(
+                valid_intent_digest, valid_result_digest, "8" * 64, "reject"
+            )
+            self.assertEqual(stale_current.returncode, 0)
+            self.assertIn("current Set bytes/hash", stale_current.stdout)
+            no_attestation = invoke_joint(
+                valid_intent_digest,
+                valid_result_digest,
+                joint_after,
+                "no-attestation",
+                "reject",
+            )
+            self.assertEqual(no_attestation.returncode, 0)
+            self.assertIn(
+                "explicit no-edits-since-save operator attestation required",
+                no_attestation.stdout,
+            )
+            raw_path.write_text(
+                json.dumps({**raw_pre, "set_sha256": "0" * 64}, separators=(",", ":"))
+            )
+            raw_drift = invoke_joint(
+                valid_intent_digest, valid_result_digest, joint_after, "reject"
+            )
+            self.assertEqual(raw_drift.returncode, 0)
+            self.assertIn("digest mismatch", raw_drift.stdout)
 
 
 if __name__ == "__main__":
