@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import plistlib
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -46,7 +47,9 @@ def _valid_bounds(value: object) -> dict[str, float]:
     return result
 
 
-def _metadata(snapshot: dict[str, Any], *, pid: int) -> dict[str, Any]:
+def _metadata(
+    snapshot: dict[str, Any], *, pid: int, require_frontmost: bool = True
+) -> dict[str, Any]:
     target = snapshot.get("target")
     if not isinstance(target, dict):
         raise TypeError("AX process identity is missing")
@@ -55,7 +58,7 @@ def _metadata(snapshot: dict[str, Any], *, pid: int) -> dict[str, Any]:
         or target.get("bundle_path") != str(BETA_APP)
         or target.get("executable_path") != str(BETA_EXEC)
         or target.get("pid") != pid
-        or target.get("frontmost") is not True
+        or (require_frontmost and target.get("frontmost") is not True)
     ):
         raise ValueError("exact foreground Live Beta identity did not verify")
     generation = target.get("process_generation")
@@ -299,4 +302,442 @@ def capture(pid: int, set_file: Path, output: Path) -> dict[str, Any]:
     }
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     _write_exclusive(destination, "manifest.json", encoded)
+    return manifest
+
+
+def _strict_snapshot(
+    snapshot: object,
+    *,
+    pid: int,
+    title: str | None,
+    started: datetime,
+    finished: datetime,
+    complete: bool,
+) -> dict[str, Any]:
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("format") != "codex-devtools-ax-snapshot-v1"
+        or snapshot.get("status") != "observed"
+        or snapshot.get("read_only") is not True
+    ):
+        raise ValueError("editor observation returned an unexpected AX snapshot")
+    target = snapshot.get("target")
+    bounds = snapshot.get("bounds")
+    if (
+        not isinstance(target, dict)
+        or target.get("pid") != pid
+        or target.get("bundle_identifier") != _BUNDLE_ID
+    ):
+        raise ValueError("editor observation AX process identity mismatch")
+    if (
+        not isinstance(bounds, dict)
+        or bounds.get("windows_truncated") is not False
+        or bounds.get("truncated") is not False
+        or bounds.get("children_unverified") is not False
+    ):
+        raise ValueError("editor observation AX tree is truncated or unverified")
+    if title is not None and bounds.get("window_title_filter") != title:
+        raise ValueError("editor observation exact title filter mismatch")
+    if title is None and bounds.get("window_title_filter") is not None:
+        raise ValueError("editor observation broad AX inventory was filtered")
+    observed = _utc_datetime(
+        snapshot.get("observed_at_utc"), field="AX observation timestamp"
+    )
+    if (observed - started).total_seconds() < -_TIMESTAMP_TOLERANCE_SECONDS or (
+        observed - finished
+    ).total_seconds() > _TIMESTAMP_TOLERANCE_SECONDS:
+        raise ValueError(
+            "editor observation AX timestamp falls outside its call interval"
+        )
+    windows = snapshot.get("windows")
+    trees = snapshot.get("trees")
+    if not isinstance(windows, list) or not isinstance(trees, list):
+        raise TypeError("editor observation windows or AX trees are missing")
+    if (
+        bounds.get("windows_observed") != len(windows)
+        or type(bounds.get("window_count")) is not int
+        or bounds.get("window_count") < len(windows)
+        or (complete and bounds.get("window_count") != len(windows))
+        or (complete and len(trees) != len(windows))
+    ):
+        raise ValueError("editor observation AX window/tree coverage is incomplete")
+    if title is not None and len(trees) != 1:
+        raise ValueError(
+            "exact-title AX observation must contain one complete window tree"
+        )
+    if complete and bounds.get("windows_truncated") is not False:
+        raise ValueError("editor observation AX window inventory is truncated")
+    tree_indices: set[int] = set()
+    for tree in trees:
+        if not isinstance(tree, dict):
+            raise TypeError("editor observation AX tree is malformed")
+        window_index = tree.get("window_index")
+        elements = tree.get("elements")
+        if type(window_index) is not int or not 0 <= window_index < len(windows):
+            raise ValueError("editor observation AX tree has an invalid window index")
+        if window_index in tree_indices:
+            raise ValueError("editor observation AX tree window index is duplicated")
+        tree_indices.add(window_index)
+        if not isinstance(elements, list) or not elements:
+            raise TypeError("editor observation AX tree is malformed")
+        seen: set[int] = set()
+        for position, element in enumerate(elements):
+            if not isinstance(element, dict):
+                raise TypeError("editor observation AX element is malformed")
+            index, depth, role = (
+                element.get("index"),
+                element.get("depth"),
+                element.get("role"),
+            )
+            if (
+                type(index) is not int
+                or type(depth) is not int
+                or index in seen
+                or depth < 0
+                or not isinstance(role, str)
+                or not role
+                or role == "AXUnknown"
+                or element.get("identity") in (None, "")
+            ):
+                raise ValueError(
+                    "editor observation AX element identity or role is unknown"
+                )
+            seen.add(index)
+            if position == 0 and (
+                depth != 0 or "parent_index" in element or role != "AXWindow"
+            ):
+                raise ValueError(
+                    "editor observation AX tree root does not match its window"
+                )
+            if role in {"AXSheet", "AXDialog", "AXSystemDialog"} or element.get(
+                "subrole"
+            ) in {
+                "AXDialog",
+                "AXSystemDialog",
+            }:
+                raise ValueError("editor observation refuses a modal sheet or dialog")
+        record = windows[window_index]
+        root = elements[0]
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("identity"), str)
+            or record.get("identity") != root.get("identity")
+            or record.get("title") != root.get("title")
+            or (title is not None and record.get("title") != title)
+        ):
+            raise ValueError(
+                "editor observation AX tree root does not match its window record"
+            )
+    return snapshot
+
+
+def _snapshot_call(
+    pid: int,
+    title: str | None,
+    *,
+    metadata: bool,
+    complete: bool,
+    expected_live_beta_generation: int,
+):
+    started = datetime.now(UTC)
+    result = ax_snapshot.snapshot(
+        pid,
+        window_title=title,
+        max_elements=2048,
+        max_depth=32,
+        capture_metadata=metadata,
+        expected_live_beta_generation=expected_live_beta_generation,
+    )
+    finished = datetime.now(UTC)
+    return _strict_snapshot(
+        result,
+        pid=pid,
+        title=title,
+        started=started,
+        finished=finished,
+        complete=complete,
+    )
+
+
+def _same_window(left: object, right: object) -> bool:
+    return (
+        isinstance(left, dict)
+        and isinstance(right, dict)
+        and all(
+            left.get(key) == right.get(key)
+            for key in ("index", "identity", "title", "document")
+        )
+    )
+
+
+def _window_document(record: dict[str, Any], *, label: str) -> str:
+    truncated = record.get("truncated_attributes", [])
+    errors = record.get("attribute_errors", {})
+    if (
+        "document" in truncated
+        or (isinstance(errors, dict) and "document" in errors)
+        or "document_error" in record
+    ):
+        raise ValueError(f"{label} AXDocument is truncated or unreadable")
+    document = record.get("document")
+    if not isinstance(document, str) or not document:
+        raise ValueError(f"{label} AXDocument is missing or unreadable")
+    return document
+
+
+def _launch_milliseconds(value: datetime) -> int:
+    delta = value - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta.days * 86_400_000 + delta.seconds * 1_000 + delta.microseconds // 1_000
+
+
+def _editor_sample(
+    pid: int, set_path: Path, editor_title: str, expected_generation: int
+) -> dict[str, Any]:
+    # The filtered editor observation verifies exact Beta process identity before
+    # any broad AX inventory is requested. Filtered Set/editor records are then
+    # compared with the complete inventory to bind independent AXDocument reads.
+    editor_ax = _snapshot_call(
+        pid,
+        editor_title,
+        metadata=True,
+        complete=False,
+        expected_live_beta_generation=expected_generation,
+    )
+    metadata = _metadata(editor_ax, pid=pid, require_frontmost=False)
+    if metadata["generation"] != expected_generation:
+        raise ValueError("exact Live process generation differs from expected pin")
+    launch_date = _utc_datetime(
+        editor_ax["target"].get("launch_date"), field="process launch identity"
+    )
+    if abs(_launch_milliseconds(launch_date) - expected_generation // 1_000) > 1:
+        raise ValueError(
+            "Live process launch date differs from expected generation at AX precision"
+        )
+    set_ax = _snapshot_call(
+        pid,
+        set_path.stem,
+        metadata=False,
+        complete=False,
+        expected_live_beta_generation=expected_generation,
+    )
+    app_ax = _snapshot_call(
+        pid,
+        None,
+        metadata=False,
+        complete=True,
+        expected_live_beta_generation=expected_generation,
+    )
+    for sample in (set_ax, app_ax):
+        if (
+            sample["target"].get("pid") != pid
+            or sample["target"].get("bundle_identifier") != _BUNDLE_ID
+        ):
+            raise ValueError("Live process identity changed between AX samples")
+        sample_launch = _utc_datetime(
+            sample["target"].get("launch_date"), field="process launch identity"
+        )
+        if sample_launch != launch_date:
+            raise ValueError(
+                "Live process launch generation changed between AX samples"
+            )
+    set_url = set_path.as_uri()
+    app_windows = app_ax["windows"]
+    set_filtered = [
+        item
+        for item in set_ax["windows"]
+        if isinstance(item, dict) and item.get("title") == set_path.stem
+    ]
+    set_matches = [
+        item
+        for item in app_windows
+        if isinstance(item, dict) and item.get("title") == set_path.stem
+    ]
+    if len(set_filtered) != 1 or len(set_matches) != 1:
+        raise ValueError("exact saved Set title matched zero or multiple windows")
+    if (
+        not _same_window(set_filtered[0], set_matches[0])
+        or _window_document(set_filtered[0], label="filtered saved Set") != set_url
+        or _window_document(set_matches[0], label="app-wide saved Set") != set_url
+    ):
+        raise ValueError("filtered and app-wide saved Set AX identity/document differ")
+    editor_filtered = [
+        item
+        for item in editor_ax["windows"]
+        if isinstance(item, dict) and item.get("title") == editor_title
+    ]
+    editor_matches = [
+        item
+        for item in app_windows
+        if isinstance(item, dict) and item.get("title") == editor_title
+    ]
+    if len(editor_filtered) != 1 or len(editor_matches) != 1:
+        raise ValueError("exact editor title matched zero or multiple AX windows")
+    if not _same_window(editor_filtered[0], editor_matches[0]):
+        raise ValueError("filtered and app-wide editor AX identity/document differ")
+    editor_document = _window_document(editor_filtered[0], label="editor")
+    if _window_document(editor_matches[0], label="app-wide editor") != editor_document:
+        raise ValueError("filtered and app-wide editor AXDocument differs")
+    selected_trees = editor_ax["trees"]
+    if len(selected_trees) != 1:
+        raise ValueError("exact editor AX tree is missing or ambiguous")
+    selected_elements = selected_trees[0].get("elements")
+    if not isinstance(selected_elements, list) or not selected_elements:
+        raise ValueError("exact editor AX tree is empty")
+    return {
+        "app_ax": app_ax,
+        "editor_ax": editor_ax,
+        "set_ax": set_ax,
+        "set_window_identity": set_matches[0]["identity"],
+        "editor_window_identity": editor_matches[0]["identity"],
+        "editor_document": editor_document,
+        "metadata": metadata,
+        "launch_date": launch_date.isoformat(timespec="microseconds").replace(
+            "+00:00", "Z"
+        ),
+    }
+
+
+def _live_build() -> tuple[str, str]:
+    path = BETA_APP / "Contents" / "Info.plist"
+    try:
+        with path.open("rb") as stream:
+            info = plistlib.load(stream)
+    except (OSError, plistlib.InvalidFileException) as error:
+        raise ValueError(
+            "exact Live Beta bundle build metadata is unavailable"
+        ) from error
+    version, build = info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")
+    if (
+        not isinstance(version, str)
+        or not version
+        or not isinstance(build, str)
+        or not build
+    ):
+        raise ValueError("exact Live Beta bundle version/build is unavailable")
+    return version, build
+
+
+def capture_editor(
+    pid: int,
+    set_file: Path,
+    editor_title: str,
+    output: Path,
+    *,
+    expected_generation: int,
+    expected_set_sha256: str,
+    expected_live_version: str,
+    expected_live_build: str,
+) -> dict[str, Any]:
+    if (
+        not editor_title
+        or editor_title == set_file.stem
+        or len(editor_title.encode("utf-8")) > 256
+    ):
+        raise ValueError(
+            "editor title must be a distinct exact title of at most 256 UTF-8 bytes"
+        )
+    if type(expected_generation) is not int or expected_generation <= 0:
+        raise ValueError("expected process generation must be a positive integer")
+    if (
+        not isinstance(expected_set_sha256, str)
+        or len(expected_set_sha256) != 64
+        or any(c not in "0123456789abcdef" for c in expected_set_sha256)
+    ):
+        raise ValueError("expected Set SHA-256 must be lowercase hexadecimal")
+    if not expected_live_version or not expected_live_build:
+        raise ValueError("expected Live version and build are required")
+    live_version, live_build = _live_build()
+    if (live_version, live_build) != (expected_live_version, expected_live_build):
+        raise ValueError("exact Live Beta version/build differs from expected pin")
+    requested_set = set_file.expanduser()
+    if not requested_set.is_absolute():
+        raise ValueError("--set must be an absolute path")
+    set_path = requested_set.resolve(strict=True)
+    if not set_path.is_file() or set_path.suffix.lower() != ".als":
+        raise ValueError("--set must name an existing .als file")
+    destination = output.expanduser().absolute()
+    if (
+        destination.exists()
+        or destination.is_symlink()
+        or not destination.parent.is_dir()
+    ):
+        raise ValueError("--out must be a new directory under an existing parent")
+    set_before = set_path.read_bytes()
+    if _sha256(set_before) != expected_set_sha256:
+        raise ValueError("saved Set bytes differ from expected pin")
+    started = time.monotonic_ns()
+    ax_start = datetime.now(UTC)
+    before = _editor_sample(pid, set_path, editor_title, expected_generation)
+    if before["metadata"]["generation"] != expected_generation:
+        raise ValueError("exact Live process generation differs from expected pin")
+    after = _editor_sample(pid, set_path, editor_title, expected_generation)
+    set_after = set_path.read_bytes()
+    if _sha256(set_after) != expected_set_sha256 or set_after != set_before:
+        raise ValueError(
+            "saved Set changed or no longer matches expected pin during editor capture"
+        )
+    for key in (
+        "set_window_identity",
+        "editor_window_identity",
+        "editor_document",
+        "launch_date",
+        "metadata",
+    ):
+        if before[key] != after[key]:
+            raise ValueError(
+                "process or exact Set/editor window identity changed during capture"
+            )
+    if after["metadata"]["generation"] != expected_generation:
+        raise ValueError("exact Live process generation changed during editor capture")
+    if _live_build() != (expected_live_version, expected_live_build):
+        raise ValueError("exact Live Beta version/build changed during editor capture")
+    if (datetime.now(UTC) - ax_start).total_seconds() > _MAX_OBSERVATION_SECONDS or (
+        time.monotonic_ns() - started
+    ) > _MAX_OBSERVATION_SECONDS * 1e9:
+        raise ValueError("editor observation exceeded its bounded freshness interval")
+    destination.mkdir(mode=0o700)
+    members: dict[str, dict[str, Any]] = {}
+    for name, value in (
+        ("app-ax-before.json", before["app_ax"]),
+        ("set-ax-before.json", before["set_ax"]),
+        ("editor-ax-before.json", before["editor_ax"]),
+        ("app-ax-after.json", after["app_ax"]),
+        ("set-ax-after.json", after["set_ax"]),
+        ("editor-ax-after.json", after["editor_ax"]),
+    ):
+        members[name] = _write_exclusive(
+            destination,
+            name,
+            (json.dumps(value, indent=2, sort_keys=True) + "\n").encode(),
+        )
+    manifest = {
+        "format": "codex-devtools-live-editor-observation-v1",
+        "status": "observed",
+        "read_only": True,
+        "pid": pid,
+        "bundle_path": str(BETA_APP),
+        "executable_path": str(BETA_EXEC),
+        "process_generation": expected_generation,
+        "live_version": live_version,
+        "live_build": live_build,
+        "set_path": str(set_path),
+        "set_sha256": expected_set_sha256,
+        "set_ax_window_identity": before["set_window_identity"],
+        "editor_title": editor_title,
+        "editor_ax_window_identity": before["editor_window_identity"],
+        "editor_window_id": before["metadata"]["window_id"],
+        "editor_window_bounds_points": before["metadata"]["bounds"],
+        "visibility": "visible layer-0 CG window observed",
+        "occlusion": "not assessed",
+        "track_association": "not observed or inferred",
+        "members": members,
+        "elapsed_ms": (time.monotonic_ns() - started) / 1e6,
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    manifest_path = destination / "manifest.json"
+    descriptor = os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(manifest_bytes)
+        stream.flush()
+        os.fsync(stream.fileno())
     return manifest

@@ -302,6 +302,14 @@ def build_parser() -> argparse.ArgumentParser:
     doc_capture.add_argument("--pid", required=True, type=int)
     doc_capture.add_argument("--set", required=True, type=Path)
     doc_capture.add_argument("--out", required=True, type=Path)
+    doc_capture.add_argument(
+        "--editor-title",
+        help="also observe one exact visible editor window without activating or acting",
+    )
+    doc_capture.add_argument("--expected-generation", type=int)
+    doc_capture.add_argument("--expected-set-sha256")
+    doc_capture.add_argument("--expected-live-version")
+    doc_capture.add_argument("--expected-live-build")
     mapper = ax_sub.add_parser(
         "live-mapper",
         help="resolve the named first-device mapper checkbox; --execute presses it once",
@@ -957,9 +965,34 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.group == "ax" and args.action == "live-document-capture":
-            from .live_document_capture import capture
+            from .live_document_capture import capture, capture_editor
 
-            _json_out(capture(args.pid, args.set, args.out))
+            editor_pins = (
+                args.expected_generation,
+                args.expected_set_sha256,
+                args.expected_live_version,
+                args.expected_live_build,
+            )
+            if args.editor_title is None:
+                if any(value is not None for value in editor_pins):
+                    raise ValueError("editor pins require --editor-title")
+                result = capture(args.pid, args.set, args.out)
+            else:
+                if any(value is None for value in editor_pins):
+                    raise ValueError(
+                        "--editor-title requires expected generation, Set SHA-256, Live version and build"
+                    )
+                result = capture_editor(
+                    args.pid,
+                    args.set,
+                    args.editor_title,
+                    args.out,
+                    expected_generation=args.expected_generation,
+                    expected_set_sha256=args.expected_set_sha256,
+                    expected_live_version=args.expected_live_version,
+                    expected_live_build=args.expected_live_build,
+                )
+            _json_out(result)
             return 0
         if args.group == "ax" and args.action == "live-mapper":
             from .live_mapper_gesture import launch_mapper, verify_set_file

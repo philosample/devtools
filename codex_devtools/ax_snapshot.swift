@@ -4,6 +4,8 @@ import AppKit
 import Foundation
 
 let maximumWindows = 64
+let expectedBetaBundlePath = "/Applications/Ableton Live 12 Beta.app"
+let expectedBetaExecutablePath = "/Applications/Ableton Live 12 Beta.app/Contents/MacOS/Live"
 
 struct Options {
     var pid: pid_t = 0
@@ -11,6 +13,7 @@ struct Options {
     var maxDepth = 10
     var windowTitle: String?
     var captureMetadata = false
+    var expectedLiveBetaGeneration: Int64?
 }
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
@@ -44,6 +47,9 @@ func parseOptions() -> Options {
         case "--window-title":
             guard !value.isEmpty, value.utf8.count <= 256 else { fail("window title must contain 1 to 256 UTF-8 bytes") }
             options.windowTitle = value
+        case "--expected-live-beta-generation":
+            guard let parsed = Int64(value), parsed > 0 else { fail("expected Live Beta process generation must be positive") }
+            options.expectedLiveBetaGeneration = parsed
         default:
             fail("unknown option: \(key)")
         }
@@ -51,6 +57,26 @@ func parseOptions() -> Options {
     }
     guard options.pid > 0 else { fail("--pid is required") }
     return options
+}
+
+func processGeneration(_ app: NSRunningApplication) -> Int64? {
+    guard let launchDate = app.launchDate else { return nil }
+    return Int64((launchDate.timeIntervalSince1970 * 1_000_000).rounded(.towardZero))
+}
+
+func matchesExpectedLiveBeta(_ app: NSRunningApplication, pid: pid_t, generation: Int64) -> Bool {
+    app.processIdentifier == pid
+        && app.bundleIdentifier == "com.ableton.live"
+        && app.bundleURL?.standardizedFileURL.path == expectedBetaBundlePath
+        && app.executableURL?.standardizedFileURL.path == expectedBetaExecutablePath
+        && processGeneration(app) == generation
+}
+
+func requireExpectedLiveBeta(_ pid: pid_t, generation: Int64) {
+    guard let app = NSRunningApplication(processIdentifier: pid),
+          matchesExpectedLiveBeta(app, pid: pid, generation: generation) else {
+        fail("PID is not the pinned Ableton Live 12 Beta process generation")
+    }
 }
 
 func axValue(_ element: AXUIElement, _ attribute: String) -> (Any?, Int32?) {
@@ -368,11 +394,19 @@ func insertUniqueElement<Element>(
 
 func main() {
     let options = parseOptions()
+    if let generation = options.expectedLiveBetaGeneration {
+        requireExpectedLiveBeta(options.pid, generation: generation)
+    }
     guard AXIsProcessTrusted() else {
         fail("Accessibility is not trusted for this process; no permission prompt was requested")
     }
     guard let app = NSRunningApplication(processIdentifier: options.pid) else {
         fail("no running application found for PID \(options.pid)")
+    }
+    if let generation = options.expectedLiveBetaGeneration {
+        guard matchesExpectedLiveBeta(app, pid: options.pid, generation: generation) else {
+            fail("PID is not the pinned Ableton Live 12 Beta process generation")
+        }
     }
 
     let appElement = AXUIElementCreateApplication(options.pid)
@@ -519,6 +553,9 @@ func main() {
               dimensions.width.isFinite, dimensions.height.isFinite,
               dimensions.width > 0, dimensions.height > 0 else {
             fail("exact AX window frame is invalid")
+        }
+        if let generation = options.expectedLiveBetaGeneration {
+            requireExpectedLiveBeta(options.pid, generation: generation)
         }
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             fail("could not read visible CG window inventory")
