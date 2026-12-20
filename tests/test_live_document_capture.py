@@ -9,6 +9,7 @@ import json
 import struct
 import tempfile
 import unittest
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,12 +31,33 @@ SET_HASH = hashlib.sha256(b"saved set bytes").hexdigest()
 
 
 def _png(width: int = 2, height: int = 2) -> bytes:
-    header = bytearray(24)
-    header[:8] = b"\x89PNG\r\n\x1a\n"
-    header[12:16] = b"IHDR"
-    header[16:20] = struct.pack(">I", width)
-    header[20:24] = struct.pack(">I", height)
-    return bytes(header)
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    image = b"".join(b"\0" + b"\0\0\0\xff" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(image))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _png_bad_idat() -> bytes:
+    data = bytearray(_png())
+    start = data.index(b"IDAT")
+    length = int.from_bytes(data[start - 4 : start], "big")
+    payload_start = start + 4
+    data[payload_start] ^= 0xFF
+    crc = zlib.crc32(data[start : payload_start + length]) & 0xFFFFFFFF
+    data[payload_start + length : payload_start + length + 4] = struct.pack(">I", crc)
+    return bytes(data)
 
 
 class LiveDocumentCaptureCliTests(unittest.TestCase):
@@ -236,9 +258,9 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                 "pixel_width": 2,
                 "pixel_height": 2,
             }
-            receipt.update(self.capture_mutation)
             if self.change_set_during_capture:
                 self.set_path.write_bytes(b"changed during capture")
+            receipt.update(self.capture_mutation)
             return receipt
 
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1012,10 +1034,13 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
         launch_drift=False,
         editor_launch_drift=False,
         post_capture_drift=False,
+        post_capture_window_drift=False,
+        post_capture_id_drift=False,
         post_capture_document_drift=False,
         document_truncated=False,
         missing_editor=False,
         variant="row-menu",
+        editor_png=False,
     ):
         samples = self._editor_snapshots(
             set_document=set_document,
@@ -1110,6 +1135,14 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                 )
                 editor_tree["elements"][0]["identity"] = "AX:EDITOR:changed"
             if (
+                post_capture_window_drift
+                and calls > 3
+                and kwargs.get("capture_metadata")
+            ):
+                result["target"]["window_bounds"]["width"] = 641.0
+            if post_capture_id_drift and calls > 3 and kwargs.get("capture_metadata"):
+                result["target"]["window_id"] = 9999
+            if (
                 post_capture_document_drift
                 and calls > 3
                 and title in {None, "[Markov Transition Editor]"}
@@ -1118,8 +1151,9 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
             return result
 
         def capture_side_effect(pid, title, output):
+            self.assertEqual(calls, 3, "PNG must be captured between AX samples")
             output.write_bytes(self.payload)
-            return {
+            receipt = {
                 "format": "codex-devtools-window-capture-v1",
                 "status": "captured",
                 "read_only": True,
@@ -1135,7 +1169,10 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                 "png_bytes": len(self.payload),
                 "pixel_width": 2,
                 "pixel_height": 2,
+                "screen_recording_permission": "preflighted_without_prompt",
             }
+            receipt.update(self.capture_mutation)
+            return receipt
 
         stdout, stderr = io.StringIO(), io.StringIO()
         with (
@@ -1176,6 +1213,8 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                 "--expected-live-build",
                 "12345",
             ]
+            if editor_png:
+                args.append("--editor-png")
             code = main(args)
         return code, stdout.getvalue(), stderr.getvalue(), ax_mock, capture_mock, calls
 
@@ -1204,6 +1243,9 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                 self.assertEqual(
                     manifest["track_association"], "not observed or inferred"
                 )
+                self.assertNotIn("editor_png", manifest)
+                self.assertNotIn("editor_png_receipt", manifest)
+                self.assertNotIn("editor_png_member", manifest)
                 self.assertEqual(calls, 6)
                 self.assertEqual(ax_mock.call_count, 6)
                 self.assertEqual(
@@ -1249,6 +1291,154 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(payload).hexdigest(), pin["sha256"])
         self.assertEqual(persisted_variants, ["Row", "State"])
         self.assertEqual(persisted_bounds[0], persisted_bounds[1])
+
+    def test_editor_png_is_bracketed_and_receipt_matches_both_exact_samples(self):
+        self.output = self.root / "editor-png"
+        code, stdout, stderr, ax_mock, capture_mock, calls = self._run_editor(
+            editor_png=True
+        )
+        self.assertEqual((code, stderr), (0, ""))
+        manifest = json.loads(stdout)
+        self.assertEqual(calls, 6)
+        self.assertEqual(ax_mock.call_count, 6)
+        capture_mock.assert_called_once()
+        self.assertEqual(
+            capture_mock.call_args.args[0:2], (PID, "[Markov Transition Editor]")
+        )
+        self.assertEqual(
+            manifest["editor_png"], "captured between matching AX observations"
+        )
+        self.assertTrue(
+            manifest["editor_png_receipt"]["output"].endswith("/editor-window.png")
+        )
+        self.assertNotEqual(
+            manifest["editor_png_receipt"]["output"],
+            str(self.output / "editor-window.png"),
+        )
+        self.assertEqual(manifest["editor_png_member"]["path"], "editor-window.png")
+        self.assertEqual(
+            [
+                item
+                for item in self.output.iterdir()
+                if item.name == "editor-window.png"
+            ],
+            [self.output / "editor-window.png"],
+        )
+        self.assertEqual((self.output / "editor-window.png").read_bytes(), self.payload)
+
+    def test_editor_png_refuses_swapped_target_identity_and_invalid_payloads(self):
+        expected_target = {
+            "pid": PID,
+            "owner_name": "Live",
+            "window_id": 8766,
+            "title": "[Markov Transition Editor]",
+            "bounds": {
+                "x": 25.0,
+                "y": 44.0,
+                "width": 1120.0,
+                "height": 648.0,
+            },
+        }
+        cases = (
+            (
+                {"target": {**expected_target, "owner_name": "Other"}},
+                self.payload,
+                "target differs",
+            ),
+            (
+                {"target": {**expected_target, "pid": PID + 1}},
+                self.payload,
+                "target differs",
+            ),
+            (
+                {"target": {**expected_target, "title": "Wrong Editor"}},
+                self.payload,
+                "target differs",
+            ),
+            (
+                {"target": {**expected_target, "window_id": 9999}},
+                self.payload,
+                "target differs",
+            ),
+            (
+                {
+                    "target": {
+                        **expected_target,
+                        "bounds": {**expected_target["bounds"], "width": 1119.0},
+                    }
+                },
+                self.payload,
+                "target differs",
+            ),
+            ({}, b"not png", "invalid size"),
+            ({}, self.payload[:-4], "truncated chunk"),
+            ({}, _png_bad_idat(), "compressed image data is invalid"),
+        )
+        for index, (receipt_change, payload, diagnostic) in enumerate(cases):
+            with self.subTest(index=index):
+                self.output = self.root / f"editor-png-refusal-{index}"
+                self.capture_mutation = receipt_change
+                self.payload = payload
+                code, _, stderr, _, capture_mock, _ = self._run_editor(editor_png=True)
+                self.assertNotEqual(code, 0)
+                self.assertIn(diagnostic, stderr)
+                capture_mock.assert_called_once()
+                self.assertFalse(self.output.exists())
+        self.capture_mutation = {}
+        self.payload = _png()
+
+    def test_editor_png_refuses_post_capture_window_drift_and_bad_receipt_pins(self):
+        self.output = self.root / "editor-png-post-window-drift"
+        code, _, stderr, _, capture_mock, _ = self._run_editor(
+            editor_png=True, post_capture_window_drift=True
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("identity changed during capture", stderr)
+        capture_mock.assert_called_once()
+        self.assertFalse(self.output.exists())
+        self.output = self.root / "editor-png-post-id-drift"
+        code, _, stderr, _, capture_mock, _ = self._run_editor(
+            editor_png=True, post_capture_id_drift=True
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("identity changed during capture", stderr)
+        capture_mock.assert_called_once()
+        self.assertFalse(self.output.exists())
+        for index, change in enumerate(
+            (
+                {"output": "/tmp/other.png"},
+                {"png_sha256": "0" * 64},
+                {"png_bytes": True},
+                {"pixel_width": True},
+            )
+        ):
+            with self.subTest(index=index):
+                self.output = self.root / f"editor-png-bad-receipt-{index}"
+                self.capture_mutation = change
+                code, _, _, _, capture_mock, _ = self._run_editor(editor_png=True)
+                self.assertNotEqual(code, 0)
+                capture_mock.assert_called_once()
+                self.assertFalse(self.output.exists())
+        self.capture_mutation = {}
+
+    def test_editor_png_flag_requires_editor_mode(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = main(
+                [
+                    "ax",
+                    "live-document-capture",
+                    "--pid",
+                    str(PID),
+                    "--set",
+                    str(self.set_path),
+                    "--out",
+                    str(self.output),
+                    "--editor-png",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("requires --editor-title", stderr.getvalue())
 
     def test_editor_mode_refuses_document_ambiguity_modal_and_generation_drift(self):
         for index, (kwargs, error) in enumerate(
