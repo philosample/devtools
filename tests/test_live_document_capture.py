@@ -9,7 +9,7 @@ import json
 import struct
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -453,6 +453,530 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
         ax_provider.assert_not_called()
         transport_provider.assert_not_called()
         capture_provider.assert_not_called()
+
+    def _editor_snapshots(
+        self,
+        *,
+        set_document=None,
+        editor_count=1,
+        modal=False,
+        generation=None,
+        stale=False,
+        unverified=False,
+        incomplete=False,
+        filtered_identity=None,
+        launch_drift=False,
+        editor_launch_drift=False,
+        document_truncated=False,
+        variant="row-menu",
+    ):
+        generation = self.generation if generation is None else generation
+        windows = [
+            {
+                "index": 0,
+                "title": "[Markov Transition Editor]",
+                "identity": "AX:EDITOR",
+                "document": "file:///archive/Markov%20Transition%20Editor.maxpat",
+            },
+            {
+                "index": 1,
+                "title": TITLE,
+                "identity": "AX:SET",
+                "document": self.set_path.as_uri(),
+            },
+        ]
+        windows.extend(
+            {
+                "index": index + 2,
+                "title": "[Markov Transition Editor]",
+                "identity": f"AX:EDITOR:{index}",
+            }
+            for index in range(max(0, editor_count - 1))
+        )
+        editor_elements = [
+            {
+                "index": 0,
+                "depth": 0,
+                "identity": "AX:EDITOR",
+                "role": "AXWindow",
+                "title": windows[0]["title"],
+            },
+            {
+                "index": 1,
+                "depth": 1,
+                "identity": f"AX:MENU:{variant}",
+                "role": "AXMenuItem",
+                "title": variant,
+            },
+        ]
+        set_elements = [
+            {
+                "index": 2,
+                "depth": 0,
+                "identity": "AX:SET",
+                "role": "AXWindow",
+                "title": TITLE,
+            }
+        ]
+        if modal:
+            editor_elements.append(
+                {
+                    "index": 3,
+                    "depth": 1,
+                    "identity": "modal",
+                    "role": "AXWindow",
+                    "subrole": "AXSystemDialog",
+                }
+            )
+
+        def snapshot(filter_title, tree_indices):
+            value = self.ax()
+            value["observed_at_utc"] = (
+                datetime.now(UTC)
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
+            )
+            value["target"]["process_generation"] = generation
+            if launch_drift and filter_title is None:
+                value["target"]["launch_date"] = "2026-12-20T10:00:00.123456Z"
+            if editor_launch_drift and filter_title == "[Markov Transition Editor]":
+                value["target"]["launch_date"] = "2026-12-20T10:00:00.123456Z"
+            value["target"]["frontmost"] = False
+            value["target"]["window_id"] = 8766
+            value["target"]["window_bounds"] = {
+                "x": 25.0,
+                "y": 44.0,
+                "width": 1120.0,
+                "height": 648.0,
+            }
+            value["bounds"].update(
+                {
+                    "windows_observed": len(windows),
+                    "window_count": len(windows),
+                    "windows_truncated": False,
+                    "truncated": False,
+                    "children_unverified": unverified,
+                    "window_title_filter": filter_title,
+                }
+            )
+            if incomplete:
+                value["bounds"]["window_count"] += 1
+            records = [dict(item) for item in windows]
+            if filter_title == "[Markov Transition Editor]" and filtered_identity:
+                records[0]["identity"] = filtered_identity
+            if filter_title == "[Markov Transition Editor]" and document_truncated:
+                records[0]["truncated_attributes"] = ["document"]
+            if filter_title == TITLE and set_document:
+                records[1]["document"] = set_document
+            value["windows"] = records
+            elements = {0: editor_elements, 1: set_elements}
+            for index in range(2, len(windows)):
+                elements[index] = [
+                    {
+                        "index": index + 1,
+                        "depth": 0,
+                        "identity": windows[index]["identity"],
+                        "role": "AXWindow",
+                        "title": windows[index]["title"],
+                    }
+                ]
+            value["trees"] = [
+                {"window_index": index, "elements": elements[index]}
+                for index in tree_indices
+            ]
+            return value
+
+        return {
+            "editor": snapshot("[Markov Transition Editor]", [0]),
+            "set": snapshot(TITLE, [1]),
+            "app": snapshot(None, [0, 1]),
+        }
+
+    def _run_editor(
+        self,
+        *,
+        set_document=None,
+        editor_count=1,
+        modal=False,
+        generation=None,
+        stale=False,
+        unverified=False,
+        expected_set_sha=SET_HASH,
+        expected_live_build="12345",
+        incomplete=False,
+        filtered_identity=None,
+        launch_drift=False,
+        editor_launch_drift=False,
+        post_capture_drift=False,
+        post_capture_document_drift=False,
+        document_truncated=False,
+        missing_editor=False,
+        variant="row-menu",
+    ):
+        samples = self._editor_snapshots(
+            set_document=set_document,
+            editor_count=editor_count,
+            modal=modal,
+            generation=generation,
+            stale=stale,
+            unverified=unverified,
+            incomplete=incomplete,
+            filtered_identity=filtered_identity,
+            launch_drift=launch_drift,
+            editor_launch_drift=editor_launch_drift,
+            document_truncated=document_truncated,
+            variant=variant,
+        )
+        calls = 0
+
+        def ax_side_effect(pid, **kwargs):
+            nonlocal calls
+            calls += 1
+            title = kwargs.get("window_title")
+            if missing_editor and title == "[Markov Transition Editor]":
+                raise ValueError("exact window title matched zero windows")
+            sample = samples[
+                "app" if title is None else "set" if title == TITLE else "editor"
+            ]
+            if title is None:
+                sample["trees"] = [
+                    {
+                        "window_index": index,
+                        "elements": [
+                            {
+                                "index": index * 2,
+                                "depth": 0,
+                                "identity": samples["app"]["windows"][index][
+                                    "identity"
+                                ],
+                                "role": "AXWindow",
+                                "title": samples["app"]["windows"][index]["title"],
+                            }
+                        ]
+                        if index >= 2
+                        else samples["app"]["trees"][index]["elements"],
+                    }
+                    for index in range(len(samples["app"]["windows"]))
+                ]
+            result = json.loads(json.dumps(sample))
+            if not kwargs.get("capture_metadata", False):
+                for key in (
+                    "bundle_path",
+                    "executable_path",
+                    "process_generation",
+                    "frontmost",
+                    "window_id",
+                    "window_bounds",
+                ):
+                    result["target"].pop(key, None)
+            elif title is None:
+                self.fail("metadata capture must use an exact editor title")
+            if title is not None:
+                selected = next(
+                    index
+                    for index, window in enumerate(result["windows"])
+                    if window.get("title") == title
+                )
+                for index, window in enumerate(result["windows"]):
+                    if index != selected:
+                        window.pop("document", None)
+            result["observed_at_utc"] = (
+                datetime.now(UTC)
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
+            )
+            if stale:
+                result["observed_at_utc"] = (
+                    (datetime.now(UTC) - timedelta(seconds=2))
+                    .isoformat(timespec="microseconds")
+                    .replace("+00:00", "Z")
+                )
+            if (
+                post_capture_drift
+                and calls > 3
+                and title
+                in {
+                    None,
+                    "[Markov Transition Editor]",
+                }
+            ):
+                result["windows"][0]["identity"] = "AX:EDITOR:changed"
+                editor_tree = next(
+                    tree for tree in result["trees"] if tree["window_index"] == 0
+                )
+                editor_tree["elements"][0]["identity"] = "AX:EDITOR:changed"
+            if (
+                post_capture_document_drift
+                and calls > 3
+                and title in {None, "[Markov Transition Editor]"}
+            ):
+                result["windows"][0]["document"] = "file:///archive/Changed.maxpat"
+            return result
+
+        def capture_side_effect(pid, title, output):
+            output.write_bytes(self.payload)
+            return {
+                "format": "codex-devtools-window-capture-v1",
+                "status": "captured",
+                "read_only": True,
+                "target": {
+                    "pid": PID,
+                    "owner_name": "Live",
+                    "window_id": 8766,
+                    "title": "[Markov Transition Editor]",
+                    "bounds": {"x": 25.0, "y": 44.0, "width": 1120.0, "height": 648.0},
+                },
+                "output": str(output.resolve()),
+                "png_sha256": hashlib.sha256(self.payload).hexdigest(),
+                "png_bytes": len(self.payload),
+                "pixel_width": 2,
+                "pixel_height": 2,
+            }
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch(
+                "codex_devtools.ax_snapshot.snapshot",
+                autospec=True,
+                side_effect=ax_side_effect,
+            ) as ax_mock,
+            patch(
+                "codex_devtools.live_document_capture.capture_window",
+                autospec=True,
+                side_effect=capture_side_effect,
+            ) as capture_mock,
+            patch(
+                "codex_devtools.live_document_capture._live_build",
+                return_value=("12.4.25b4", expected_live_build),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            args = [
+                "ax",
+                "live-document-capture",
+                "--pid",
+                str(PID),
+                "--set",
+                str(self.set_path),
+                "--out",
+                str(self.output),
+                "--editor-title",
+                "[Markov Transition Editor]",
+                "--expected-generation",
+                str(self.generation),
+                "--expected-set-sha256",
+                expected_set_sha,
+                "--expected-live-version",
+                "12.4.25b4",
+                "--expected-live-build",
+                "12345",
+            ]
+            code = main(args)
+        return code, stdout.getvalue(), stderr.getvalue(), ax_mock, capture_mock, calls
+
+    def test_editor_mode_supports_both_archived_markov_observation_callers(self):
+        persisted_variants = []
+        persisted_bounds = []
+        for caller in (
+            "markov-open-row-menu-once.swift",
+            "markov-open-state-menu-once.swift",
+        ):
+            with self.subTest(caller=caller):
+                self.output = self.root / caller.replace(".swift", "-observation")
+                variant = "Row" if "row-menu" in caller else "State"
+                code, stdout, _, ax_mock, capture_mock, calls = self._run_editor(
+                    variant=variant
+                )
+                self.assertEqual(code, 0)
+                manifest = json.loads(stdout)
+                self.assertEqual(
+                    manifest["format"], "codex-devtools-live-editor-observation-v1"
+                )
+                self.assertTrue(manifest["read_only"])
+                self.assertEqual(manifest["editor_title"], "[Markov Transition Editor]")
+                self.assertEqual(manifest["set_sha256"], SET_HASH)
+                self.assertEqual(manifest["occlusion"], "not assessed")
+                self.assertEqual(
+                    manifest["track_association"], "not observed or inferred"
+                )
+                self.assertEqual(calls, 6)
+                self.assertEqual(ax_mock.call_count, 6)
+                self.assertEqual(
+                    [
+                        call.kwargs["expected_live_beta_generation"]
+                        for call in ax_mock.call_args_list
+                    ],
+                    [self.generation] * 6,
+                )
+                self.assertEqual(
+                    [
+                        call.kwargs["capture_metadata"]
+                        for call in ax_mock.call_args_list
+                    ],
+                    [True, False, False, True, False, False],
+                )
+                capture_mock.assert_not_called()
+                persisted_manifest = json.loads(
+                    (self.output / "manifest.json").read_text()
+                )
+                self.assertEqual(persisted_manifest, manifest)
+                before = json.loads((self.output / "editor-ax-before.json").read_text())
+                after = json.loads((self.output / "editor-ax-after.json").read_text())
+                before_record = next(
+                    item
+                    for item in before["windows"]
+                    if item.get("title") == manifest["editor_title"]
+                )
+                after_record = next(
+                    item
+                    for item in after["windows"]
+                    if item.get("title") == manifest["editor_title"]
+                )
+                self.assertEqual(before_record["document"], after_record["document"])
+                self.assertEqual(
+                    before_record["document"],
+                    "file:///archive/Markov%20Transition%20Editor.maxpat",
+                )
+                persisted_variants.append(after["trees"][0]["elements"][1]["title"])
+                persisted_bounds.append(manifest["editor_window_bounds_points"])
+                for filename, pin in manifest["members"].items():
+                    payload = (self.output / filename).read_bytes()
+                    self.assertEqual(hashlib.sha256(payload).hexdigest(), pin["sha256"])
+        self.assertEqual(persisted_variants, ["Row", "State"])
+        self.assertEqual(persisted_bounds[0], persisted_bounds[1])
+
+    def test_editor_mode_refuses_document_ambiguity_modal_and_generation_drift(self):
+        for index, (kwargs, error) in enumerate(
+            (
+                ({"set_document": "file:///wrong.als"}, "AX identity/document differ"),
+                ({"editor_count": 2}, "multiple AX windows"),
+                ({"missing_editor": True}, "matched zero windows"),
+                ({"modal": True}, "modal"),
+                ({"generation": self.generation + 1000}, "generation"),
+                ({"stale": True}, "timestamp falls outside"),
+                ({"launch_drift": True}, "launch generation changed"),
+                (
+                    {"editor_launch_drift": True},
+                    "launch date differs from expected generation",
+                ),
+                ({"post_capture_drift": True}, "identity changed during capture"),
+                (
+                    {"post_capture_document_drift": True},
+                    "identity changed during capture",
+                ),
+                ({"unverified": True}, "truncated or unverified"),
+                ({"document_truncated": True}, "truncated or unreadable"),
+                ({"incomplete": True}, "coverage is incomplete"),
+                ({"filtered_identity": "AX:DRIFT"}, "root does not match"),
+                ({"expected_set_sha": "0" * 64}, "expected pin"),
+                ({"expected_live_build": "wrong"}, "version/build"),
+            )
+        ):
+            with self.subTest(error=error):
+                self.output = self.root / f"refusal-{index}"
+                code, _, stderr, _, capture_mock, _ = self._run_editor(**kwargs)
+                self.assertNotEqual(code, 0)
+                self.assertIn(error, stderr)
+                capture_mock.assert_not_called()
+
+    def test_editor_cli_pins_beta_before_ax_and_refuses_before_later_capture(self):
+        self.output = self.root / "pinned-preflight-refusal"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        process_boundary = Mock(
+            return_value=SimpleNamespace(
+                returncode=2,
+                stdout="",
+                stderr="PID is not the pinned Ableton Live 12 Beta process generation\n",
+            )
+        )
+        with (
+            patch("codex_devtools.ax_snapshot.platform.system", return_value="Darwin"),
+            patch("codex_devtools.ax_snapshot.subprocess.run", process_boundary),
+            patch(
+                "codex_devtools.live_document_capture._live_build",
+                return_value=("12.4.25b4", "12345"),
+            ),
+            patch(
+                "codex_devtools.live_document_capture.capture_window", autospec=True
+            ) as capture_mock,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "ax",
+                    "live-document-capture",
+                    "--pid",
+                    str(PID),
+                    "--set",
+                    str(self.set_path),
+                    "--out",
+                    str(self.output),
+                    "--editor-title",
+                    "[Markov Transition Editor]",
+                    "--expected-generation",
+                    str(self.generation),
+                    "--expected-set-sha256",
+                    SET_HASH,
+                    "--expected-live-version",
+                    "12.4.25b4",
+                    "--expected-live-build",
+                    "12345",
+                ]
+            )
+        self.assertNotEqual(code, 0)
+        self.assertIn(
+            "pinned Ableton Live 12 Beta process generation", stderr.getvalue()
+        )
+        process_boundary.assert_called_once()
+        command = process_boundary.call_args.args[0]
+        generation_flag = command.index("--expected-live-beta-generation")
+        self.assertEqual(command[generation_flag + 1], str(self.generation))
+        self.assertIn("--capture-metadata", command)
+        capture_mock.assert_not_called()
+
+        source = Path(__file__).parents[1] / "codex_devtools" / "ax_snapshot.swift"
+        main_body = source.read_text().split("func main() {", maxsplit=1)[1]
+        self.assertLess(
+            main_body.index(
+                "requireExpectedLiveBeta(options.pid, generation: generation)"
+            ),
+            main_body.index("AXIsProcessTrusted()"),
+        )
+        self.assertLess(
+            main_body.index("matchesExpectedLiveBeta(app, pid: options.pid"),
+            main_body.index("let appElement = AXUIElementCreateApplication"),
+        )
+        self.assertLess(
+            main_body.index(
+                "requireExpectedLiveBeta(options.pid, generation: generation)"
+            ),
+            main_body.index("CGWindowListCopyWindowInfo"),
+        )
+
+    def test_editor_mode_requires_all_pins_and_legacy_default_stays_unchanged(self):
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            patch("codex_devtools.cli._json_out"),
+            patch("codex_devtools.ax_snapshot.snapshot", autospec=True) as ax_provider,
+        ):
+            code = main(
+                [
+                    "ax",
+                    "live-document-capture",
+                    "--pid",
+                    str(PID),
+                    "--set",
+                    str(self.set_path),
+                    "--out",
+                    str(self.output),
+                    "--editor-title",
+                    "[Markov Transition Editor]",
+                ]
+            )
+        self.assertNotEqual(code, 0)
+        ax_provider.assert_not_called()
 
 
 if __name__ == "__main__":

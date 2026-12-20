@@ -183,3 +183,33 @@ The command accepts fresh, read-only observations only. It requires an absolute 
 In the manifest, `window_id` is the CoreGraphics window number matched to a visible layer-0 window by PID and title, with each AX-frame component differing by less than one screen point. `ax_window_identity` is the AX CFHash for the selected window. `window_bounds_points` is the AX frame in screen points checked against the PNG receipt bounds. These are sequential observations. They cannot establish uninterrupted identity or state between samples.
 
 This is observational evidence. It does not establish device placement, selection, editor association, visual content, occlusion, authorization to act, or host/runtime behavior. A matching screenshot hash only pins the captured bytes. The command does not click, activate, move, or resize windows.
+
+## Read-only named-editor observation
+
+To observe one editor while independently pinning its saved Set, opt into editor
+mode with the caller's current process generation, Set hash, Live version, and
+Live build:
+
+```sh
+python3 -m codex_devtools ax live-document-capture \
+  --pid 1234 \
+  --set "/absolute/path/to/Owned Set/Owned Set.als" \
+  --out "/absolute/path/to/new-editor-observation" \
+  --editor-title "[Markov Transition Editor]" \
+  --expected-generation 1797699072829422 \
+  --expected-set-sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --expected-live-version "12.4.25b4" --expected-live-build "12345"
+```
+
+Editor mode preserves the default Set-window command and receipt format when
+`--editor-title` is absent. It passes the expected generation to the AX helper,
+which checks the PID, exact Beta bundle and executable, and launch generation
+before it reads windows. It requires one exact AX editor title, compares its
+visible layer-0 CG window ID and bounds from the same metadata-enabled AX
+snapshot, and verifies the Set's AXDocument in an independent app-wide snapshot.
+It hashes the saved Set before and after sequential AX/CG metadata samples. It
+does not save a PNG. It refuses missing or duplicate windows, modal AX
+sheets/dialogs, stale or incomplete AX snapshots, process/Set drift, and
+mismatched CG identity. The receipt reports visibility only; it does not
+establish occlusion, focus, transport, input idleness, editor-to-track
+association, or permission to act. It never activates or acts on the app.

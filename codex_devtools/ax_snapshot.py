@@ -15,6 +15,7 @@ def snapshot(
     max_elements: int = 500,
     max_depth: int = 10,
     capture_metadata: bool = False,
+    expected_live_beta_generation: int | None = None,
 ) -> dict:
     """Read a bounded AX tree for one exact PID; never prompts or acts on the app."""
     if platform.system() != "Darwin":
@@ -31,6 +32,11 @@ def snapshot(
         or len(window_title.encode("utf-8")) > 256
     ):
         raise ValueError("window title must contain 1 to 256 UTF-8 bytes")
+    if expected_live_beta_generation is not None and (
+        type(expected_live_beta_generation) is not int
+        or expected_live_beta_generation <= 0
+    ):
+        raise ValueError("expected Live Beta generation must be positive")
 
     script = Path(__file__).with_name("ax_snapshot.swift")
     command = [
@@ -47,6 +53,10 @@ def snapshot(
         command.extend(("--window-title", window_title))
     if capture_metadata:
         command.append("--capture-metadata")
+    if expected_live_beta_generation is not None:
+        command.extend(
+            ("--expected-live-beta-generation", str(expected_live_beta_generation))
+        )
     try:
         result = subprocess.run(
             command, check=False, capture_output=True, text=True, timeout=30
