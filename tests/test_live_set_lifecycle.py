@@ -1883,6 +1883,7 @@ for (failure, expected) in cases { if try run(failure) != expected { fatalError(
             for signature in (
                 "struct LifecycleFailure",
                 "enum ColdQuitProcessState",
+                "func coldQuitProbeDiagnostic",
                 "func coldQuitProcessObservation",
                 "enum ColdQuitWindowState",
                 "struct ColdQuitWindowScan",
@@ -1899,6 +1900,7 @@ for (failure, expected) in cases { if try run(failure) != expected { fatalError(
         )
         driver = (
             """import ApplicationServices
+import Darwin
 import Foundation
 var phase = "offline-quit-observer"
 """
@@ -1914,7 +1916,7 @@ func observe(
   var processIndex = 0
   var scanIndex = 0
   let result = try observeColdQuitUntilExit(deadline: deadline, processState: {
-    let state = processIndex < processes.count ? processes[processIndex] : .running
+    let state = processIndex < processes.count ? processes[processIndex] : (processes.last ?? .running("default exact live"))
     processIndex += 1
     if case .exited = state, scanDelay > 0 { clock += scanDelay }
     return state
@@ -1937,7 +1939,7 @@ for scan in [
   [.transient(.cannotComplete), .blocker],
   [.failed("cannot read first window"), .blocker]
 ] {
-  let (result, polls, scans, _) = try observe([.running], [scan])
+  let (result, polls, scans, _) = try observe([.running("exact live")], [scan])
   if result != .blockerObserved || polls != 1 || scans != 1 { fatalError("known blocker lost in mixed scan") }
 }
 if !isRetryableColdQuitAXError(.cannotComplete) || !isRetryableColdQuitAXError(.invalidUIElement) || isRetryableColdQuitAXError(.attributeUnsupported) || isRetryableColdQuitAXError(.apiDisabled) { fatalError("retryable AX error classification mismatch") }
@@ -1955,21 +1957,67 @@ if coldQuitWindowState(role:normalRole,identifier:.transient(.cannotComplete),mo
 var reads: [String] = []
 let promptRead = observeColdQuitWindow(deadline:1,now:{0},read:{ name in reads.append(name); return name == (kAXRoleAttribute as String) ? value("AXAlert" as CFString) : .failed("must not read sibling") })
 if promptRead != .blocker || reads != [kAXRoleAttribute as String] { fatalError("known alert did not stop attribute reads immediately") }
-if case .exited = coldQuitProcessObservation(instanceTerminated:true,pidAbsent:true,pidPresent:false,instancePinMatches:false,liveProcessCount:0) {} else { fatalError("positive exact process exit was not recognized") }
-if case .ambiguous = coldQuitProcessObservation(instanceTerminated:true,pidAbsent:false,pidPresent:false,instancePinMatches:false,liveProcessCount:1) {} else { fatalError("reused PID was accepted as exit") }
-if case .ambiguous = coldQuitProcessObservation(instanceTerminated:true,pidAbsent:true,pidPresent:false,instancePinMatches:false,liveProcessCount:1) {} else { fatalError("competing process was accepted as exit") }
-if case .running = coldQuitProcessObservation(instanceTerminated:false,pidAbsent:false,pidPresent:true,instancePinMatches:true,liveProcessCount:1) {} else { fatalError("unchanged pinned process was not retained") }
-if case .ambiguous = coldQuitProcessObservation(instanceTerminated:false,pidAbsent:false,pidPresent:false,instancePinMatches:true,liveProcessCount:1) {} else { fatalError("unconfirmed PID presence was accepted") }
-if case .ambiguous = coldQuitProcessObservation(instanceTerminated:false,pidAbsent:false,pidPresent:true,instancePinMatches:false,liveProcessCount:1) {} else { fatalError("changed process pin was accepted") }
-let (transientExit, transientPolls, transientScans, _) = try observe([.running, .exited], [[.transient(.cannotComplete)]])
+let exitedProbe = coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:false,lookupTerminated:nil,exactPinMatches:false,liveProcessCount:0,soleWorkspacePIDMatches:false)
+if case .exited = exitedProbe {} else { fatalError("positive exact process exit was not recognized") }
+let staleLookup = coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:true,lookupTerminated:true,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:true)
+if case .pending = staleLookup {} else { fatalError("stale exact app lookup did not remain pending") }
+let livePinned = coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:0,pidProbeErrno:0,lookupPresent:true,lookupTerminated:false,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:true)
+if case .pendingLive = livePinned {} else { fatalError("terminating exact live PID lookup was not retained for prompt scan") }
+let normalLive = coldQuitProcessObservation(instanceTerminated:false,pidProbeResult:0,pidProbeErrno:0,lookupPresent:true,lookupTerminated:false,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:true)
+if case .running = normalLive {} else { fatalError("exact live PID lookup was not retained for prompt scan") }
+let terminatingLookup = coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:0,pidProbeErrno:0,lookupPresent:true,lookupTerminated:true,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:true)
+if case .pending = terminatingLookup {} else { fatalError("terminating exact app lookup should remain pending without AX") }
+for probe in [
+  coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:0,pidProbeErrno:0,lookupPresent:false,lookupTerminated:nil,exactPinMatches:false,liveProcessCount:0,soleWorkspacePIDMatches:false),
+  coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:EPERM,lookupPresent:false,lookupTerminated:nil,exactPinMatches:false,liveProcessCount:0,soleWorkspacePIDMatches:false),
+  coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:true,lookupTerminated:true,exactPinMatches:false,liveProcessCount:1,soleWorkspacePIDMatches:false),
+  coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:true,lookupTerminated:nil,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:true),
+  coldQuitProcessObservation(instanceTerminated:false,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:true,lookupTerminated:false,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:true),
+  coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:true,lookupTerminated:true,exactPinMatches:true,liveProcessCount:1,soleWorkspacePIDMatches:false),
+  coldQuitProcessObservation(instanceTerminated:true,pidProbeResult:-1,pidProbeErrno:ESRCH,lookupPresent:true,lookupTerminated:true,exactPinMatches:true,liveProcessCount:2,soleWorkspacePIDMatches:false)
+] {
+  if case .ambiguous(let message) = probe {
+    if !message.contains("killResult=") || !message.contains("errno=") || !message.contains("appLookup=") || !message.contains("exactPin=") || !message.contains("liveProcessCount=") || !message.contains("soleWorkspacePIDMatches=") { fatalError("ambiguous probe omitted diagnostics") }
+  } else { fatalError("uncertain, mismatched or competing process was accepted") }
+}
+let (transientExit, transientPolls, transientScans, _) = try observe([.running("exact live"), .exited], [[.transient(.cannotComplete)]])
 if transientExit != .exited || transientPolls != 2 || transientScans != 1 { fatalError("transient observation did not re-poll to confirmed exit") }
-let (emptyExit, emptyPolls, emptyScans, _) = try observe([.running, .exited], [[]])
+let (emptyExit, emptyPolls, emptyScans, _) = try observe([.running("exact live"), .exited], [[]])
 if emptyExit != .exited || emptyPolls != 2 || emptyScans != 1 { fatalError("empty window list was treated as process exit") }
+let (staleLookupExit, stalePolls, staleScans, _) = try observe([staleLookup, exitedProbe], [[]])
+if staleLookupExit != .exited || stalePolls != 2 || staleScans != 0 { fatalError("ESRCH with stale exact lookup should re-poll without AX") }
+let (terminatingLookupExit, terminatingPolls, terminatingScans, _) = try observe([terminatingLookup, exitedProbe], [[]])
+if terminatingLookupExit != .exited || terminatingPolls != 2 || terminatingScans != 0 { fatalError("kill=0 with terminated exact lookup should re-poll without AX") }
+let (pendingLiveExit, pendingLivePolls, pendingLiveScans, _) = try observe([livePinned, exitedProbe], [[.clear]])
+if pendingLiveExit != .exited || pendingLivePolls != 2 || pendingLiveScans != 1 { fatalError("exact live lookup during termination did not retain window scan") }
+let (promptDuringPendingLive, _, promptScans, _) = try observe([livePinned], [[.blocker]])
+if promptDuringPendingLive != .blockerObserved || promptScans != 1 { fatalError("live exact process did not scan prompt during pending-live state") }
+var reappearanceClock = 0.0
+var reappearancePolls = 0
+var reappearanceWindowReads = 0
+try mustFail({
+  _ = try observeColdQuitUntilExit(deadline:0.2,processState:{
+    defer { reappearancePolls += 1 }
+    return reappearancePolls == 0 ? staleLookup : livePinned
+  },windows:{reappearanceWindowReads += 1;return ColdQuitWindowScan(states:[.blocker],complete:true)},now:{reappearanceClock},wait:{reappearanceClock += $0})
+},"PID probe returned present after prior ESRCH")
+if reappearancePolls != 2 || reappearanceWindowReads != 0 { fatalError("PID reappearance after ESRCH was not stopped before AX") }
+var terminatedReappearancePolls = 0
+var terminatedReappearanceWindowReads = 0
+try mustFail({
+  _ = try observeColdQuitUntilExit(deadline:0.2,processState:{
+    defer { terminatedReappearancePolls += 1 }
+    return [staleLookup, terminatingLookup, exitedProbe][min(terminatedReappearancePolls, 2)]
+  },windows:{terminatedReappearanceWindowReads += 1;return ColdQuitWindowScan(states:[.blocker],complete:true)},now:{0},wait:{_ in})
+},"current probe:")
+if terminatedReappearancePolls != 2 || terminatedReappearanceWindowReads != 0 { fatalError("terminated lookup after ESRCH was not stopped before AX") }
+try mustFail({ _ = try observe([staleLookup], [], deadline: 0.1) }, "last pending probe: originalTerminated=true")
+try mustFail({ _ = try observe([livePinned], [], deadline: 0.1) }, "last pending probe: originalTerminated=true")
 try mustFail({ _ = try observe([.ambiguous("changed PID/process pin")], []) }, "changed PID/process pin")
-try mustFail({ _ = try observe([.running], [[.failed("unsupported AX role")]]) }, "unsupported AX role")
-try mustFail({ _ = try observe([.running], [[]], deadline: 0.1) }, "deadline")
+try mustFail({ _ = try observe([.running("exact live")], [[.failed("unsupported AX role")]]) }, "unsupported AX role")
+try mustFail({ _ = try observe([.running("exact live")], [[]], deadline: 0.1) }, "deadline")
 try mustFail({ _ = try observe([.exited], [], deadline: 0.1, scanDelay: 0.11) }, "after deadline")
-let (lateBlocker, _, _, _) = try observe([.running], [[.clear, .blocker]], deadline: 0.1, scanDelay: 0.11)
+let (lateBlocker, _, _, _) = try observe([.running("exact live")], [[.clear, .blocker]], deadline: 0.1, scanDelay: 0.11)
 if lateBlocker != .blockerObserved { fatalError("late blocker was lost to elapsed deadline") }
 var scanClock = 0.0
 let boundedScan = scanColdQuitWindows([0, 1, 2], deadline: 0.1, now: { scanClock }, inspect: { item in
@@ -1995,10 +2043,14 @@ func sequence(_ processState: ColdQuitProcessState, _ scan: [ColdQuitWindowState
   },open:{sequenceEvents.append("open"); return "opened"},verifyOpen:{_ in sequenceEvents.append("verifyOpen")})
   return sequenceEvents
 }
-try mustFail({ _ = try sequence(.running,[.blocker],pinsStable:true) },"blocker stopped observer")
+try mustFail({ _ = try sequence(.running("exact live"),[.blocker],pinsStable:true) },"blocker stopped observer")
 if sequenceEvents.contains("open") { fatalError("blocker allowed Open") }
 try mustFail({ _ = try sequence(.ambiguous("changed process"),[],pinsStable:true) },"changed process")
 if sequenceEvents.contains("open") { fatalError("ambiguous exit allowed Open") }
+try mustFail({ _ = try sequence(staleLookup,[],pinsStable:true) },"last pending probe")
+if sequenceEvents.filter({ $0 == "quit" }).count != 1 || sequenceEvents.contains("open") { fatalError("pending exit retried Quit or allowed Open") }
+try mustFail({ _ = try sequence(livePinned,[],pinsStable:true) },"last pending probe")
+if sequenceEvents.filter({ $0 == "quit" }).count != 1 || sequenceEvents.contains("open") { fatalError("pending-live exit retried Quit or allowed Open") }
 try mustFail({ _ = try sequence(.exited,[],pinsStable:false) },"Set or app pins changed")
 if sequenceEvents.contains("open") { fatalError("changed Set/app pin allowed Open") }
 if try sequence(.exited,[],pinsStable:true) != ["preQuit","quit","verifyExit","pinChecks","open","verifyOpen"] { fatalError("successful cold sequence did not dispatch each boundary once") }
