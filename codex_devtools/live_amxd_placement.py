@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 FORMAT = "codex-devtools-live-amxd-placement-v1"
+FINDER_GENERATION_SOURCE = "sysctl-kern-proc-pid-starttime-v1"
 APPROVAL_NS = 90_000_000_000
 SCRIPT = Path(__file__).with_name("live_amxd_placement.swift")
 
@@ -118,6 +119,8 @@ def _validate_sample(sample: dict[str, Any], pins: dict[str, Any]) -> None:
     geometry = sample.get("geometry")
     if not isinstance(identity, dict) or not isinstance(geometry, dict):
         raise TypeError("adapter identity or geometry is missing")
+    if identity.get("finder_generation_source") != FINDER_GENERATION_SOURCE:
+        raise ValueError("Finder generation source is missing or unsupported")
     for key, pin in (
         ("live_pid", "live_pid"),
         ("live_generation_us", "live_generation_us"),

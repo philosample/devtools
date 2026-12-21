@@ -52,11 +52,115 @@ struct Rect: Codable, Equatable {
 struct Identity: Codable, Equatable {
     let live_pid: Int; let live_generation_us: Int64
     let finder_pid: Int; let finder_generation_us: Int64
+    let finder_generation_source: String
     let finder_window_id: Int; let live_window_id: Int
     let track_ordinal_one_based: Int; let track_title: String; let track_count: Int
     let arm_off_current: Bool; let device_detail_empty: Bool
     let source_row_fully_visible: Bool; let focus_idle_clear: Bool
     let stopped: Bool; let sample_rate_hz: Int; let input_routing_verified: Bool
+}
+
+struct FinderProcessQuery {
+    let status: Int32
+    let errno: Int32
+    let returnedBytes: Int
+}
+
+enum FinderStartFailure: Error, CustomStringConvertible {
+    case sysctl(errno: Int32)
+    case returnedSize(expected: Int, actual: Int)
+    case pidMismatch(expected: Int32, actual: Int32)
+    case invalidSeconds(Int64)
+    case invalidMicroseconds(Int64)
+    case overflow
+    case changedDuringObservation
+    case sourceMissingOrUnsupported
+    case changedSinceApproval
+    case applicationIdentity
+    case notFrontmost
+    case invalidPID
+
+    var description: String {
+        switch self {
+        case .sysctl(let value): return "Finder KERN_PROC_PID sysctl failed (errno=\(value))"
+        case .returnedSize(let expected, let actual): return "Finder KERN_PROC_PID returned \(actual) bytes; expected \(expected)"
+        case .pidMismatch(let expected, let actual): return "Finder KERN_PROC_PID returned PID \(actual), expected \(expected)"
+        case .invalidSeconds(let value): return "Finder start seconds are nonpositive or invalid: \(value)"
+        case .invalidMicroseconds(let value): return "Finder start microseconds are out of range: \(value)"
+        case .overflow: return "Finder start time overflows Unix microseconds"
+        case .changedDuringObservation: return "Finder start identity changed during observation"
+        case .sourceMissingOrUnsupported: return "Finder generation source is missing or unsupported"
+        case .changedSinceApproval: return "Finder start identity differs from approved preparation"
+        case .applicationIdentity: return "Finder PID, bundle, or executable identity changed"
+        case .notFrontmost: return "Finder is no longer the exact foreground application"
+        case .invalidPID: return "Finder PID is outside the supported positive pid_t range"
+        }
+    }
+}
+
+let finderStartSource = "sysctl-kern-proc-pid-starttime-v1"
+
+func finderStartMicroseconds(
+    pid: Int32,
+    query: (Int32, inout kinfo_proc) -> FinderProcessQuery
+) throws -> Int64 {
+    var info = kinfo_proc()
+    let result = query(pid, &info)
+    guard result.status == 0 else { throw FinderStartFailure.sysctl(errno: result.errno) }
+    let expectedBytes = MemoryLayout<kinfo_proc>.size
+    guard result.returnedBytes == expectedBytes else {
+        throw FinderStartFailure.returnedSize(expected: expectedBytes, actual: result.returnedBytes)
+    }
+    let recordPID = info.kp_proc.p_pid
+    let start = info.kp_proc.p_un.__p_starttime
+    let seconds = Int64(start.tv_sec)
+    let microseconds = Int64(start.tv_usec)
+    guard recordPID == pid else { throw FinderStartFailure.pidMismatch(expected: pid, actual: recordPID) }
+    guard seconds > 0 else { throw FinderStartFailure.invalidSeconds(seconds) }
+    guard (0..<1_000_000).contains(microseconds) else {
+        throw FinderStartFailure.invalidMicroseconds(microseconds)
+    }
+    let (secondsUS, multiplyOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000)
+    let (resultUS, addOverflow) = secondsUS.addingReportingOverflow(microseconds)
+    guard !multiplyOverflow, !addOverflow else { throw FinderStartFailure.overflow }
+    return resultUS
+}
+
+func requireSameFinderStart(_ before: Int64, _ after: Int64) throws {
+    guard before == after else { throw FinderStartFailure.changedDuringObservation }
+}
+
+func requireApprovedFinderStart(
+    source: String?, prepared: Int64, current: Int64
+) throws {
+    guard source == finderStartSource else { throw FinderStartFailure.sourceMissingOrUnsupported }
+    guard prepared == current else { throw FinderStartFailure.changedSinceApproval }
+}
+
+func finderProcessMIB(_ pid: Int32) -> [Int32] {
+    [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+}
+
+func queryFinderProcessStart(_ pid: Int32, _ info: inout kinfo_proc) -> FinderProcessQuery {
+    var length = MemoryLayout<kinfo_proc>.size
+    var mib = finderProcessMIB(pid)
+    errno = 0
+    let result = mib.withUnsafeMutableBufferPointer { buffer in
+        sysctl(buffer.baseAddress, u_int(buffer.count), &info, &length, nil, 0)
+    }
+    let savedErrno = errno
+    return FinderProcessQuery(
+        status: result,
+        errno: savedErrno,
+        returnedBytes: length
+    )
+}
+
+func readFinderProcessStart(
+    _ pid: Int32,
+    query: (Int32, inout kinfo_proc) -> FinderProcessQuery = queryFinderProcessStart
+) throws -> Int64 {
+    try finderStartMicroseconds(pid: pid, query: query)
 }
 
 struct Geometry: Codable, Equatable {
@@ -86,6 +190,7 @@ func hasKeys(_ value: Any?, _ expected: Set<String>) -> Bool {
     return Set(object.keys) == expected
 }
 func guardReason(_ error: Error) -> String {
+    if let failure = error as? FinderStartFailure { return failure.description }
     let reasons: [Int: String] = [
         1: "pins malformed", 2: "Set or AMXD bytes differ from pins",
         3: "package closure contains a nonregular or hidden entry", 4: "package flat file map differs",
@@ -270,9 +375,14 @@ func pixelHash(_ url: URL) throws -> String {
 
 func observe(_ input: Input, captureTo dir: URL, prefix: String, captureWindows: Bool = true) throws -> Observation {
     let p = input.pins, (set, artifact, folder) = try checkPins(input.pins)
+    guard let finderPID = Int32(exactly: p.finder_pid), finderPID > 0 else { throw FinderStartFailure.invalidPID }
+    guard app(p.finder_pid, bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app") != nil else { throw FinderStartFailure.applicationIdentity }
+    guard foreground(p.finder_pid) else { throw FinderStartFailure.notFrontmost }
+    let finderStartBefore = try readFinderProcessStart(finderPID)
     guard AXIsProcessTrusted(), let live = app(p.live_pid, bundle: "com.ableton.live", path: "/Applications/Ableton Live 12 Beta.app"),
-          let finder = app(p.finder_pid, bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app"),
-          generation(live) == p.live_generation_us, let fg = generation(finder), foreground(p.finder_pid), idle() else { throw NSError(domain: "placement", code: 10) }
+          generation(live) == p.live_generation_us else { throw NSError(domain: "placement", code: 10) }
+    guard foreground(p.finder_pid) else { throw FinderStartFailure.notFrontmost }
+    guard idle() else { throw NSError(domain: "placement", code: 10) }
     let liveApp = AXUIElementCreateApplication(pid_t(p.live_pid)), finderApp = AXUIElementCreateApplication(pid_t(p.finder_pid))
     let liveWindowsResult = read(liveApp, kAXWindowsAttribute as String), finderWindowsResult = read(finderApp, kAXWindowsAttribute as String)
     guard liveWindowsResult.0 == .success, finderWindowsResult.0 == .success,
@@ -372,11 +482,15 @@ func observe(_ input: Input, captureTo dir: URL, prefix: String, captureWindows:
     }
     let livePNG = dir.appendingPathComponent(prefix == "reviewed" ? "live.png" : "\(prefix)-live.png"), finderPNG = dir.appendingPathComponent(prefix == "reviewed" ? "finder.png" : "\(prefix)-finder.png")
     if captureWindows { try capture(p.finder_pid, p.finder_window_id, finderPNG); try capture(p.live_pid, liveWindowID, livePNG) }
-    guard foreground(p.finder_pid), idle(), generation(live) == p.live_generation_us, generation(finder) == fg,
+    guard foreground(p.finder_pid), idle(), generation(live) == p.live_generation_us,
           let liveImageSource = CGImageSourceCreateWithURL(livePNG as CFURL, nil), let liveImage = CGImageSourceCreateImageAtIndex(liveImageSource, 0, nil),
           let finderImageSource = CGImageSourceCreateWithURL(finderPNG as CFURL, nil), let finderImage = CGImageSourceCreateImageAtIndex(finderImageSource, 0, nil),
           abs(Double(liveImage.width) / liveRect.width - Double(finderImage.width) / finderRect.width) < 0.01,
           abs(Double(liveImage.height) / liveRect.height - Double(finderImage.height) / finderRect.height) < 0.01 else { throw NSError(domain: "placement", code: 23) }
+    guard app(p.finder_pid, bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app") != nil else { throw FinderStartFailure.applicationIdentity }
+    guard foreground(p.finder_pid) else { throw FinderStartFailure.notFrontmost }
+    let finderStartAfter = try readFinderProcessStart(finderPID)
+    try requireSameFinderStart(finderStartBefore, finderStartAfter)
     let armMatches = byIdentifier["\(trackID).Arm"] ?? []
     var armOff = false
     if armMatches.count == 1 {
@@ -390,7 +504,8 @@ func observe(_ input: Input, captureTo dir: URL, prefix: String, captureWindows:
     let geometry = Geometry(source_row: Rect(sourceRect), source_label: Rect(sourceLabelRect), source_viewport: Rect(sourceViewport), source_window: Rect(finderRect), source_display: Rect(displayRect), target_detail: Rect(targetRect), target_window: Rect(liveRect))
     let identity = Identity(
         live_pid: p.live_pid, live_generation_us: p.live_generation_us,
-        finder_pid: p.finder_pid, finder_generation_us: fg,
+        finder_pid: p.finder_pid, finder_generation_us: finderStartBefore,
+        finder_generation_source: finderStartSource,
         finder_window_id: p.finder_window_id, live_window_id: liveWindowID,
         track_ordinal_one_based: p.track_ordinal_one_based, track_title: p.track_title,
         track_count: p.track_count, arm_off_current: armOff, device_detail_empty: true,
@@ -422,6 +537,7 @@ func main() {
             guard !fm.fileExists(atPath: run.appendingPathComponent("prepared.json").path), !fm.fileExists(atPath: run.appendingPathComponent("intent.json").path), !fm.fileExists(atPath: run.appendingPathComponent("result.json").path) else { refuse("run already contains a decision receipt") }
             let captured = try observe(input, captureTo: run, prefix: "reviewed")
             let observation = try observe(input, captureTo: run, prefix: "reviewed", captureWindows: false)
+            try requireSameFinderStart(captured.identity.finder_generation_us, observation.identity.finder_generation_us)
             guard captured == observation else { refuse("AX, CG, geometry, focus, or idle changed across reviewed screenshot pair") }
             let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
             let output = try enc.encode(observation)
@@ -439,16 +555,21 @@ func main() {
         guard privateRegularFile(intentURL), privateRegularFile(preparedURL) else { refuse("intent and prepared receipts must be private owned regular files") }
         let preparedData = try Data(contentsOf: preparedURL)
         guard let preparedObject = try? JSONSerialization.jsonObject(with: preparedData),
-              hasKeys(preparedObject, ["format", "run", "pins", "sample", "created_unix_ms", "created_monotonic_ns", "run_device", "run_inode", "finder_png_sha256", "live_png_sha256"]),
-              hasKeys((preparedObject as? [String: Any])?["sample"], ["status", "identity", "geometry", "live_pixels_sha256", "finder_pixels_sha256"]),
-              hasKeys(
-                ((preparedObject as? [String: Any])?["sample"] as? [String: Any])?["identity"],
+              let preparedMap = preparedObject as? [String: Any],
+              let preparedSample = preparedMap["sample"] as? [String: Any],
+              let preparedIdentity = preparedSample["identity"] as? [String: Any] else { refuse("prepared receipt sample identity is missing") }
+        guard preparedIdentity["finder_generation_source"] as? String == finderStartSource else {
+            refuse(FinderStartFailure.sourceMissingOrUnsupported.description)
+        }
+        guard hasKeys(preparedObject, ["format", "run", "pins", "sample", "created_unix_ms", "created_monotonic_ns", "run_device", "run_inode", "finder_png_sha256", "live_png_sha256"]),
+              hasKeys(preparedSample, ["status", "identity", "geometry", "live_pixels_sha256", "finder_pixels_sha256"]),
+              hasKeys(preparedIdentity,
                 ["live_pid", "live_generation_us", "finder_pid", "finder_generation_us",
-                 "finder_window_id", "live_window_id", "track_ordinal_one_based", "track_title",
-                 "track_count", "arm_off_current", "device_detail_empty", "source_row_fully_visible",
-                 "focus_idle_clear", "stopped", "sample_rate_hz", "input_routing_verified"]
-              ),
-              hasKeys(((preparedObject as? [String: Any])?["sample"] as? [String: Any])?["geometry"], ["source_row", "source_label", "source_viewport", "source_window", "source_display", "target_detail", "target_window"]),
+                 "finder_generation_source", "finder_window_id", "live_window_id",
+                 "track_ordinal_one_based", "track_title", "track_count", "arm_off_current",
+                 "device_detail_empty", "source_row_fully_visible", "focus_idle_clear", "stopped",
+                 "sample_rate_hz", "input_routing_verified"]),
+              hasKeys(preparedSample["geometry"], ["source_row", "source_label", "source_viewport", "source_window", "source_display", "target_detail", "target_window"]),
               sha(preparedData) == digest, let prepared = try? JSONDecoder().decode(Prepared.self, from: preparedData),
               prepared.format == "codex-devtools-live-amxd-placement-v1", prepared.run == input.run, prepared.pins == input.pins,
               prepared.run_device == UInt64(runStat.st_dev), prepared.run_inode == UInt64(runStat.st_ino) else { refuse("prepared receipt digest, run inode, or pin binding mismatch") }
@@ -482,7 +603,14 @@ func main() {
         events.append(up)
         let captured = try observe(input, captureTo: run, prefix: "fresh")
         let before = try observe(input, captureTo: run, prefix: "fresh", captureWindows: false)
-        guard captured == before, before == prepared.sample else { refuse("fresh pre/post capture identity, geometry, or normalized pixels differ from reviewed preparation") }
+        try requireSameFinderStart(captured.identity.finder_generation_us, before.identity.finder_generation_us)
+        guard captured == before else { refuse("fresh pre/post capture identity, geometry, or normalized pixels differ from reviewed preparation") }
+        try requireApprovedFinderStart(
+            source: before.identity.finder_generation_source,
+            prepared: prepared.sample.identity.finder_generation_us,
+            current: before.identity.finder_generation_us
+        )
+        guard before == prepared.sample else { refuse("fresh Finder start or other state differs from reviewed preparation") }
         if !before.identity.arm_off_current && !intent.arm_history_reviewed { refuse("hidden arm state lacks explicit review of pinned historical evidence") }
         let finalObservation = before
         guard finalObservation == prepared.sample, Date().timeIntervalSince1970 * 1000 <= Double(prepared.created_unix_ms + 90_000),
@@ -509,6 +637,12 @@ func main() {
         let dirSynced = fsync(dirFD) == 0; _ = close(dirFD)
         guard dirSynced else { refuse("native claim directory could not be synced; do not retry") }
         let afterClaim = try observe(input, captureTo: run, prefix: "fresh", captureWindows: false)
+        try requireSameFinderStart(finalObservation.identity.finder_generation_us, afterClaim.identity.finder_generation_us)
+        try requireApprovedFinderStart(
+            source: afterClaim.identity.finder_generation_source,
+            prepared: prepared.sample.identity.finder_generation_us,
+            current: afterClaim.identity.finder_generation_us
+        )
         guard afterClaim == finalObservation,
               Date().timeIntervalSince1970 * 1000 <= Double(prepared.created_unix_ms + 90_000),
               Int64(DispatchTime.now().uptimeNanoseconds) - prepared.created_monotonic_ns <= 90_000_000_000,
