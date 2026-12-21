@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,6 +46,7 @@ class LiveAmxdPlacementCliTests(unittest.TestCase):
             "live_generation_us": 1_797_765_217_701_236,
             "finder_pid": 733,
             "finder_generation_us": 1_797_765_217_700_001,
+            "finder_generation_source": "sysctl-kern-proc-pid-starttime-v1",
             "finder_window_id": 7797,
             "live_window_id": 7645,
             "track_ordinal_one_based": 32,
@@ -189,6 +191,76 @@ class LiveAmxdPlacementCliTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertFalse((self.run / "prepared.json").exists())
 
+    def test_finder_generation_source_is_closed_and_old_v1_receipt_refuses(
+        self,
+    ) -> None:
+        status, _digest = self._prepare()
+        self.assertEqual(status, 0)
+        prepared_path = self.run / "prepared.json"
+        original = json.loads(prepared_path.read_text(encoding="utf-8"))
+        for source in (None, "launchDate", "sysctl-kern-proc-pid-starttime-v2"):
+            candidate = json.loads(json.dumps(original))
+            if source is None:
+                del candidate["sample"]["identity"]["finder_generation_source"]
+            else:
+                candidate["sample"]["identity"]["finder_generation_source"] = source
+            prepared_path.write_text(
+                json.dumps(candidate, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            candidate_digest = sha(prepared_path.read_bytes())
+            with (
+                self.subTest(source=source),
+                patch("codex_devtools.live_amxd_placement._run_adapter") as adapter,
+            ):
+                self.assertEqual(main(self._dispatch_args(candidate_digest)), 2)
+                adapter.assert_not_called()
+            self.assertFalse((self.run / "intent.json").exists())
+        prepared_path.write_text(
+            json.dumps(original, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which("swiftc"),
+        "injected Darwin kinfo_proc helper requires macOS and Swift",
+    )
+    def test_finder_start_production_helper_with_injected_kinfo_records(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        production = root / "codex_devtools" / "live_amxd_placement.swift"
+        harness = root / "tests" / "live_amxd_finder_start_injected.swift"
+        with tempfile.TemporaryDirectory() as directory:
+            compile_source = Path(directory) / "live_amxd_placement_injected.swift"
+            source_text = production.read_text(encoding="utf-8")
+            main_call = "\nmain()\n"
+            if not source_text.endswith(main_call):
+                self.fail("production Swift entrypoint marker changed unexpectedly")
+            compile_source.write_text(source_text[: -len(main_call)], encoding="utf-8")
+            executable = Path(directory) / "finder-start-tests"
+            subprocess.run(
+                [
+                    str(shutil.which("swiftc")),
+                    str(compile_source),
+                    str(harness),
+                    "-o",
+                    str(executable),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            result = subprocess.run(
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                result.stdout.strip(), "Finder start injected tests passed"
+            )
+
     def test_inventory_hash_and_closure_are_checked(self) -> None:
         args = self._prepare_args()
         args[args.index("--inventory-sha256") + 1] = "0" * 64
@@ -283,17 +355,15 @@ class LiveAmxdPlacementCliTests(unittest.TestCase):
         self.assertEqual(set(prepared), schema(r"hasKeys\(preparedObject, \[(.*?)\]\)"))
         self.assertEqual(
             set(prepared["sample"]),
-            schema(
-                r'hasKeys\(\(preparedObject as\? \[String: Any\]\)\?\["sample"\], \[(.*?)\]\)'
-            ),
+            schema(r"hasKeys\(preparedSample, \[(.*?)\]\)"),
         )
         self.assertEqual(
             set(prepared["sample"]["identity"]),
-            schema(r'\?\["identity"\], \[(.*?)\]\)'),
+            schema(r"hasKeys\(preparedIdentity, \[(.*?)\]\)"),
         )
         self.assertEqual(
             set(prepared["sample"]["geometry"]),
-            schema(r'\?\["geometry"\], \[(.*?)\]\)'),
+            schema(r'hasKeys\(preparedSample\["geometry"\], \[(.*?)\]\)'),
         )
 
         with patch(

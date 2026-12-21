@@ -142,6 +142,11 @@ operator lease and foreground. Do not use keyboard or desktop input. Require at
 least 120 seconds of prior idle; complete dispatch within 90 seconds of prepare.
 The separate terminal process must already have Automation permission for
 Finder; this command does not activate an app or request a permission prompt.
+Finder process identity uses the closed source literal
+`sysctl-kern-proc-pid-starttime-v1` and the exact `KERN_PROC_PID` process-start
+record, even when `NSRunningApplication.launchDate` is available. Unsupported
+or older untagged v1 prepared receipts refuse before dispatch; Finder start
+identity never replaces Live Beta's separate launch-generation pin.
 
 ```sh
 python3 -m codex_devtools ax live-amxd-placement dispatch \
