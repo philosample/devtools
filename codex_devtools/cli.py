@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -295,6 +296,62 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ax_snapshot.add_argument("--max-elements", type=int, default=500)
     ax_snapshot.add_argument("--max-depth", type=int, default=10)
+    placement = ax_sub.add_parser(
+        "live-amxd-placement",
+        help="prepare or dispatch one explicitly approved guarded AMXD drag",
+    )
+    placement_sub = placement.add_subparsers(dest="placement_action", required=True)
+    place_prepare = placement_sub.add_parser(
+        "prepare", help="capture a passive exact source/target pair"
+    )
+    for flag in (
+        "live-pid",
+        "live-generation-us",
+        "set",
+        "set-sha256",
+        "artifact",
+        "artifact-sha256",
+        "inventory",
+        "inventory-sha256",
+        "finder-pid",
+        "finder-window-id",
+        "track-ordinal",
+        "track-title",
+        "track-count",
+        "out",
+    ):
+        place_prepare.add_argument(
+            "--" + flag,
+            required=True,
+            type=Path
+            if flag in {"set", "artifact", "inventory", "out"}
+            else int
+            if flag
+            in {
+                "live-pid",
+                "live-generation-us",
+                "finder-pid",
+                "finder-window-id",
+                "track-ordinal",
+                "track-count",
+            }
+            else str,
+        )
+    place_prepare.add_argument("--arm-evidence", type=Path)
+    place_prepare.add_argument("--arm-evidence-sha256")
+    place_dispatch = placement_sub.add_parser(
+        "dispatch", help="approve and post one fixed drag from a prepared run"
+    )
+    place_dispatch.add_argument("--run", type=Path, required=True)
+    place_dispatch.add_argument("--prepared-digest", required=True)
+    place_dispatch.add_argument("--confirm", action="store_true", required=True)
+    place_dispatch.add_argument(
+        "--review-target-footer", action="store_true", required=True
+    )
+    place_dispatch.add_argument(
+        "--review-source-label-icon", action="store_true", required=True
+    )
+    place_dispatch.add_argument("--review-arm-history", action="store_true")
     doc_capture = ax_sub.add_parser(
         "live-document-capture",
         help="capture a read-only identity bundle for one saved Live Set",
@@ -795,6 +852,67 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.group == "ax" and args.action == "live-amxd-placement":
+            from . import live_amxd_placement
+
+            if args.placement_action == "prepare":
+                if (
+                    not args.inventory.is_absolute()
+                    or args.inventory.is_symlink()
+                    or not args.inventory.is_file()
+                ):
+                    raise ValueError(
+                        "--inventory must be an absolute regular file without links"
+                    )
+                inventory_raw = args.inventory.read_bytes()
+                if hashlib.sha256(inventory_raw).hexdigest() != args.inventory_sha256:
+                    raise ValueError("inventory file SHA-256 mismatch")
+
+                def unique_pairs(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("inventory has a duplicate filename")
+                        result[key] = value
+                    return result
+
+                file_inventory = json.loads(
+                    inventory_raw, object_pairs_hook=unique_pairs
+                )
+                if not isinstance(file_inventory, dict):
+                    raise ValueError(
+                        "inventory must be a flat filename-to-SHA-256 object"
+                    )
+                pins = {
+                    "live_pid": args.live_pid,
+                    "live_generation_us": args.live_generation_us,
+                    "set_path": str(args.set),
+                    "set_sha256": args.set_sha256,
+                    "artifact_path": str(args.artifact),
+                    "package_sha256": args.artifact_sha256,
+                    "files": file_inventory,
+                    "finder_pid": args.finder_pid,
+                    "finder_window_id": args.finder_window_id,
+                    "track_ordinal_one_based": args.track_ordinal,
+                    "track_title": args.track_title,
+                    "track_count": args.track_count,
+                    "arm_evidence_path": str(args.arm_evidence)
+                    if args.arm_evidence
+                    else "",
+                    "arm_evidence_sha256": args.arm_evidence_sha256 or "",
+                }
+                _json_out(live_amxd_placement.prepare(pins, args.out))
+                return 0
+            result = live_amxd_placement.dispatch(
+                args.run,
+                args.prepared_digest,
+                confirm=args.confirm,
+                target_reviewed=args.review_target_footer,
+                source_reviewed=args.review_source_label_icon,
+                arm_history_reviewed=args.review_arm_history,
+            )
+            _json_out(result)
+            return 0 if result.get("status") == "posted" else 2
         if args.group == "worktree":
             from . import worktrees
 
@@ -1747,6 +1865,11 @@ def main(argv: list[str] | None = None) -> int:
             rollback(args.receipt)
             print(f"rolled back deployment: {args.receipt}")
             return 0
+    except TypeError as exc:
+        if args.group == "ax" and args.action == "live-amxd-placement":
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        raise
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

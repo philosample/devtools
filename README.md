@@ -109,3 +109,54 @@ records live with their projects. The [promotion review](docs/PROMOTION-REVIEW.m
 records reusable mechanics, and [guidance snapshots](guidance/README.md) document
 their intended development use. Keep user Sets, commercial assets, credentials,
 installation paths, and local receipts outside the source tree.
+
+## Guarded one-shot AMXD placement
+
+`ax live-amxd-placement prepare` observes one already-staged AMXD in an
+operator-owned Finder window and one selected, empty Live Device Detail. It
+never activates or changes either app. Supply exact Beta PID and generation,
+saved Set path/hash, AMXD path/hash, Finder PID/window, track ordinal/title/count,
+and a SHA-pinned JSON inventory mapping every direct regular package filename
+(including the AMXD) to its SHA-256. The inventory must contain no duplicate,
+alias, hidden, linked, nested, missing, or extra entries.
+
+```sh
+python3 -m codex_devtools ax live-amxd-placement prepare \
+  --live-pid 42431 --live-generation-us 1797765217701236 \
+  --set /path/to/owned.als --set-sha256 SET_SHA256 \
+  --artifact /path/to/staged/Device.amxd --artifact-sha256 AMXD_SHA256 \
+  --inventory /path/to/package-inventory.json --inventory-sha256 INVENTORY_SHA256 \
+  --finder-pid 733 --finder-window-id 7797 \
+  --track-ordinal 32 --track-title 32-MIDI --track-count 35 --out /private/tmp/place-run
+```
+
+Review both fresh no-shadow PNGs in the private run directory. In the Live
+image, verify the highlighted target strip/title/ordinal and footer agree with
+the pinned target and that Device Detail is visibly empty. In Finder, verify the
+selected AMXD icon and complete filename. AXSelected is unavailable and is not
+used. If AX omits a standalone icon element, visual review of the captured icon
+and filename is essential; the source-row rectangle includes the icon and the
+space through the label cell, and its entire bounds must fit the scroll viewport,
+window, and visible display with margin. Review takes place under the same
+operator lease and foreground. Do not use keyboard or desktop input. Require at
+least 120 seconds of prior idle; complete dispatch within 90 seconds of prepare.
+The separate terminal process must already have Automation permission for
+Finder; this command does not activate an app or request a permission prompt.
+
+```sh
+python3 -m codex_devtools ax live-amxd-placement dispatch \
+  --run /private/tmp/place-run --prepared-digest PREPARED_JSON_SHA256 \
+  --confirm --review-target-footer --review-source-label-icon
+```
+
+If the current arm control is hidden, prepare with `--arm-evidence PATH` and
+`--arm-evidence-sha256 SHA256` using independently captured exact-target
+arm-off evidence, then add `--review-arm-history` at dispatch after reviewing
+it. Historical evidence never proves current state. Dispatch rechecks process,
+Set/package bytes, exact source/target, route, stopped transport, 44.1 kHz,
+empty AX subtree, foreground/idle, geometry, and pixels immediately before one
+fixed drag. A pixel difference, including animation, conservatively refuses.
+The durable result is `posted`, `unknown`, or `refused`; never retry a run with
+`unknown`. Verify device presence with a separate fresh passive capture. Neither
+dispatch nor readback proves which AMXD bytes Live loaded, MIDI output, or
+hardware behavior.
