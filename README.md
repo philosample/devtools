@@ -59,7 +59,7 @@ python3 -m codex_devtools window capture --pid 1234 \
 | Window evidence | `window capture` saves a PNG for one exact PID-owned, visible window title. See [exact-window PNG capture](docs/WINDOW-CAPTURE.md). |
 | MIDI and harnesses | `midi` covers [capture, loopback, export, and assertions](docs/MIDI-CAPTURE.md). `harness` controls [opt-in test-harness mailboxes](docs/HARNESS-CONTROL.md) that expose an existing test driver. |
 | Source and deployment | `hash manifest` records sorted relative paths, byte counts, and SHA-256 hashes. It excludes Git metadata, symlinks, virtual environments named `.venv` or `venv`, common caches, `.DS_Store`, `outputs`, `work`, and its own destination. `deploy` provides [per-file plan, apply, verify, and rollback](docs/DEPLOYMENT.md). |
-| Runtime and contribution | `runtime node` [finds an existing Node.js runtime](docs/RUNTIMES.md). See [Python quality and test setup](docs/QUALITY.md), [worktree ownership](#worktree-ownership), and [PR readiness and guarded merge](docs/PR-READINESS.md). |
+| Runtime and contribution | `runtime node` [finds an existing Node.js runtime](docs/RUNTIMES.md). `env check` [reports Node, Python, pinned Ruff, and Live 12 Beta paths and versions](docs/ENV-CHECK.md). See [Python quality and test setup](docs/QUALITY.md), [worktree ownership](#worktree-ownership), and [PR readiness and guarded merge](docs/PR-READINESS.md). |
 | Workstation access | The [standalone RustDesk scripts](docs/RUSTDESK.md) cover macOS client setup and optional self-hosting. Their setup and service commands change local configuration when invoked. |
 
 ### Archive and graph behavior
