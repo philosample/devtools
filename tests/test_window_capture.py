@@ -92,6 +92,7 @@ class WindowCaptureTests(unittest.TestCase):
                     "owner_name": selected["owner_name"],
                     "window_id": selected["window_id"],
                     "title": selected["title"],
+                    "bounds": selected["bounds"],
                 },
                 "output": str(output),
             }
@@ -117,6 +118,47 @@ class WindowCaptureTests(unittest.TestCase):
             self.assertEqual(result["pixel_height"], 320)
             self.assertEqual(result["status"], "captured")
             self.assertFalse(list(Path(folder).glob(".codex-window-capture-*")))
+
+    def test_receipt_reports_bounds_from_capture_time_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "window.png"
+            base = self.capture_reports(destination)
+            moved = {"x": 300, "y": 220, "width": 600, "height": 400}
+
+            def runner(args):
+                report = base(args)
+                if args[0] != "--list":
+                    report["target"]["bounds"] = moved
+                return report
+
+            with (
+                patch.object(window_capture.platform, "system", return_value="Darwin"),
+                patch.object(window_capture, "_native", side_effect=runner),
+            ):
+                result = window_capture.capture_window(
+                    123, "Expression Editor", destination
+                )
+            # The inventory reported x=12; the window moved before the capture.
+            self.assertEqual(result["target"]["bounds"], moved)
+
+    def test_native_receipt_without_capture_time_bounds_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "window.png"
+            base = self.capture_reports(destination)
+
+            def runner(args):
+                report = base(args)
+                if args[0] != "--list":
+                    report["target"].pop("bounds")
+                return report
+
+            with (
+                patch.object(window_capture.platform, "system", return_value="Darwin"),
+                patch.object(window_capture, "_native", side_effect=runner),
+                self.assertRaisesRegex(ValueError, "did not match"),
+            ):
+                window_capture.capture_window(123, "Expression Editor", destination)
+            self.assertFalse(destination.exists())
 
     def test_capture_cli_path_refuses_existing_output_before_native_calls(self):
         with tempfile.TemporaryDirectory() as folder:

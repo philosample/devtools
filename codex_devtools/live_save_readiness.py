@@ -36,7 +36,7 @@ def _validate_report(
     if (
         report.get("format") != FORMAT
         or report.get("status") != "observed"
-        or report.get("read_only") is not True
+        or report.get("read_only") is not False
         or report.get("source_set_url") != source.as_uri()
         or report.get("source_file") != pin
         or type(report.get("save_enabled")) is not bool
@@ -78,11 +78,19 @@ def inspect_live_save_readiness(
     set_path: Path,
     set_sha256: str,
     app_bundle: Path,
+    allow_ui_activation: bool = False,
 ) -> dict:
     """Read exact Live Save menu enabled state and leave the menu closed.
 
-    This probes UI readiness only. It never presses Save, accepts a prompt, or opens a Set.
+    This is not a read-only inspection: it activates the exact Live window and
+    opens then cancels its File menu, so it requires explicit ``allow_ui_activation``.
+    It never presses Save, accepts a prompt, or opens a Set.
     """
+    if allow_ui_activation is not True:
+        raise ValueError(
+            "Save readiness activates Live and opens the File menu; "
+            "pass --allow-ui-activation to authorize that UI change"
+        )
     if type(pid) is not int or pid <= 0:
         raise ValueError("positive exact Live PID required")
     if not isinstance(expected_bundle_id, str) or not expected_bundle_id.strip():

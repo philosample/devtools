@@ -176,7 +176,9 @@ wire, or hardware behavior.
 
 `ax live-save-readiness` focuses one exact Set window under the pinned Live PID,
 opens its File menu, reads whether the unique `Save Live Set` item is enabled,
-and sends one `AXCancel` to close the menu. It binds the process generation, Set
+and sends one `AXCancel` to close the menu. Because it activates Live and changes
+focus, it is not read-only: the command refuses unless `--allow-ui-activation`
+is passed, and its receipt reports `read_only: false`. It binds the process generation, Set
 document URL, current Set file hash/identity, and verifies that no menu remains
 selected. It never presses Save, opens another Set, or accepts a prompt. A
 disabled Save item is evidence that Live reports this document clean at that
@@ -187,7 +189,7 @@ readiness. Any ambiguity or failed dismissal stops for manual inspection.
 python3 -m codex_devtools ax live-save-readiness \
   --pid 84769 --expected-bundle-id com.ableton.live \
   --set /private/owned/Current.als --sha256 SOURCE_SHA256 \
-  --app "/Applications/Ableton Live 12 Beta.app"
+  --app "/Applications/Ableton Live 12 Beta.app" --allow-ui-activation
 ```
 
 The result format is `codex-devtools-live-save-readiness-v1` and `save_enabled`

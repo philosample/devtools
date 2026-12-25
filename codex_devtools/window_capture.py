@@ -16,6 +16,20 @@ FORMAT = "codex-devtools-window-capture-v1"
 MAX_TITLE_BYTES = 512
 
 
+def _valid_bounds(bounds: object) -> bool:
+    return (
+        isinstance(bounds, dict)
+        and all(
+            isinstance(bounds.get(key), (int, float))
+            and not isinstance(bounds.get(key), bool)
+            and math.isfinite(bounds[key])
+            for key in ("x", "y", "width", "height")
+        )
+        and bounds["width"] > 0
+        and bounds["height"] > 0
+    )
+
+
 def select_window(
     windows: list[dict[str, Any]], pid: int, title: str
 ) -> dict[str, Any]:
@@ -38,14 +52,7 @@ def select_window(
             and window["window_id"] > 0
             and isinstance(window.get("owner_name"), str)
             and bool(window["owner_name"].strip())
-            and all(
-                isinstance(bounds.get(key), (int, float))
-                and not isinstance(bounds.get(key), bool)
-                and math.isfinite(bounds[key])
-                for key in ("x", "y", "width", "height")
-            )
-            and bounds["width"] > 0
-            and bounds["height"] > 0
+            and _valid_bounds(bounds)
         ):
             matches.append(window)
     if len(matches) != 1:
@@ -174,6 +181,7 @@ def capture_window(pid: int, title: str, output: Path) -> dict[str, Any]:
             or native_target.get("window_id") != selected["window_id"]
             or native_target.get("title") != title
             or native_target.get("owner_name") != selected["owner_name"]
+            or not _valid_bounds(native_target.get("bounds"))
             or receipt.get("output") != str(temporary_png)
         ):
             raise ValueError(
@@ -194,7 +202,8 @@ def capture_window(pid: int, title: str, output: Path) -> dict[str, Any]:
             "owner_name": selected["owner_name"],
             "window_id": selected["window_id"],
             "title": title,
-            "bounds": selected["bounds"],
+            # Geometry from the native capture-time selection, not the inventory.
+            "bounds": native_target["bounds"],
         },
         "output": str(destination),
         "png_sha256": hashlib.sha256(payload).hexdigest(),

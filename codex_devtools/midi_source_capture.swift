@@ -25,6 +25,9 @@ final class CaptureState {
     var error: String? = nil
     var signaled = false
     var collectionEndedMonotonicNanoseconds: UInt64 = 0
+    var collectionClosed = false
+    // Tracks CoreMIDI read callbacks that were accepted before the cutoff.
+    let callbacks = DispatchGroup()
 
     init(sourceUID: Int32, maxEvents: Int, maxBytes: Int) {
         expectedSourceUID = sourceUID
@@ -32,10 +35,24 @@ final class CaptureState {
         self.maxBytes = maxBytes
     }
 
+    // Accepts a whole CoreMIDI packet list, or none of it, so the cutoff never
+    // splits a list that was delivered before the window closed.
+    func beginCallbackList() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if collectionClosed { return false }
+        callbacks.enter()
+        return true
+    }
+
+    func endCallbackList() {
+        callbacks.leave()
+    }
+
     func append(_ bytes: [UInt8], timestamp: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if error != nil || collectionEndedMonotonicNanoseconds != 0 { return false }
+        if error != nil { return false }
         if packets.count >= maxEvents || bytes.count > maxBytes - byteCount {
             error = packets.count >= maxEvents ? "event_limit_reached" : "byte_limit_reached"
             signalLocked()
@@ -72,6 +89,11 @@ final class CaptureState {
     }
 
     func finishCollection() -> ([CapturedPacket], Int, UInt64) {
+        lock.lock()
+        collectionClosed = true
+        lock.unlock()
+        // Lists accepted before the cutoff finish before the snapshot is taken.
+        callbacks.wait()
         lock.lock()
         defer { lock.unlock() }
         if collectionEndedMonotonicNanoseconds == 0 {
@@ -187,6 +209,8 @@ func run(sourceUID: Int32, seconds: Double, maxEvents: Int, maxBytes: Int, runID
         let callback: MIDIReadProc = { packetList, context, _ in
             guard let context else { return }
             let state = Unmanaged<CaptureState>.fromOpaque(context).takeUnretainedValue()
+            guard state.beginCallbackList() else { return }
+            defer { state.endCallbackList() }
             let list = packetList.pointee
             var packet = UnsafeMutablePointer<MIDIPacket>(mutating: packetList.pointer(to: \.packet)!)
             for _ in 0..<list.numPackets {

@@ -3815,7 +3815,7 @@ func runSaveReadinessProbe(_ options: Options) throws -> [String: Any] {
         let finalPin = try setPin(source)
         try require(samePin(sourcePin, finalPin), "source Set bytes/identity changed during read-only readiness probe")
         phase = "complete"
-        return ["format": "codex-devtools-live-save-readiness-v1", "status": "observed", "read_only": true,
+        return ["format": "codex-devtools-live-save-readiness-v1", "status": "observed", "read_only": false,
                 "target": ["pid": options.pid, "bundle_identifier": options.bundleID, "process_generation": generation],
                 "source_set_url": source.absoluteString, "source_file": sourcePin, "save_enabled": saveEnabled!,
                 "file_menu": ["role": "AXMenuBarItem", "title": "File", "selected_at_inspection": true,
@@ -4456,7 +4456,7 @@ if options.probeSaveReadiness {
     } catch {
         let message = (error as? LifecycleFailure)?.message ?? String(describing: error)
         let report: [String: Any] = ["format": "codex-devtools-live-save-readiness-v1", "status": "stopped",
-            "read_only": true, "target": ["pid": initialPID ?? Int(options.pid), "bundle_identifier": initialBundleID ?? options.bundleID],
+            "read_only": false, "target": ["pid": initialPID ?? Int(options.pid), "bundle_identifier": initialBundleID ?? options.bundleID],
             "phase": phase, "error": message,
             "actions": ["focus": focusVerified ? "verified" : focusAttempted ? "outcome_unknown" : "not_attempted",
                         "file_menu": fileMenuCancelAttempted ? "outcome_unknown" : menuNavigationAttempted ? "outcome_unknown" : "not_attempted",

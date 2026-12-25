@@ -1,13 +1,16 @@
 """Read-only contract tests for exact Live Save menu readiness inspection."""
 
 import hashlib
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from codex_devtools.cli import main
 from codex_devtools.live_save_readiness import FORMAT, inspect_live_save_readiness
 from codex_devtools.live_set_open import _read_set
 
@@ -31,7 +34,7 @@ class LiveSaveReadinessTests(unittest.TestCase):
         report = {
             "format": FORMAT,
             "status": "observed",
-            "read_only": True,
+            "read_only": False,
             "target": {
                 "pid": self.pid,
                 "bundle_identifier": self.bundle,
@@ -76,6 +79,7 @@ class LiveSaveReadinessTests(unittest.TestCase):
                 set_path=self.source,
                 set_sha256=self.report()["source_file"]["sha256"],
                 app_bundle=self.app,
+                allow_ui_activation=True,
             )
         self.runner = runner
         return result
@@ -127,6 +131,28 @@ class LiveSaveReadinessTests(unittest.TestCase):
             ):
                 self.invoke(self.report(**mutations))
 
+    def test_receipt_claiming_read_only_true_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "does not bind"):
+            self.invoke(self.report(read_only=True))
+
+    def test_readiness_refuses_ui_activation_without_explicit_opt_in(self):
+        with (
+            patch(
+                "codex_devtools.live_save_readiness.platform.system",
+                return_value="Darwin",
+            ),
+            patch("codex_devtools.live_save_readiness.subprocess.run") as runner,
+            self.assertRaisesRegex(ValueError, "--allow-ui-activation"),
+        ):
+            inspect_live_save_readiness(
+                self.pid,
+                expected_bundle_id=self.bundle,
+                set_path=self.source,
+                set_sha256=self.report()["source_file"]["sha256"],
+                app_bundle=self.app,
+            )
+        runner.assert_not_called()
+
     def test_changed_set_pin_fails_before_native_ui(self):
         with (
             patch(
@@ -142,6 +168,7 @@ class LiveSaveReadinessTests(unittest.TestCase):
                 set_path=self.source,
                 set_sha256="0" * 64,
                 app_bundle=self.app,
+                allow_ui_activation=True,
             )
         runner.assert_not_called()
 
@@ -164,6 +191,23 @@ class LiveSaveReadinessTests(unittest.TestCase):
         self.assertNotIn("try press(candidates[0])", probe)
         self.assertNotIn("saveAttempted = true", probe)
         self.assertNotIn("NSWorkspace.shared.open", probe)
+
+    def test_native_receipt_does_not_claim_read_only_after_ui_activation(self):
+        source = (
+            Path(__file__).parents[1] / "codex_devtools" / "live_set_lifecycle.swift"
+        )
+        text = source.read_text()
+        marker = "codex-devtools-live-save-readiness-v1"
+        starts = []
+        index = text.find(marker)
+        while index != -1:
+            starts.append(index)
+            index = text.find(marker, index + 1)
+        # Every observed and stopped receipt follows Live activation and menu opening.
+        self.assertEqual(len(starts), 2)
+        for start in starts:
+            window = text[start : start + 160]
+            self.assertNotIn('"read_only": true', window)
 
     def test_failure_cleanup_requires_fresh_exact_foreground_source_and_menu(self):
         source = (
@@ -188,6 +232,53 @@ class LiveSaveReadinessTests(unittest.TestCase):
         self.assertIn("let current = try? exactFileMenuSnapshot(app)", cleanup)
         self.assertIn("CFEqual(current.0, fileMenu)", cleanup)
         self.assertIn("AXUIElementPerformAction(current.0, kAXCancelAction", cleanup)
+
+    def cli_args(self, *extra):
+        return [
+            "ax",
+            "live-save-readiness",
+            "--pid",
+            str(self.pid),
+            "--expected-bundle-id",
+            self.bundle,
+            "--set",
+            str(self.source),
+            "--sha256",
+            hashlib.sha256(self.source.read_bytes()).hexdigest(),
+            "--app",
+            str(self.app),
+            *extra,
+        ]
+
+    def test_cli_without_allow_ui_activation_refuses_before_any_probe(self):
+        stderr = io.StringIO()
+        with (
+            patch(
+                "codex_devtools.live_save_readiness.platform.system",
+                return_value="Darwin",
+            ),
+            patch(
+                "codex_devtools.live_save_readiness.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, "{}", ""),
+            ) as runner,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(self.cli_args()), 2)
+        self.assertIn("--allow-ui-activation", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_cli_allow_ui_activation_flag_reaches_the_function_as_true(self):
+        observed = {"status": "observed"}
+        with (
+            patch(
+                "codex_devtools.live_save_readiness.inspect_live_save_readiness",
+                return_value=observed,
+            ) as call,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(self.cli_args("--allow-ui-activation")), 0)
+        self.assertIs(call.call_args.kwargs["allow_ui_activation"], True)
 
 
 if __name__ == "__main__":
