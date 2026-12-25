@@ -42,6 +42,14 @@ class WaitPreconditionError(RuntimeError):
     """The wait cannot honestly begin or continue, such as an unverifiable pid."""
 
 
+class ProbeTimedOut(Exception):
+    """A ps probe ran past the bound it was given. The caller decides what it means."""
+
+
+class DeadlineReached(Exception):
+    """A probe could not answer before the deadline. The wait ends as a timeout."""
+
+
 def _finite_seconds(text: str, name: str, maximum: float | None = None) -> float:
     try:
         value = float(text)
@@ -83,21 +91,29 @@ def parse_start_time(text: str) -> str:
     return normalized
 
 
-def probe_process(pid: int) -> tuple[str, str] | None:
+def probe_process(
+    pid: int, timeout_seconds: float = PS_TIMEOUT_SECONDS
+) -> tuple[str, str] | None:
     """Return (normalized start time, ps state) for pid, or None when absent.
 
-    Uses only ``ps``. Exit status 1 with no output means no such process. Any
-    other failure raises, so a broken probe is never read as an absent process.
+    Uses only ``ps``, bounded by ``timeout_seconds``. Exit status 1 with no output
+    means no such process. A ps that runs past the bound raises ProbeTimedOut.
+    Any other failure raises WaitPreconditionError, so a broken probe is never
+    read as an absent process.
     """
     try:
         result = subprocess.run(
             ["ps", "-o", "lstart=,stat=", "-p", str(pid)],
             capture_output=True,
             text=True,
-            timeout=PS_TIMEOUT_SECONDS,
+            timeout=timeout_seconds,
             check=False,
             env={**os.environ, "LC_ALL": "C"},
         )
+    except subprocess.TimeoutExpired as exc:
+        raise ProbeTimedOut(
+            f"ps did not finish within {timeout_seconds:g} seconds"
+        ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise WaitPreconditionError(f"ps could not observe pid {pid}: {exc}") from exc
     if (
@@ -120,27 +136,94 @@ def probe_process(pid: int) -> tuple[str, str] | None:
     return start, tokens[5]
 
 
+class _Deadline:
+    """One deadline, started before the first observation of a wait."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self.began = clock()
+        self.at = self.began + seconds
+
+    def remaining(self) -> float:
+        return self.at - self._clock()
+
+    def elapsed(self) -> float:
+        return self._clock() - self.began
+
+
+def _probe_process_bounded(
+    probe: Callable[[int, float], tuple[str, str] | None],
+    pid: int,
+    deadline: _Deadline,
+) -> tuple[str, str] | None:
+    """Run one process probe, with ps bounded by the time left on the deadline.
+
+    A ps call cut short by the deadline is a DeadlineReached (a timeout), never an
+    absent process. A ps call cut short with time to spare is a broken ps and stays
+    a precondition error.
+    """
+    remaining = deadline.remaining()
+    if remaining <= 0:
+        raise DeadlineReached("ps not run: the deadline had already passed")
+    try:
+        return probe(pid, min(PS_TIMEOUT_SECONDS, remaining))
+    except ProbeTimedOut as exc:
+        if remaining <= PS_TIMEOUT_SECONDS:
+            raise DeadlineReached("ps did not answer before the deadline") from exc
+        raise WaitPreconditionError(
+            f"ps did not answer pid {pid} within {PS_TIMEOUT_SECONDS:g} seconds"
+        ) from exc
+
+
+def _time_left(deadline: _Deadline, cap: float) -> float:
+    """The bound for one probe: at most ``cap`` and no more than the time left."""
+    remaining = deadline.remaining()
+    if remaining <= 0:
+        raise DeadlineReached("connect not attempted: the deadline had already passed")
+    return min(cap, remaining)
+
+
 def _poll_until(
     check: Callable[[], tuple[bool, str, dict[str, Any]]],
     *,
-    timeout_seconds: float,
+    deadline: _Deadline,
     poll_seconds: float,
-    clock: Callable[[], float],
     sleep: Callable[[float], None],
+    observations: int = 0,
+    last_seen: str = "",
 ) -> tuple[bool, str, dict[str, Any], int, float]:
-    """Observe at least once, then sleep until the condition or the deadline."""
-    began = clock()
-    deadline = began + timeout_seconds
-    observations = 0
+    """Observe until the condition holds or the deadline passes.
+
+    The first observation always happens unless the caller already made one
+    (``observations`` and ``last_seen`` say what it saw). No observation starts
+    once the deadline has passed. A condition seen after the deadline is not met:
+    last_seen then says what was seen, prefixed "observed after the deadline".
+    """
     while True:
+        if observations > 0 and deadline.remaining() <= 0:
+            return False, last_seen, {}, observations, deadline.elapsed()
+        try:
+            done, seen, outcome = check()
+        except DeadlineReached as exc:
+            detail = str(exc)
+            if last_seen:
+                detail = f"{detail} (last answered: {last_seen})"
+            return False, detail, {}, observations, deadline.elapsed()
         observations += 1
-        done, last_seen, outcome = check()
-        now = clock()
+        remaining = deadline.remaining()
         if done:
-            return True, last_seen, outcome, observations, now - began
-        remaining = deadline - now
+            if remaining > 0:
+                return True, seen, outcome, observations, deadline.elapsed()
+            return (
+                False,
+                f"observed after the deadline: {seen}",
+                {},
+                observations,
+                deadline.elapsed(),
+            )
+        last_seen = seen
         if remaining <= 0:
-            return False, last_seen, {}, observations, now - began
+            return False, seen, {}, observations, deadline.elapsed()
         sleep(min(poll_seconds, remaining))
 
 
@@ -157,6 +240,32 @@ def _common(
     }
 
 
+def _process_result(
+    mode: str,
+    pid: int,
+    *,
+    timeout_seconds: float,
+    poll_seconds: float,
+    identity: dict[str, Any],
+    met: bool,
+    last_seen: str,
+    outcome: dict[str, Any],
+    observations: int,
+    elapsed: float,
+) -> dict[str, Any]:
+    return {
+        **_common(timeout_seconds, poll_seconds, observations, elapsed),
+        "event": "process",
+        "mode": mode,
+        "pid": pid,
+        "identity": identity,
+        "status": "met" if met else "timeout",
+        "met_by": outcome.get("met_by") if met else None,
+        "observed": outcome.get("observed") if met else None,
+        "last_seen": last_seen,
+    }
+
+
 def wait_process(
     mode: str,
     pid: int,
@@ -164,13 +273,14 @@ def wait_process(
     timeout_seconds: float,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     start_time: str | None = None,
-    probe: Callable[[int], tuple[str, str] | None] = probe_process,
+    probe: Callable[[int, float], tuple[str, str] | None] = probe_process,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Wait once for pid to start (mode "start") or end (mode "end").
 
-    Identity is the pid plus its ps start time.
+    Identity is the pid plus its ps start time. The deadline starts before the
+    first observation, and every probe is bounded by the time left.
 
     "end": the pid must be running (not zombie) at first observation, and that
     identity is pinned: ``start_time`` if given, otherwise the start time seen at
@@ -180,11 +290,28 @@ def wait_process(
     "start": the pid must be free at first observation. Started means it is
     present on a later observation. A process that starts and exits between two
     polls is not seen; keep the poll interval short enough for the case.
+
+    A condition seen after the deadline is a timeout, not a met wait.
     """
     if mode not in ("start", "end"):
         raise ValueError("process mode must be start or end")
     normalized_pin = None if start_time is None else " ".join(start_time.split())
-    first = probe(pid)
+    deadline = _Deadline(timeout_seconds, clock)
+    try:
+        first = _probe_process_bounded(probe, pid, deadline)
+    except DeadlineReached as exc:
+        return _process_result(
+            mode,
+            pid,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+            identity={"start_time": normalized_pin, "source": "unobserved"},
+            met=False,
+            last_seen=str(exc),
+            outcome={},
+            observations=0,
+            elapsed=deadline.elapsed(),
+        )
     if mode == "end":
         if first is None or first[1].startswith("Z"):
             raise WaitPreconditionError(
@@ -200,9 +327,10 @@ def wait_process(
             "source": "argument" if normalized_pin is not None else "first_sight",
         }
         pinned_start = first[0]
+        first_seen = f"running since {pinned_start}, state {first[1]}"
 
         def check() -> tuple[bool, str, dict[str, Any]]:
-            observed = probe(pid)
+            observed = _probe_process_bounded(probe, pid, deadline)
             if observed is None:
                 return True, "absent", {"met_by": "absent", "observed": None}
             seen = {"start_time": observed[0], "state": observed[1]}
@@ -226,9 +354,10 @@ def wait_process(
                 "needs a pid that is free at first observation"
             )
         identity = {"start_time": None, "source": "absent_at_first_sight"}
+        first_seen = "absent"
 
         def check() -> tuple[bool, str, dict[str, Any]]:
-            observed = probe(pid)
+            observed = _probe_process_bounded(probe, pid, deadline)
             if observed is None:
                 return False, "absent", {}
             seen = {"start_time": observed[0], "state": observed[1]}
@@ -243,54 +372,85 @@ def wait_process(
 
     met, last_seen, outcome, observations, elapsed = _poll_until(
         check,
+        deadline=deadline,
+        poll_seconds=poll_seconds,
+        sleep=sleep,
+        observations=1,
+        last_seen=first_seen,
+    )
+    return _process_result(
+        mode,
+        pid,
         timeout_seconds=timeout_seconds,
         poll_seconds=poll_seconds,
-        clock=clock,
-        sleep=sleep,
+        identity=identity,
+        met=met,
+        last_seen=last_seen,
+        outcome=outcome,
+        observations=observations,
+        elapsed=elapsed,
     )
-    return {
-        **_common(timeout_seconds, poll_seconds, observations, elapsed),
-        "event": "process",
-        "mode": mode,
-        "pid": pid,
-        "identity": identity,
-        "status": "met" if met else "timeout",
-        "met_by": outcome.get("met_by") if met else None,
-        "observed": outcome.get("observed") if met else None,
-        "last_seen": last_seen,
-    }
 
 
 def _reject_constant(name: str) -> None:
     raise ValueError(f"non-standard JSON constant {name}")
 
 
+def _read_at_most(fd: int, limit: int) -> bytes:
+    """Read from fd until end of file or ``limit`` bytes, whichever comes first."""
+    chunks: list[bytes] = []
+    left = limit
+    while left > 0:
+        chunk = os.read(fd, min(left, 1024 * 1024))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
+
+
+def _oversize(size: int | None, expect_json: bool) -> tuple[bool, str, dict[str, Any]]:
+    """A file over the limit: not parsed under --json; otherwise met without a hash.
+
+    ``size`` is None when the file grew past the limit while it was being read,
+    so its size is not known.
+    """
+    if expect_json:
+        return False, "larger than 16 MiB; not parsed", {}
+    if size is None:
+        return True, "regular file, larger than 16 MiB", {"bytes": None, "sha256": None}
+    return True, f"regular file, {size} bytes", {"bytes": size, "sha256": None}
+
+
 def _observe_file(path: Path, expect_json: bool) -> tuple[bool, str, dict[str, Any]]:
+    """Judge one observation of path, through a single file descriptor.
+
+    The file is opened without blocking, so a FIFO is refused rather than waited
+    on. fstat on that descriptor decides whether it is a regular file and how big
+    it is. At most MAX_FILE_BYTES + 1 bytes are read, and a file over the limit is
+    judged by the bytes actually read, so a size seen before the read cannot make
+    the read unbounded.
+    """
     try:
-        info = os.stat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
         return False, "missing", {}
     except OSError as exc:
-        return False, f"stat failed: {exc.strerror or exc}", {}
-    if not stat.S_ISREG(info.st_mode):
-        return False, "exists but is not a regular file", {}
-    if info.st_size > MAX_FILE_BYTES:
-        if expect_json:
-            return False, "larger than 16 MiB; not parsed", {}
-        return (
-            True,
-            f"regular file, {info.st_size} bytes",
-            {
-                "bytes": info.st_size,
-                "sha256": None,
-            },
-        )
+        return False, f"open failed: {exc.strerror or exc}", {}
     try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        return False, "missing", {}
-    except OSError as exc:
-        return False, f"read failed: {exc.strerror or exc}", {}
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False, "exists but is not a regular file", {}
+        if info.st_size > MAX_FILE_BYTES:
+            return _oversize(info.st_size, expect_json)
+        try:
+            data = _read_at_most(fd, MAX_FILE_BYTES + 1)
+        except OSError as exc:
+            return False, f"read failed: {exc.strerror or exc}", {}
+    finally:
+        os.close(fd)
+    if len(data) > MAX_FILE_BYTES:
+        return _oversize(None, expect_json)
     receipt = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     if expect_json:
         try:
@@ -317,11 +477,11 @@ def wait_file(
     be told apart from a finished file.
     """
     target = Path(path)
+    deadline = _Deadline(timeout_seconds, clock)
     met, last_seen, receipt, observations, elapsed = _poll_until(
         lambda: _observe_file(target, expect_json),
-        timeout_seconds=timeout_seconds,
+        deadline=deadline,
         poll_seconds=poll_seconds,
-        clock=clock,
         sleep=sleep,
     )
     return {
@@ -338,12 +498,12 @@ def wait_file(
     }
 
 
-def connect_loopback(port: int) -> tuple[bool, str]:
+def connect_loopback(
+    port: int, timeout_seconds: float = PORT_CONNECT_TIMEOUT_SECONDS
+) -> tuple[bool, str]:
     """Attempt one TCP connection to 127.0.0.1:port and close it without data."""
     try:
-        with socket.create_connection(
-            (LOOPBACK_HOST, port), timeout=PORT_CONNECT_TIMEOUT_SECONDS
-        ):
+        with socket.create_connection((LOOPBACK_HOST, port), timeout=timeout_seconds):
             pass
     except OSError as exc:
         return False, f"connect failed: {exc.strerror or exc}"
@@ -355,21 +515,25 @@ def wait_port(
     *,
     timeout_seconds: float,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
-    connect: Callable[[int], tuple[bool, str]] = connect_loopback,
+    connect: Callable[[int, float], tuple[bool, str]] = connect_loopback,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Wait once for a TCP listener on 127.0.0.1 to accept a connection."""
+    """Wait once for a TCP listener on 127.0.0.1 to accept a connection.
+
+    Each connect is bounded by the time left on the deadline.
+    """
+    deadline = _Deadline(timeout_seconds, clock)
 
     def check() -> tuple[bool, str, dict[str, Any]]:
-        ok, seen = connect(port)
+        bound = _time_left(deadline, PORT_CONNECT_TIMEOUT_SECONDS)
+        ok, seen = connect(port, bound)
         return ok, "accepted" if ok else seen, {}
 
     met, last_seen, _, observations, elapsed = _poll_until(
         check,
-        timeout_seconds=timeout_seconds,
+        deadline=deadline,
         poll_seconds=poll_seconds,
-        clock=clock,
         sleep=sleep,
     )
     return {
