@@ -10,8 +10,11 @@ pre-commit:
       glob: "*.py"
       run: ruff-0.17.3 format --check --force-exclude -- {staged_files}
 
-# Full, offline regression suite. Requires the opt-in test environment:
+# Full, offline regression suite. Requires ONE test environment per project,
+# created in the main checkout (never in a linked worktree):
 #   python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-test.txt
+# Worktrees use it through scripts/find-test-python.sh (main .venv first, then
+# the pipx pytest venv); a worktree-local .venv is never used.
 pre-push:
   commands:
     # Refuses a push to a branch claimed by another session; no-op where cos-push-claims is not on PATH.
@@ -28,4 +31,5 @@ pre-push:
         for name in $git_local_vars; do
           unset "$name"
         done
-        exec .venv/bin/python -m pytest -q
+        python="$(sh scripts/find-test-python.sh)" || exit 1
+        exec "$python" -m pytest -q

@@ -24,13 +24,15 @@ Install the hooks for a repository only after its tooling config has been review
 
 The CLI itself stays standard-library-only. Its **development test runner** is pytest; the existing `unittest.TestCase` classes are supported directly by pytest and do not require wholesale conversion.
 
-Create the opt-in test environment (from the repository root):
+Keep **one** test environment per project, created once in the main checkout (the repository that owns `.git`, not a linked worktree):
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-test.txt
 .venv/bin/python -m pytest -q
 ```
+
+Linked worktrees never get their own `.venv`. `scripts/find-test-python.sh` picks the interpreter for pre-push in this order: the main checkout's `.venv/bin/python`, then the pipx pytest venv (`$PIPX_HOME/venvs/pytest/bin/python` when `PIPX_HOME` is set, otherwise `~/.local/pipx` or `~/Library/Application Support/pipx`). A candidate counts only if it can `import pytest`. The script never creates a venv, and a worktree-local `.venv` is never used. With no match it fails and names the main checkout to set up.
 
 Pytest discovery is configured in `pytest.ini` and excludes the separate Node `.test.mjs` checks.
 
@@ -46,11 +48,12 @@ lefthook run pre-push --no-auto-install
 ```
 
 Lefthook **pre-commit** runs Ruff check and format check on staged Python files.
-The **pre-push** hook clears Git's repository-local environment before running
-pytest with `.venv/bin/python` so test subprocesses discover their own temporary
-repositories. A missing test environment or failed test stops the push. Hook
-installation is a separate local step. Linked worktrees can share the active
-hooks directory, so review any existing hooks first.
+The **pre-push** hook clears Git's repository-local environment, then runs
+pytest with the interpreter from `scripts/find-test-python.sh` (see above) so
+test subprocesses discover their own temporary repositories. A missing test
+environment or failed test stops the push. Hook installation is a separate
+local step. Linked worktrees can share the active hooks directory, so review
+any existing hooks first.
 
 A push to a Git remote does not prove that these checks passed on another machine; review local tool and test output before reporting that status.
 

@@ -955,6 +955,15 @@ def build_parser() -> argparse.ArgumentParser:
     test_run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     test_run.add_argument("--lines", type=int, default=DEFAULT_LINES)
     test_run.add_argument("command", nargs=argparse.REMAINDER)
+    state = pr_sub.add_parser(
+        "state",
+        help="read-only one-line PR state, required-check counts, and unresolved threads",
+    )
+    state.add_argument("numbers", nargs="+", type=int, metavar="N")
+    state.add_argument(
+        "-R", "--repo", default=None, help="owner/name; default: current repository"
+    )
+    state.add_argument("--json", action="store_true", help="print full values as JSON")
     from .harness_control import register_cli
 
     register_cli(commands)
@@ -1070,6 +1079,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.group == "pr":
             from . import pr_merge, pr_readiness
 
+            if args.action == "state":
+                from .pr_state import run as run_pr_state
+
+                return run_pr_state(args.numbers, args.repo, args.json)
             if args.action == "evidence-pack":
                 from .pr_evidence_pack import pack
 

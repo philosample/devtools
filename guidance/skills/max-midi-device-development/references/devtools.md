@@ -11,7 +11,7 @@ python3 -m codex_devtools hash manifest /absolute/source/root --out /explicit/ma
 python3 -m codex_devtools runtime node --json
 ```
 
-For development tests, use `.venv/bin/python -m pytest -q` after following the checkout's `docs/QUALITY.md` setup.
+For development tests, use `.venv/bin/python -m pytest -q` from the main checkout after following its `docs/QUALITY.md` setup; linked worktrees have no `.venv` of their own (pre-push uses `scripts/find-test-python.sh`).
 
 Inspection and graph validation are static evidence only. Extraction preserves archived bytes and refuses existing destination files. Graph checks do not prove object semantics or runtime behavior. Keep the installed app/user library read-only unless the task specifically authorizes deployment. Read the repo README for the actual current command interface.
 

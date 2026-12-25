@@ -349,9 +349,13 @@ class QualityHookIntegrationTests(unittest.TestCase):
         _git(self.root, "reset", "-q")
 
     def test_pre_push_drops_inherited_git_context_before_running_pytest(self):
-        config = Path(__file__).resolve().parents[1] / "lefthook.yml"
+        repo = Path(__file__).resolve().parents[1]
+        config = repo / "lefthook.yml"
         shutil.copyfile(config, self.root / config.name)
-        _git(self.root, "add", config.name)
+        script = self.root / "scripts" / "find-test-python.sh"
+        script.parent.mkdir()
+        shutil.copyfile(repo / "scripts" / "find-test-python.sh", script)
+        _git(self.root, "add", config.name, "scripts/find-test-python.sh")
         _git(
             self.root, "-c", "core.hooksPath=/dev/null", "commit", "-m", "hook fixture"
         )
@@ -359,6 +363,7 @@ class QualityHookIntegrationTests(unittest.TestCase):
         python.parent.mkdir(parents=True)
         python.write_text(
             "#!/bin/sh\n"
+            'if [ "$1" = "-c" ]; then exit 0; fi\n'
             'test "$*" = "-m pytest -q" &&\n'
             'test -z "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ||\n'
             '{ echo "Unexpected inherited Git context" >&2; exit 1; }\n'
