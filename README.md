@@ -123,8 +123,12 @@ Merged PR heads (up to 20000 per repository), symlink targets and the default
 branch are read once per run. Before each removal the live checks (worktree
 list, mtime, git status and cache plan, open files, HEAD and branch) run again,
 and a restore record (repository, path, branch, head, owner, PR) is first
-appended to `worktree-restore-records.json` beside the registry. Branches are
-kept. Issue and PR records carry execution status.
+appended to `worktree-restore-records.json` beside the registry. After a worktree is
+removed, its local branch is deleted with `git update-ref -d` against the merged
+head, so git refuses if the branch moved. A branch is kept, and reported under
+`branches_not_deleted`, if it is the default branch or is checked out in another
+worktree, or if the delete is refused. Deleted branches are reported under
+`branches_deleted`. Issue and PR records carry execution status.
 
 ## Development checks
 

@@ -393,7 +393,8 @@ class WorktreeTests(unittest.TestCase):
             applied = worktrees.sweep(apply=True, idle_days=3)
         self.assertEqual(applied["removed"]["count"], 1)
         self.assertFalse(merged.exists())
-        self.assertIn("codex/merged", git("branch", "--list", cwd=self.repo))
+        self.assertNotIn("codex/merged", git("branch", "--list", cwd=self.repo))
+        self.assertEqual(applied["branches_deleted"]["branches"], ["codex/merged"])
         self.assertEqual(json.loads(self.registry.read_text())["entries"], {})
         records = json.loads(
             self.registry.with_name("worktree-restore-records.json").read_text()

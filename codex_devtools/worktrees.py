@@ -534,19 +534,38 @@ def cleanup(worktree: Path, owner_chat: str) -> dict:
 
 
 def _open_files(worktree: Path) -> list[str] | None:
-    """Open files under a worktree; None when lsof cannot answer reliably."""
+    """Open files under a worktree, from other processes; None when unsure.
+
+    macOS lsof exits 1 even when it lists files, so any listed file counts
+    whatever the exit code. Nothing listed is trusted only from exit 0 or 1 with
+    empty stderr. This process and its lsof child never count: an inherited cwd
+    inside the worktree would otherwise show as use.
+    """
     try:
         result = subprocess.run(
-            ["lsof", "-Fn", "+D", str(worktree)],
+            ["lsof", "-Fpn", "+D", os.path.realpath(worktree)],
             capture_output=True,
             text=True,
             check=False,
+            cwd=os.sep,
         )
     except OSError:
         return None
-    if result.returncode == 0:
-        return [line[1:] for line in result.stdout.splitlines() if line.startswith("n")]
-    if result.returncode == 1 and not result.stderr.strip():
+    own = str(os.getpid())
+    listed: list[str] = []
+    owner = ""
+    for line in result.stdout.splitlines():
+        if line.startswith("p"):
+            owner = line[1:]
+        elif line.startswith("n") and owner != own:
+            listed.append(line[1:])
+    if listed:
+        return listed
+    if result.returncode in (0, 1) and not result.stderr.strip():
+        if result.stdout.strip() and not any(
+            line.startswith("n") for line in result.stdout.splitlines()
+        ):
+            return None  # output with no file names is not an empty answer
         return []
     return None
 
@@ -782,6 +801,33 @@ def _recheck_and_remove(record: dict, shared: dict, idle_days: float) -> str:
     return "removed"
 
 
+def _delete_branch(repository: str, record: dict, default: object) -> str:
+    """Delete a removed worktree's local branch if it still sits at the merged head.
+
+    `update-ref -d` with an old value is atomic: git refuses if the branch moved.
+    Returns "deleted" or the reason the branch is kept.
+    """
+    branch = record["branch"]
+    if isinstance(default, Exception) or branch == default:
+        return "default branch"
+    try:
+        for fields in _worktrees(Path(repository)).values():
+            if fields.get("branch") == f"refs/heads/{branch}":
+                return "checked out in another worktree"
+        _run(
+            "git",
+            "-C",
+            repository,
+            "update-ref",
+            "-d",
+            f"refs/heads/{branch}",
+            record["head"],
+        )
+    except ValueError as exc:
+        return f"not deleted: {exc}"
+    return "deleted"
+
+
 def _drop_registry_entries(paths: list[str]) -> None:
     if not paths:
         return
@@ -804,7 +850,9 @@ def sweep(
     `owners` and `worktree_paths` (each optional) restrict candidates to registered
     worktrees of those owners and/or those paths; both must match when given. With
     either given, idle_days defaults to 0; otherwise to 3. Every other guard applies.
-    Branches are never deleted. Each removal first writes a restore record.
+    Each removal first writes a restore record, then removes the worktree, then
+    deletes its local branch only if the branch still points at the merged head and
+    no other worktree has it checked out. Branches that stay are reported.
     """
     owner_scope = set(owners)
     if any(not owner.strip() for owner in owner_scope):
@@ -878,12 +926,24 @@ def sweep(
             candidates.append(record)
     removed: list[str] = []
     skipped: dict[str, list[str]] = {}
+    branches_deleted: list[str] = []
+    branches_kept: dict[str, list[str]] = {}
     if apply:
         for record in candidates:
             outcome = _recheck_and_remove(record, shared, idle_days)
             if outcome == "removed":
                 removed.append(record["path"])
                 links.pop(record["path"], None)  # a removed worktree links nothing
+                # Only after the worktree and its restore record are in place.
+                status = _delete_branch(
+                    record["repository"],
+                    record,
+                    shared["default"][record["repository"]],
+                )
+                if status == "deleted":
+                    branches_deleted.append(record["branch"])
+                else:
+                    branches_kept.setdefault(status, []).append(record["branch"])
             else:
                 skipped.setdefault(outcome, []).append(record["path"])
         _drop_registry_entries(removed)
@@ -897,6 +957,14 @@ def sweep(
             "worktrees": [record["path"] for record in candidates],
         },
         "removed": {"count": len(removed), "worktrees": removed},
+        "branches_deleted": {
+            "count": len(branches_deleted),
+            "branches": branches_deleted,
+        },
+        "branches_not_deleted": {
+            reason: {"count": len(names), "branches": names}
+            for reason, names in sorted(branches_kept.items())
+        },
         "skipped_at_recheck": {
             reason: {"count": len(paths), "worktrees": paths}
             for reason, paths in sorted(skipped.items())
