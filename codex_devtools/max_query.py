@@ -687,6 +687,37 @@ def _object_records(old: _Loaded, new: _Loaded, layout: bool):
     return records, hits
 
 
+def _shared_order(keyed: dict, other: dict) -> dict:
+    """Map each patcher scope to (path, box keys also in ``other``, in file order)."""
+    order: dict = {}
+    for key, (path, _) in keyed.items():
+        if key in other:
+            order.setdefault(key[0], [path, []])[1].append(key)
+    return order
+
+
+def _order_records(old: _Loaded, new: _Loaded) -> list[dict]:
+    """Drawing order is file order, so a reordered shared box list is a difference.
+
+    Only boxes present in both files count: adding or removing a box is not an
+    order change. Layout keys do not affect this check.
+    """
+    old_b, new_b = _keyed_items(old, "box"), _keyed_items(new, "box")
+    old_o, new_o = _shared_order(old_b, new_b), _shared_order(new_b, old_b)
+    records = []
+    for scope, (path, keys) in old_o.items():
+        if scope in new_o and keys != new_o[scope][1]:
+            records.append(
+                _rec(
+                    "patcher",
+                    "changed",
+                    path,
+                    f"~ patcher {path}: box order changed",
+                )
+            )
+    return records
+
+
 def _cord_records(old: _Loaded, new: _Loaded) -> list[dict]:
     records = []
     old_c, new_c = _keyed_items(old, "patchline"), _keyed_items(new, "patchline")
@@ -805,7 +836,7 @@ def _diff(old: _Loaded, new: _Loaded, layout: bool, limit: int):
     records += _document_records(old, new)
     patcher_records, patcher_hits = _patcher_records(old, new, layout)
     object_records, object_hits = _object_records(old, new, layout)
-    records += patcher_records + object_records
+    records += patcher_records + _order_records(old, new) + object_records
     records += _cord_records(old, new)
     records += _param_records(old, new)
     if not records:

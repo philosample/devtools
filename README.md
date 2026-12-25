@@ -118,6 +118,13 @@ inline subpatcher), id, class, text, and scripting name:
 - Position keys are ignored unless `--layout` is given: `patching_rect`,
   `presentation_rect`, and the patcher window `rect`. Cord midpoints are
   compared as content.
+- Box order is drawing order, so a reordered list is reported as
+  `~ patcher PATH: box order changed` for each patcher (root and subpatchers)
+  whose boxes present in both files appear in a different sequence. Adding or
+  removing a box alone is not an order change, and `--layout` does not change
+  this check. Patching positions can decide message order when one outlet feeds
+  several objects, and a panel can cover controls, so "same except layout" is
+  not proof of the same behaviour.
 - `--json` emits the results with `count` and `more`; `--limit N` (default 100)
   prints an `N more` line when results are cut.
 

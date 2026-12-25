@@ -468,6 +468,38 @@ class DiffBlindSpotTests(MaxQueryTests):
         self.assertEqual(code, 1)
         self.assertIn("~ patcher root: rect - -> [1, 2, 300, 200]", lines)
 
+    def test_box_order_change_is_reported_per_patcher_and_ignores_layout_flag(self):
+        patch = fixture()
+        patch["patcher"]["boxes"].reverse()
+        code, lines, _ = self.diff(patch)
+        self.assertEqual((code, lines), (1, ["~ patcher root: box order changed"]))
+        code, lines, _ = self.diff(patch, "--layout")
+        self.assertEqual((code, lines), (1, ["~ patcher root: box order changed"]))
+
+    def test_box_order_change_in_a_subpatcher_is_reported_by_its_path(self):
+        def with_inner(order):
+            return device([nested("obj-5", "p", [obj(i, f"print {i}") for i in order])])
+
+        old = self.write("inner_old.maxpat", with_inner(["a", "b"]))
+        new = self.write("inner_new.maxpat", with_inner(["b", "a"]))
+        code, lines, _ = self.run_cli(old, "--diff", new)
+        self.assertEqual((code, lines), (1, ["~ patcher root/p: box order changed"]))
+
+    def test_adding_or_removing_a_box_is_not_an_order_change(self):
+        patch = fixture()
+        boxes = patch["patcher"]["boxes"]
+        del boxes[1]  # obj-2
+        boxes.insert(0, obj("obj-9", "loadbang"))
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            '- object root id=obj-2 class=prepend text="prepend set" name=-', lines
+        )
+        self.assertTrue(
+            any(line.startswith("+ object root id=obj-9") for line in lines)
+        )
+        self.assertFalse(any("box order changed" in line for line in lines))
+
     def test_cord_attributes_are_compared(self):
         patch = fixture()
         patch["patcher"]["lines"][0]["patchline"]["hidden"] = 1
