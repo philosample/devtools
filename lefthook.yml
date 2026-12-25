@@ -14,6 +14,13 @@ pre-commit:
 #   python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-test.txt
 pre-push:
   commands:
+    # Refuses a push to a branch claimed by another session; no-op where cos-push-claims is not on PATH.
+    push-claims:
+      use_stdin: true
+      run: |
+        if command -v cos-push-claims >/dev/null 2>&1; then
+          cos-push-claims
+        fi
     pytest:
       run: |
         # Test subprocesses must discover their own temporary Git repositories.
