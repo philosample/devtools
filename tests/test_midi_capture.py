@@ -350,6 +350,26 @@ class CaptureReadyMarkerTests(unittest.TestCase):
         self.assertLess(publish_position, capture_wait_position)
         self.assertIn("/bin/ln ", script)
 
+    def test_applescript_closes_verified_capture_window_not_frontmost_document(self):
+        script = (
+            Path(__file__).parents[1] / "codex_devtools" / "midi_capture.applescript"
+        ).read_text()
+        # A front-window keystroke after the capture delay can close another
+        # user document; the capture window's own close control must be used.
+        self.assertNotIn('keystroke "w"', script)
+        self.assertNotIn('keystroke "w" using command down', script)
+        close_position = script.index('"AXCloseButton"')
+        self.assertIn(
+            'perform action "AXPress" of closeButton', script[close_position:]
+        )
+        disconnect_position = script.index("set endedAt to (current date)")
+        self.assertLess(disconnect_position, close_position)
+        recheck_position = script.index(
+            'error "Capture document path changed before close"'
+        )
+        self.assertLess(recheck_position, close_position)
+        self.assertGreater(recheck_position, disconnect_position)
+
 
 class CaptureReadyAdmissionIntegrationTests(unittest.TestCase):
     @staticmethod

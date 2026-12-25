@@ -271,7 +271,10 @@ def baseline_from_snapshot(
         "format": FORMAT,
         "status": "observed",
         "read_only": True,
-        "observed_at_utc": observed.isoformat().replace("+00:00", "Z"),
+        # Always emit milliseconds: the Swift parser requires a fractional second.
+        "observed_at_utc": observed.isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        ),
         "target": {
             "pid": target["pid"],
             "process_name": target["process_name"],

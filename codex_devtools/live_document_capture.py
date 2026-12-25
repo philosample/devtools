@@ -246,6 +246,11 @@ def _track_selection_rows(
         if not isinstance(element, dict):
             partial = True
             continue
+        attribute_errors = element.get("attribute_errors")
+        if isinstance(attribute_errors, dict) and "identifier" in attribute_errors:
+            # An unreadable identifier may hide a Track row or Mixer: incomplete, not skipped.
+            partial = True
+            continue
         identifier = element.get("identifier")
         truncated = element.get("truncated_attributes")
         if truncated is not None and not isinstance(truncated, list):
@@ -1154,6 +1159,11 @@ def capture_editor(
     set_path = requested_set.resolve(strict=True)
     if not set_path.is_file() or set_path.suffix.lower() != ".als":
         raise ValueError("--set must name an existing .als file")
+    # A symlink alias resolves to a different stem; the AX matcher uses the resolved one.
+    if editor_title == set_path.stem:
+        raise ValueError(
+            "editor title must be a distinct exact title of at most 256 UTF-8 bytes"
+        )
     destination = output.expanduser().absolute()
     if (
         destination.exists()

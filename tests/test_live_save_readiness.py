@@ -31,7 +31,7 @@ class LiveSaveReadinessTests(unittest.TestCase):
         report = {
             "format": FORMAT,
             "status": "observed",
-            "read_only": True,
+            "read_only": False,
             "target": {
                 "pid": self.pid,
                 "bundle_identifier": self.bundle,
@@ -76,6 +76,7 @@ class LiveSaveReadinessTests(unittest.TestCase):
                 set_path=self.source,
                 set_sha256=self.report()["source_file"]["sha256"],
                 app_bundle=self.app,
+                allow_ui_activation=True,
             )
         self.runner = runner
         return result
@@ -127,6 +128,24 @@ class LiveSaveReadinessTests(unittest.TestCase):
             ):
                 self.invoke(self.report(**mutations))
 
+    def test_readiness_refuses_ui_activation_without_explicit_opt_in(self):
+        with (
+            patch(
+                "codex_devtools.live_save_readiness.platform.system",
+                return_value="Darwin",
+            ),
+            patch("codex_devtools.live_save_readiness.subprocess.run") as runner,
+            self.assertRaisesRegex(ValueError, "--allow-ui-activation"),
+        ):
+            inspect_live_save_readiness(
+                self.pid,
+                expected_bundle_id=self.bundle,
+                set_path=self.source,
+                set_sha256=self.report()["source_file"]["sha256"],
+                app_bundle=self.app,
+            )
+        runner.assert_not_called()
+
     def test_changed_set_pin_fails_before_native_ui(self):
         with (
             patch(
@@ -142,6 +161,7 @@ class LiveSaveReadinessTests(unittest.TestCase):
                 set_path=self.source,
                 set_sha256="0" * 64,
                 app_bundle=self.app,
+                allow_ui_activation=True,
             )
         runner.assert_not_called()
 
@@ -164,6 +184,23 @@ class LiveSaveReadinessTests(unittest.TestCase):
         self.assertNotIn("try press(candidates[0])", probe)
         self.assertNotIn("saveAttempted = true", probe)
         self.assertNotIn("NSWorkspace.shared.open", probe)
+
+    def test_native_receipt_does_not_claim_read_only_after_ui_activation(self):
+        source = (
+            Path(__file__).parents[1] / "codex_devtools" / "live_set_lifecycle.swift"
+        )
+        text = source.read_text()
+        marker = "codex-devtools-live-save-readiness-v1"
+        starts = []
+        index = text.find(marker)
+        while index != -1:
+            starts.append(index)
+            index = text.find(marker, index + 1)
+        # Every observed and stopped receipt follows Live activation and menu opening.
+        self.assertEqual(len(starts), 2)
+        for start in starts:
+            window = text[start : start + 160]
+            self.assertNotIn('"read_only": true', window)
 
     def test_failure_cleanup_requires_fresh_exact_foreground_source_and_menu(self):
         source = (
