@@ -350,7 +350,7 @@ class DiffQueryTests(MaxQueryTests):
         moved = self.write("moved.maxpat", self.changed_device(layout_only=True))
         code, lines, _ = self.run_cli(self.old, "--diff", moved)
         self.assertEqual(code, 0)
-        self.assertEqual(lines, ["same"])
+        self.assertEqual(lines, ["same except layout (1)"])
         code, lines, _ = self.run_cli(self.old, "--diff", moved, "--layout")
         self.assertEqual(code, 1)
         self.assertEqual(
@@ -377,6 +377,244 @@ class DiffQueryTests(MaxQueryTests):
 
     def test_diff_rejects_object_filters(self):
         code, _, _ = self.run_cli(self.old, "--diff", self.old, "--class", "route")
+        self.assertEqual(code, 2)
+
+
+def _chunk(tag: bytes, payload: bytes) -> bytes:
+    return tag + struct.pack(">I", 8 + len(payload)) + payload
+
+
+def mxf_bytes(entries) -> bytes:
+    """Build an mx@c archive from (name, bytes) pairs; the first entry is the root patch."""
+    payload, records, offset = b"", [], 16
+    for name, data in entries:
+        fields = (
+            _chunk(b"fnam", name.encode() + b"\0")
+            + _chunk(b"of32", struct.pack(">I", offset))
+            + _chunk(b"sz32", struct.pack(">I", len(data)))
+        )
+        records.append(_chunk(b"dire", fields))
+        payload += data
+        offset += len(data)
+    boundary = 16 + len(payload)
+    header = b"mx@c" + struct.pack(">III", 16, 0, boundary)
+    return header + payload + _chunk(b"dlst", b"".join(records))
+
+
+def amxd_wrap(body: bytes) -> bytes:
+    return (
+        b"ampf"
+        + struct.pack("<I", 4)
+        + b"mmmm"
+        + b"meta"
+        + struct.pack("<II", 4, 1)
+        + b"ptch"
+        + struct.pack("<I", len(body))
+        + body
+    )
+
+
+class DiffBlindSpotTests(MaxQueryTests):
+    def setUp(self):
+        super().setUp()
+        self.old = self.write("old.maxpat", fixture())
+
+    def diff(self, new_patch, *extra):
+        new = self.write("new.maxpat", new_patch)
+        return self.run_cli(self.old, "--diff", new, *extra)
+
+    def test_parameter_exponent_and_invisible_changes_are_reported(self):
+        for key in ("parameter_exponent", "parameter_invisible"):
+            with self.subTest(key=key):
+                patch = fixture()
+                patch["patcher"]["boxes"][0]["box"]["saved_attribute_attributes"][
+                    "valueof"
+                ][key] = 1
+                code, lines, _ = self.diff(patch)
+                self.assertEqual(code, 1)
+                self.assertIn(f"~ param Volume: {key[10:]} - -> 1", lines)
+
+    def test_saved_attribute_beside_valueof_is_reported_on_a_parameter_box(self):
+        patch = fixture()
+        saved = patch["patcher"]["boxes"][0]["box"]["saved_attribute_attributes"]
+        saved["textcolor"] = {"expression": "$x"}
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "~ object root id=obj-1 class=live.dial: "
+            'saved_attribute_attributes.textcolor.expression - -> "$x"',
+            lines,
+        )
+
+    def test_patcher_keys_are_compared_at_root_and_in_subpatchers(self):
+        patch = fixture()
+        patch["patcher"]["openinpresentation"] = 1
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn("~ patcher root: openinpresentation - -> 1", lines)
+
+        patch = fixture()
+        patch["patcher"]["boxes"][4]["box"]["patcher"]["openinpresentation"] = 1
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn("~ patcher root/p inner: openinpresentation - -> 1", lines)
+
+    def test_patcher_rect_is_layout_and_ignored_unless_requested(self):
+        patch = fixture()
+        patch["patcher"]["rect"] = [1, 2, 300, 200]
+        code, lines, _ = self.diff(patch)
+        self.assertEqual((code, lines), (0, ["same except layout (1)"]))
+        code, lines, _ = self.diff(patch, "--layout")
+        self.assertEqual(code, 1)
+        self.assertIn("~ patcher root: rect - -> [1, 2, 300, 200]", lines)
+
+    def test_cord_attributes_are_compared(self):
+        patch = fixture()
+        patch["patcher"]["lines"][0]["patchline"]["hidden"] = 1
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn("~ cord root obj-1:0 -> obj-2:0: hidden - -> 1", lines)
+
+    def test_duplicate_ids_are_matched_by_occurrence(self):
+        old = self.write("dup_old.maxpat", device([obj("d", "a"), obj("d", "b")]))
+        new = self.write("dup_new.maxpat", device([obj("d", "a"), obj("d", "c")]))
+        code, lines, _ = self.run_cli(old, "--diff", new)
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ['~ object root id=d class=c: text "b" -> "c"'])
+
+    def test_objects_without_ids_are_compared(self):
+        def bare(text):
+            return {
+                "box": {
+                    "maxclass": "comment",
+                    "text": text,
+                    "patching_rect": [0, 0, 9, 9],
+                }
+            }
+
+        old = self.write("bare_old.maxpat", device([bare("x")]))
+        new = self.write("bare_new.maxpat", device([bare("y")]))
+        code, lines, _ = self.run_cli(old, "--diff", new)
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ['~ object root id=- class=comment: text "x" -> "y"'])
+
+    def test_top_level_keys_outside_patcher_are_compared(self):
+        patch = fixture()
+        patch["appversion"] = {"major": 9}
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn("~ document appversion.major: - -> 9", lines)
+
+    def test_subpatcher_removal_and_addition_are_reported(self):
+        patch = fixture()
+        del patch["patcher"]["boxes"][4]
+        code, lines, _ = self.diff(patch)
+        self.assertEqual(code, 1)
+        self.assertIn("- patcher root/p inner", lines)
+        new = self.write("with_sub.maxpat", fixture())
+        code, lines, _ = self.run_cli(self.write("no_sub.maxpat", patch), "--diff", new)
+        self.assertEqual(code, 1)
+        self.assertIn("+ patcher root/p inner", lines)
+
+    def test_reserialized_file_is_same_content_with_bytes_differing(self):
+        pretty = self.write("pretty.maxpat", fixture())
+        pretty.write_text(json.dumps(fixture(), indent=4), encoding="utf-8")
+        code, lines, _ = self.run_cli(self.old, "--diff", pretty)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            lines,
+            ["same content; file bytes differ (dependencies compared: none)"],
+        )
+
+
+class AmxdDiffTests(MaxQueryTests):
+    def archive(self, name, deps, root=None):
+        root = root if root is not None else json.dumps(fixture()).encode()
+        entries = [("device.json", root), *deps]
+        return self.write(name, amxd_wrap(mxf_bytes(entries)))
+
+    def test_identical_archives_are_same(self):
+        old = self.archive("a.amxd", [("knob.js", b"A")])
+        code, lines, _ = self.run_cli(old, "--diff", old)
+        self.assertEqual((code, lines), (0, ["same"]))
+
+    def test_dependency_content_change_is_reported_not_same(self):
+        old = self.archive("a.amxd", [("knob.js", b"A")])
+        new = self.archive("b.amxd", [("knob.js", b"B")])
+        code, lines, _ = self.run_cli(old, "--diff", new)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("~ dependency knob.js"), lines)
+
+    def test_added_and_removed_dependencies_are_reported(self):
+        old = self.archive("a.amxd", [("knob.js", b"A")])
+        new = self.archive("b.amxd", [("knob.js", b"A"), ("extra.js", b"C")])
+        code, lines, _ = self.run_cli(old, "--diff", new)
+        self.assertEqual(code, 1)
+        self.assertIn("+ dependency extra.js", lines)
+        code, lines, _ = self.run_cli(new, "--diff", old)
+        self.assertEqual(code, 1)
+        self.assertIn("- dependency extra.js", lines)
+
+    def test_same_graph_with_different_archive_bytes_is_not_plain_same(self):
+        old = self.archive("a.amxd", [("knob.js", b"A")])
+        new = self.archive(
+            "b.amxd", [("knob.js", b"A")], root=json.dumps(fixture(), indent=4).encode()
+        )
+        code, lines, _ = self.run_cli(old, "--diff", new)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            lines,
+            ["same content; file bytes differ (dependencies compared: knob.js)"],
+        )
+
+
+class PathFilterTests(MaxQueryTests):
+    def setUp(self):
+        super().setUp()
+        self.path = self.write(
+            "sub.maxpat",
+            device(
+                [
+                    obj("obj-1", "loadbang", varname="dup"),
+                    nested(
+                        "obj-9",
+                        "p sub",
+                        [obj("obj-8", "print", varname="dup"), obj("obj-7", "trigger")],
+                        [cord("obj-7", 0, "obj-8", 0)],
+                    ),
+                ]
+            ),
+        )
+
+    def test_ambiguity_message_prints_a_path_command_per_candidate(self):
+        code, _, err = self.run_cli(self.path, "--cords", "dup")
+        self.assertEqual(code, 2)
+        self.assertIn("--cords dup --path root", err)
+        self.assertIn("--cords dup --path 'root/p sub'", err)
+        self.assertIn("python3 -m codex_devtools max query", err)
+
+    def test_path_selects_one_patcher_for_cords(self):
+        code, lines, _ = self.run_cli(
+            self.path, "--cords", "dup", "--path", "root/p sub"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("in inlet 0 <- outlet 0 of id=obj-7"))
+
+    def test_path_filters_object_listings(self):
+        code, lines, _ = self.run_cli(
+            self.path, "--class", "print", "--path", "root/p sub"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            lines, ['root/p sub id=obj-8 class=print text="print" name=dup']
+        )
+
+    def test_unknown_path_exits_one_and_path_with_diff_exits_two(self):
+        code, _, _ = self.run_cli(self.path, "--cords", "dup", "--path", "root/nope")
+        self.assertEqual(code, 1)
+        code, _, _ = self.run_cli(self.path, "--diff", self.path, "--path", "root")
         self.assertEqual(code, 2)
 
 

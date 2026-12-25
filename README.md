@@ -82,17 +82,34 @@ inline subpatcher), id, class, text, and scripting name:
 
 - `--class NAME`, `--name REGEX`, `--text REGEX` filter objects; `--name` also
   matches Live parameter long and short names.
+- `--path PATCHER` (`root` or `root/p sub`) limits `--cords`, object listings,
+  and `--params` to one patcher. It is rejected with `--diff`.
 - `--cords ID_OR_NAME` lists cords into and out of one object. If the id or name
-  matches more than one object, it prints the candidates and exits 2.
+  matches more than one object, it prints a `--path` command for each candidate
+  and exits 2. When two candidates share a patcher, the command uses the id.
 - `--params` lists Live parameters in Parameter Order (ties keep file order):
   type, range or choices, initial value, and the raw unit-style integer.
-- `--diff OTHER` compares two devices, matching objects by patcher path and id.
-  Parameter attributes are reported under `param` lines, not as object changes.
-  Position-only changes are ignored unless `--layout` is given.
+- `--diff OTHER` compares two files with the same patcher walk. Every key is
+  compared by default: box keys and saved attributes (including `valueof`
+  entries beside `parameter_*`), cord keys and attributes, every patcher's own
+  keys (root and subpatchers), top-level JSON keys outside `patcher`, added or
+  removed patchers, and duplicate or id-less boxes (matched by occurrence).
+  Live parameters are reported as `param` lines with every `parameter_*` key.
+  For `.amxd` and MXF archives, dependencies are compared by name and SHA-256;
+  the wrapper device tag and meta value are compared too.
+- Position keys are ignored unless `--layout` is given: `patching_rect`,
+  `presentation_rect`, and the patcher window `rect`. Cord midpoints are
+  compared as content.
 - `--json` emits the results with `count` and `more`; `--limit N` (default 100)
   prints an `N more` line when results are cut.
 
-Exit codes: 0 matches (or `same` for `--diff`), 1 no match (or differences for
+`--diff` prints `same` only when the file bytes are equal. Other no-difference
+results are qualified: `same except layout (N)` (N objects or patchers moved,
+exit 0), or `same content; file bytes differ (dependencies compared: ...)`.
+The second form does not compare archive directory and padding bytes, JSON
+whitespace, or key order.
+
+Exit codes: 0 matches (or a `same` line for `--diff`), 1 no match (or differences for
 `--diff`), 2 unreadable file, invalid regex, ambiguous `--cords`, or incompatible
 options. These are saved-graph facts only, not Max or Live behavior.
 

@@ -134,6 +134,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="regex on scripting name or Live parameter long/short name",
     )
     query.add_argument("--text", metavar="REGEX", help="regex on object text")
+    query.add_argument(
+        "--path",
+        dest="patcher_path",
+        metavar="PATCHER",
+        help="patcher path such as root or 'root/p sub' (applies to --cords, object listings, --params)",
+    )
     query_modes = query.add_mutually_exclusive_group()
     query_modes.add_argument(
         "--cords",
@@ -154,7 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument(
         "--layout",
         action="store_true",
-        help="with --diff, also count position-only changes",
+        help="with --diff, report position-only changes too",
     )
     query.add_argument(
         "--limit", type=int, default=100, help="maximum result lines (default 100)"
@@ -2019,6 +2025,7 @@ def main(argv: list[str] | None = None) -> int:
                 diff=args.diff,
                 layout=args.layout,
                 limit=args.limit,
+                patcher_path=args.patcher_path,
             )
             if args.json:
                 _json_out(payload)
