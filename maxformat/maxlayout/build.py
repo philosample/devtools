@@ -297,6 +297,10 @@ def build(spec, name=None):
     for o in objs:
         if "id" not in o:
             raise SystemExit(f"object without id: {o}")
+        if o["id"] in ids:
+            raise SystemExit(
+                f"duplicate object id {o['id']!r}: every object needs its own id"
+            )
         ids[o["id"]] = new_id()
     for o in objs:
         by_spec[o["id"]] = make_box(o, ids[o["id"]])
@@ -508,6 +512,15 @@ def main():
     ap.add_argument("--theme", help="override spec theme")
     ap.add_argument("--png", help="also render a preview PNG here (macOS)")
     a = ap.parse_args()
+    from . import render
+
+    outputs = [a.output]
+    if a.png:
+        outputs += [a.png, os.path.splitext(a.png)[0] + ".svg"]
+    try:
+        render.check_output_paths(a.spec, outputs)
+    except ValueError as exc:
+        ap.error(str(exc))
     spec = read_json(a.spec)
     if a.theme:
         spec["theme"] = a.theme

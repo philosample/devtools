@@ -482,12 +482,23 @@ def compare(before_doc, after_doc, recurse=True):
                     )
                 via_trigger |= {(src[0], src[1], d[0], d[1]) for d in fired}
         # A cord replaced by an inserted [s name] -> [r name] pair is the same connection.
-        via_sr = set()
+        via_sr, mc_sr = set(), set()
         pairs = sr_pairs(P, Q)
         for l in P.lines:
             if l.dst[0] in pairs:
-                via_sr |= {(l.src[0], l.src[1], d[0], d[1]) for d in pairs[l.dst[0]]}
-        for c in sorted(cb - ca - via_trigger - via_sr):
+                cords = {(l.src[0], l.src[1], d[0], d[1]) for d in pairs[l.dst[0]]}
+                src = Q.by_id.get(l.src[0])
+                # a signal send~/receive~ pair cannot carry the channels of a multichannel cord
+                if src is not None and net_kind(src, l.src[1]) == "mc":
+                    mc_sr |= cords
+                else:
+                    via_sr |= cords
+        for c in sorted(mc_sr):
+            probs["lost_cords"].append(
+                f"{P.path}: multichannel cord {c} replaced by a "
+                f"signal send/receive pair (channels lost)"
+            )
+        for c in sorted(cb - ca - via_trigger - via_sr - mc_sr):
             probs["lost_cords"].append(f"{P.path}: removed {c}")
         for c in sorted(ca - cb):
             # new cords are fine if they come from inserted trigger objects

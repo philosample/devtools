@@ -922,6 +922,8 @@ def _token(b):
 def insert_sends(P, lines):
     """Replace each cord with a send/receive pair named source-destination
     (#0-startwindow-dac), the way the user does it by hand. Audio uses send~/receive~.
+    Multichannel cords are left as they are: a send~ pair carries one signal, and the
+    channel count needed for mc.send~/mc.receive~ cannot be verified from the patch.
     #0 keeps the name private to this patcher instance."""
     used = {
         str(b.text).split()[1]
@@ -933,7 +935,10 @@ def insert_sends(P, lines):
     done = 0
     for ln in lines:
         s, t = P.by_id[ln.src[0]], P.by_id[ln.dst[0]]
-        audio = net_kind(s, ln.src[1]) in ("audio", "mc")
+        kind = net_kind(s, ln.src[1])
+        if kind == "mc":
+            continue
+        audio = kind == "audio"
         name = f"#0-{_token(s)}-{_token(t)}"
         k = 2
         while name in used:

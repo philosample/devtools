@@ -98,6 +98,18 @@ class Build(unittest.TestCase):
         with self.assertRaises(SystemExit):
             build.build(spec)
 
+    def test_rejects_duplicate_object_ids_before_emitting_boxes(self):
+        spec = {
+            "objects": [
+                {"id": "x", "text": "cycle~ 440"},
+                {"id": "x", "text": "gain~"},
+            ],
+            "cords": [],
+        }
+        with self.assertRaises(SystemExit) as cm:
+            build.build(spec)
+        self.assertIn("duplicate object id", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
