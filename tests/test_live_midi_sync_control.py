@@ -1065,7 +1065,13 @@ do {
             self.assertEqual(report["phase"], "baseline-validation")
             self.assertIn("freshness window", report["error"])
             native.assert_not_called()
-            with self.assertRaisesRegex(ValueError, "only for restore"):
+            with (
+                patch(
+                    "codex_devtools.live_midi_sync_control.platform.system",
+                    return_value="Darwin",
+                ),
+                self.assertRaisesRegex(ValueError, "only for restore"),
+            ):
                 run_live_midi_sync(
                     58198,
                     expected_bundle_id="com.ableton.live",

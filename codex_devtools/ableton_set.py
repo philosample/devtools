@@ -7,6 +7,7 @@ import hashlib
 import io
 import re
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path, PureWindowsPath
 
 from .maxfiles import sha256
@@ -71,7 +72,7 @@ def _read_set(path: Path) -> tuple[Path, bytes, bytes]:
                         f"decompressed Set XML exceeds the {MAX_SET_XML_BYTES}-byte limit"
                     )
                 chunks.append(chunk)
-    except (gzip.BadGzipFile, EOFError, OSError) as exc:
+    except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
         raise ValueError(
             f"selected .als gzip stream is malformed or truncated: {exc}"
         ) from exc
