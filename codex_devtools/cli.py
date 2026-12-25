@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .deploy import apply_plan, make_plan, rollback, verify_plan
+from .max_ref import SECTIONS as MAX_REF_SECTIONS
 from .maxfiles import decode_file, extract_archive, graph_report, inventory, sha256
 from .test_runner import DEFAULT_LINES, DEFAULT_TIMEOUT_SECONDS, run_tests
 from .wait import (
@@ -118,6 +119,55 @@ def build_parser() -> argparse.ArgumentParser:
     amxd_check.add_argument(
         "--json", action="store_true", help="emit machine-readable JSON"
     )
+    query = max_sub.add_parser(
+        "query",
+        help="read-only object, cord, parameter, and two-device queries over a Max file",
+    )
+    query.add_argument("path", type=Path)
+    query.add_argument(
+        "--class",
+        dest="class_name",
+        metavar="NAME",
+        help="exact object class (newobj first token, or maxclass)",
+    )
+    query.add_argument(
+        "--name",
+        metavar="REGEX",
+        help="regex on scripting name or Live parameter long/short name",
+    )
+    query.add_argument("--text", metavar="REGEX", help="regex on object text")
+    query.add_argument(
+        "--path",
+        dest="patcher_path",
+        metavar="PATCHER",
+        help="patcher path such as root or 'root/p sub' (applies to --cords, object listings, --params)",
+    )
+    query_modes = query.add_mutually_exclusive_group()
+    query_modes.add_argument(
+        "--cords",
+        metavar="ID_OR_NAME",
+        help="cords into and out of one object (id or scripting name)",
+    )
+    query_modes.add_argument(
+        "--params",
+        action="store_true",
+        help="Live parameters in Parameter Order (honors --name)",
+    )
+    query_modes.add_argument(
+        "--diff",
+        metavar="OTHER",
+        type=Path,
+        help="objects, cords, and parameters that differ from another device",
+    )
+    query.add_argument(
+        "--layout",
+        action="store_true",
+        help="with --diff, report position-only changes too",
+    )
+    query.add_argument(
+        "--limit", type=int, default=100, help="maximum result lines (default 100)"
+    )
+    query.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     package = max_sub.add_parser(
         "package-m4l-candidate",
         help="build an unfrozen M4L MIDI-effect candidate with declared sidecars",
@@ -158,6 +208,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview.add_argument(
         "--out", type=Path, help="new SVG output path; refuses overwrite"
+    )
+    ref = max_sub.add_parser(
+        "ref",
+        help="show inlets, outlets, messages, and attributes from installed Max reference pages",
+    )
+    ref.add_argument(
+        "object", help="object name, e.g. the page name without .maxref.xml"
+    )
+    ref.add_argument(
+        "--refpages",
+        type=Path,
+        help="refpages folder holding max-ref and m4l-ref (default: search /Applications)",
+    )
+    ref.add_argument(
+        "--section",
+        choices=MAX_REF_SECTIONS,
+        help="print one section in full, with digests and clipped descriptions",
     )
     hash_cmd = commands.add_parser("hash", help="hash a source tree")
     hash_sub = hash_cmd.add_subparsers(dest="action", required=True)
@@ -2026,6 +2093,31 @@ def main(argv: list[str] | None = None) -> int:
                     f"{summary['warnings']} warnings, {summary['codeboxes']} codeboxes"
                 )
             return 1 if report["summary"]["errors"] else 0
+        if args.group == "max" and args.action == "query":
+            from .max_query import run_query
+
+            code, payload = run_query(
+                args.path,
+                class_name=args.class_name,
+                name=args.name,
+                text=args.text,
+                cords=args.cords,
+                params=args.params,
+                diff=args.diff,
+                layout=args.layout,
+                limit=args.limit,
+                patcher_path=args.patcher_path,
+            )
+            if args.json:
+                _json_out(payload)
+            else:
+                for record in payload["results"]:
+                    print(record["line"])
+                if payload["more"]:
+                    print(f"{payload['more']} more")
+            if payload["message"]:
+                print(payload["message"], file=sys.stderr)
+            return code
         if args.group == "max" and args.action == "package-m4l-candidate":
             from .m4l_package import package_m4l_candidate
 
@@ -2046,6 +2138,10 @@ def main(argv: list[str] | None = None) -> int:
             result = max_preview(args.path, args.out)
             _json_out(result)
             return 0
+        if args.group == "max" and args.action == "ref":
+            from .max_ref import run_ref
+
+            return run_ref(args.object, args.refpages, args.section)
         if args.group == "hash" and args.action == "manifest":
             result = _manifest(args.path, args.out)
             args.out.parent.mkdir(parents=True, exist_ok=True)

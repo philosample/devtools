@@ -53,7 +53,7 @@ python3 -m codex_devtools window capture --pid 1234 \
 
 | Area | Entry points and documentation |
 | --- | --- |
-| Max files | `max inspect`, `max extract`, `max validate`, `max amxd-check`, `max preview`, `max package-m4l-candidate`. See [archive and graph behavior](#archive-and-graph-behavior), [inline inputs](docs/MAX-INLINE-INPUTS.md), [read-only AMXD check](docs/MAX-AMXD-CHECK.md), [static preview](docs/MAX-PREVIEW.md), and [offline candidate packaging](docs/M4L-PACKAGING.md). |
+| Max files | `max inspect`, `max extract`, `max validate`, `max query`, `max amxd-check`, `max preview`, `max ref`, `max package-m4l-candidate`. See [read-only queries](#read-only-max-queries), [installed reference pages](#max-reference-pages), and [archive and graph behavior](#archive-and-graph-behavior), [inline inputs](docs/MAX-INLINE-INPUTS.md), [read-only AMXD check](docs/MAX-AMXD-CHECK.md), [static preview](docs/MAX-PREVIEW.md), and [offline candidate packaging](docs/M4L-PACKAGING.md). |
 | Ableton Sets | `ableton inspect-set-device-refs` and `ableton copy-with-device-ref` inspect or explicitly retarget selected references in an owned sibling copy. See [Set references and copy modes](docs/ABLETON-SET-DEVICE-REFS.md). |
 | Live on macOS | `ax` covers [snapshots](docs/AX-SNAPSHOT.md), [settings navigation](docs/LIVE-SETTINGS-TAB.md), [MIDI inputs](docs/LIVE-MIDI-INPUTS-CONTROL.md), [MIDI Output Sync and explicitly approved paired historical restore](docs/LIVE-MIDI-SYNC-CONTROL.md), [capture switch verification](docs/STUDIO-CAPTURE-AX.md), [transport and focus](docs/LIVE-TRANSPORT-CONTROL.md), [Set open](docs/LIVE-SET-OPEN.md), [Save As](docs/LIVE-SET-SAVE-AS.md), and [Set lifecycle](docs/LIVE-SET-LIFECYCLE.md). Native CUA sessions can also use the [standalone Save As helper](docs/CUA-LIVE-SAVE-AS.md). |
 | Window evidence | `window capture` saves a PNG for one exact PID-owned, visible window title. See [exact-window PNG capture](docs/WINDOW-CAPTURE.md). |
@@ -74,6 +74,62 @@ bounds. `max extract` preserves exact entry bytes and refuses unsafe,
 duplicate, or existing output paths. `max validate` checks JSON graph
 structure and port references. Native object behavior, loading, and MIDI
 require separate evidence.
+
+### Max reference pages
+
+`max ref OBJECT` reads installed `*.maxref.xml` pages from the `max-ref` and
+`m4l-ref` folders. It prints the object's inlets, outlets, messages, and
+attributes, with each attribute's type and default. Descriptions are not
+printed by default. The command writes no files and launches nothing.
+
+- `--refpages PATH` names a refpages folder that contains `max-ref` or
+  `m4l-ref`. Without it, the search covers `/Applications/*.app`: standalone
+  `Max.app` comes first, then `Ableton Live 12 Beta.app`, then other `.app`
+  bundles in name order. Each is checked at its bundled
+  `C74/docs/refpages` path. An explicit path is never replaced by a search.
+- `--section {inlets,outlets,messages,attributes}` prints one section in full,
+  with digests and descriptions clipped to 240 characters.
+- Exit codes: 0 for a found object, 1 for an unknown name (near matches go to
+  stderr), and 2 for no reference folder or an unreadable page.
+
+### Read-only Max queries
+
+`max query FILE` reads a `.maxpat`, `.amxd`, or MXF file and never writes.
+Each result is one line with its patcher path (`root`, or `root/<label>` for an
+inline subpatcher), id, class, text, and scripting name:
+
+- `--class NAME`, `--name REGEX`, `--text REGEX` filter objects; `--name` also
+  matches Live parameter long and short names.
+- `--path PATCHER` (`root` or `root/p sub`) limits `--cords`, object listings,
+  and `--params` to one patcher. It is rejected with `--diff`.
+- `--cords ID_OR_NAME` lists cords into and out of one object. If the id or name
+  matches more than one object, it prints a `--path` command for each candidate
+  and exits 2. When two candidates share a patcher, the command uses the id.
+- `--params` lists Live parameters in Parameter Order (ties keep file order):
+  type, range or choices, initial value, and the raw unit-style integer.
+- `--diff OTHER` compares two files with the same patcher walk. Every key is
+  compared by default: box keys and saved attributes (including `valueof`
+  entries beside `parameter_*`), cord keys and attributes, every patcher's own
+  keys (root and subpatchers), top-level JSON keys outside `patcher`, added or
+  removed patchers, and duplicate or id-less boxes (matched by occurrence).
+  Live parameters are reported as `param` lines with every `parameter_*` key.
+  For `.amxd` and MXF archives, dependencies are compared by name and SHA-256;
+  the wrapper device tag and meta value are compared too.
+- Position keys are ignored unless `--layout` is given: `patching_rect`,
+  `presentation_rect`, and the patcher window `rect`. Cord midpoints are
+  compared as content.
+- `--json` emits the results with `count` and `more`; `--limit N` (default 100)
+  prints an `N more` line when results are cut.
+
+`--diff` prints `same` only when the file bytes are equal. Other no-difference
+results are qualified: `same except layout (N)` (N objects or patchers moved,
+exit 0), or `same content; file bytes differ (dependencies compared: ...)`.
+The second form does not compare archive directory and padding bytes, JSON
+whitespace, or key order.
+
+Exit codes: 0 matches (or a `same` line for `--diff`), 1 no match (or differences for
+`--diff`), 2 unreadable file, invalid regex, ambiguous `--cords`, or incompatible
+options. These are saved-graph facts only, not Max or Live behavior.
 
 ### Worktree ownership
 
