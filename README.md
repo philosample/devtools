@@ -86,9 +86,27 @@ missing or changed worktrees. The default registry is
 
 `register` and `update` accept a positive PR number or a same-repository HTTPS
 GitHub pull URL for `origin`. The owner runs `release` when work is complete.
-`cleanup` requires explicit release, unchanged clean state including ignored
-files, and a GitHub-verified merge at the exact recorded PR head. Issue and PR
-records carry execution status.
+`finish --pr N` runs `update`, `release` and `cleanup` in one step; every guard
+runs before anything is written, so a refusal leaves the registry unchanged.
+`cleanup` requires explicit release, a GitHub-verified merge at the exact
+recorded PR head, and no changes except ignored cache entries (`__pycache__`,
+`.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.DS_Store`, `*.pyc`). Cache
+symlinks and caches containing symlinks still refuse; cache entries are deleted
+without following links before a normal `git worktree remove`.
+`sweep` is a dry run unless `--apply` is given. It scans only the repositories
+that have registry entries, including their linked worktrees that are not
+registered; unregistered worktrees have empty owner and PR fields in their
+records. It removes only worktrees that are not the main checkout, unlocked, not
+detached, not on the repository's default branch, clean apart from caches, idle
+for at least `--idle-days` (default 3) by the newest file mtime or HEAD reflog
+mtime (the git index is ignored), with no open files (`lsof`), not a symlink
+target from another worktree, and whose HEAD is the head of a merged GitHub PR.
+Merged PR heads (up to 20000 per repository), symlink targets and the default
+branch are read once per run. Before each removal the live checks (worktree
+list, mtime, git status and cache plan, open files, HEAD and branch) run again,
+and a restore record (repository, path, branch, head, owner, PR) is first
+appended to `worktree-restore-records.json` beside the registry. Branches are
+kept. Issue and PR records carry execution status.
 
 ## Development checks
 
