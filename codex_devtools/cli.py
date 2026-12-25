@@ -101,6 +101,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="preflight pcontrol cords to actual dedicated inlets in inline p subpatches",
     )
+    amxd_check = max_sub.add_parser(
+        "amxd-check",
+        help="read-only static checks of built AMXD files (ports, shared names, parameters, gate defaults, gen~ codeboxes)",
+    )
+    amxd_check.add_argument("paths", nargs="+", type=Path, help="AMXD file(s) to check")
+    amxd_check.add_argument(
+        "--json", action="store_true", help="emit machine-readable JSON"
+    )
     package = max_sub.add_parser(
         "package-m4l-candidate",
         help="build an unfrozen M4L MIDI-effect candidate with declared sidecars",
@@ -1799,6 +1807,36 @@ def main(argv: list[str] | None = None) -> int:
                 if not result["errors"]:
                     print("OK")
             return 1 if result["errors"] else 0
+        if args.group == "max" and args.action == "amxd-check":
+            from .max_amxd_check import check_files
+
+            report = check_files(args.paths)
+            if args.json:
+                _json_out(report)
+            else:
+                for item in report["files"]:
+                    graph = item["graph"]
+                    counts = (
+                        f", {graph['patchers']} patchers, {graph['boxes']} boxes, {graph['lines']} lines"
+                        if graph
+                        else ""
+                    )
+                    print(f"{item['format'] or 'unreadable'} {item['path']}{counts}")
+                    for error in item["errors"]:
+                        print(f"  error: {error}")
+                    for warning in item["warnings"]:
+                        print(f"  warning: {warning}")
+                    for info in item["info"]:
+                        state = "code present" if info["code_present"] else "no code"
+                        print(
+                            f"  info: codebox {info['id']!r} in {info['path']} ({state})"
+                        )
+                summary = report["summary"]
+                print(
+                    f"summary: {summary['files']} files, {summary['errors']} errors, "
+                    f"{summary['warnings']} warnings, {summary['codeboxes']} codeboxes"
+                )
+            return 1 if report["summary"]["errors"] else 0
         if args.group == "max" and args.action == "package-m4l-candidate":
             from .m4l_package import package_m4l_candidate
 
