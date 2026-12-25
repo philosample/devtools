@@ -71,9 +71,13 @@ on run argv
                 end repeat
             end repeat
             set endedAt to (current date)
+            if name of front window is not captureTitle then error "Focus changed before save; refusing further UI actions"
+            if value of attribute "AXDocument" of w is not expectedDocumentURL then error "Capture document path changed before close"
             keystroke "s" using command down
             delay 0.3
-            keystroke "w" using command down
+            -- Close only this verified capture window through its own control, never the frontmost window.
+            set closeButton to (first button of w whose subrole is "AXCloseButton")
+            perform action "AXPress" of closeButton
             return ((endedAt - startedAt) as text)
         end tell
     end tell

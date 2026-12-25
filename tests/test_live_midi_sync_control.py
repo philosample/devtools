@@ -118,6 +118,19 @@ def historical_pair():
 
 
 class LiveMidiSyncControlTests(unittest.TestCase):
+    def test_baseline_timestamp_keeps_fractional_seconds_for_swift_parser(self):
+        # The native snapshot writes a zero-millisecond fraction; Python's isoformat()
+        # would drop it, and the Swift readBaseline parser requires fractional seconds.
+        observed = snapshot()
+        observed["observed_at_utc"] = "2026-11-02T22:37:31.000Z"
+        result = baseline_from_snapshot(
+            observed,
+            expected_pid=58198,
+            expected_bundle_id="com.ableton.live",
+            expected_count=len(VALUES),
+        )
+        self.assertEqual(result["observed_at_utc"], "2026-11-02T22:37:31.000Z")
+
     def test_complete_snapshot_builds_sorted_exact_baseline(self):
         result = baseline()
         self.assertEqual(result["expected_output_count"], 3)
@@ -1065,7 +1078,13 @@ do {
             self.assertEqual(report["phase"], "baseline-validation")
             self.assertIn("freshness window", report["error"])
             native.assert_not_called()
-            with self.assertRaisesRegex(ValueError, "only for restore"):
+            with (
+                patch(
+                    "codex_devtools.live_midi_sync_control.platform.system",
+                    return_value="Darwin",
+                ),
+                self.assertRaisesRegex(ValueError, "only for restore"),
+            ):
                 run_live_midi_sync(
                     58198,
                     expected_bundle_id="com.ableton.live",

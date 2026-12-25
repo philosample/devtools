@@ -178,6 +178,15 @@ class AbletonSetDeviceReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "DTD and entity"):
             inspect_set_device_refs(self.set_path)
 
+    def test_corrupt_deflate_after_valid_gzip_header_is_controlled_error(self):
+        # A valid gzip header followed by an invalid DEFLATE block raises
+        # zlib.error, which must surface as the controlled ValueError path.
+        self.set_path.write_bytes(
+            bytes.fromhex("1f8b0800000000000003") + b"\x07" + b"\0" * 8
+        )
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            inspect_set_device_refs(self.set_path)
+
     def test_rejects_decompression_limit_and_bad_expectation_pair(self):
         from codex_devtools import ableton_set
 

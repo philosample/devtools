@@ -181,6 +181,47 @@ def transport_report(path, action, *, seconds=None, status="complete"):
 
 
 class LiveTransportControlTests(unittest.TestCase):
+    def test_receipt_set_url_matches_native_encoding_of_same_local_file(self):
+        set_path = Path("/private/tmp/Bob's Set + A;B.als")
+        report = transport_report(set_path, "inspect")
+        # Foundation's absoluteString leaves these characters raw, while
+        # Path.as_uri() percent-encodes them; both name the same local file.
+        report["set_url"] = "file:///private/tmp/Bob's%20Set%20+%20A;B.als"
+        self.assertTrue(
+            _valid_report(
+                report,
+                action="inspect",
+                pid=PID,
+                bundle_id=BUNDLE,
+                set_path=set_path,
+                play_for_seconds=None,
+                returncode=0,
+            )
+        )
+
+    def test_receipt_set_url_still_rejects_other_files_and_hosts(self):
+        set_path = Path("/private/tmp/Bob's Set.als")
+        for set_url in (
+            "file:///private/tmp/Bob%27s%20Set%20Other.als",
+            "file://remote-host/private/tmp/Bob%27s%20Set.als",
+            "https:///private/tmp/Bob%27s%20Set.als",
+            "file:///private/tmp/Bob%27s%20Set.als?x=1",
+        ):
+            report = transport_report(set_path, "inspect")
+            report["set_url"] = set_url
+            self.assertFalse(
+                _valid_report(
+                    report,
+                    action="inspect",
+                    pid=PID,
+                    bundle_id=BUNDLE,
+                    set_path=set_path,
+                    play_for_seconds=None,
+                    returncode=0,
+                ),
+                set_url,
+            )
+
     def test_explicit_read_or_mutate_action_still_requires_execute(self):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as temporary:
             root = Path(temporary)

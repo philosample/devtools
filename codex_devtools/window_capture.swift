@@ -176,7 +176,8 @@ func main() {
             "status": "captured",
             "target": [
                 "pid": Int(options.pid), "owner_name": selected["owner_name"] ?? "",
-                "window_id": options.windowID, "title": options.title
+                "window_id": options.windowID, "title": options.title,
+                "bounds": selected["bounds"] ?? NSNull()
             ],
             "output": options.output
         ])

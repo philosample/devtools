@@ -151,19 +151,7 @@ def reconcile(
     runtime = discover_node()
     if not runtime["available"]:
         raise ValueError("actual Node prerequisite unavailable")
-    actor = root / "reconciliation-actor"
-    actor.mkdir(mode=0o700)  # Never clear another operator's actor, even after a crash.
     attempt = str(uuid.uuid4())
-    actor_identity = {"attempt": attempt, "old_identity": identity}
-    _json(actor / "identity.json", actor_identity)
-    # Every failure after admission leaves the reconciliation actor as a fence.
-    evidence_output.mkdir(mode=0o700)
-    before_dir = evidence_output / "before"
-    before_dir.mkdir(mode=0o700)
-    for name, data in before.items():
-        destination = before_dir / name
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write(destination, data)
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in before.items()}
     intent = {
         "schema": "codex-harness-reconciliation/v1",
@@ -183,8 +171,24 @@ def reconcile(
         "claim": "operator assertion only; no liveness, unload or domain proof",
         "old_command_outcome": "unchanged; no completion or cancellation asserted",
     }
+    # Size the exact bytes the runner will read before any admission or mutation.
+    intent_bytes = (json.dumps(intent, indent=2, allow_nan=False) + "\n").encode()
+    if len(intent_bytes) > 65536:
+        raise ValueError("reconciliation intent exceeds the runner read limit")
+    actor = root / "reconciliation-actor"
+    actor.mkdir(mode=0o700)  # Never clear another operator's actor, even after a crash.
+    actor_identity = {"attempt": attempt, "old_identity": identity}
+    _json(actor / "identity.json", actor_identity)
+    # Every failure after admission leaves the reconciliation actor as a fence.
+    evidence_output.mkdir(mode=0o700)
+    before_dir = evidence_output / "before"
+    before_dir.mkdir(mode=0o700)
+    for name, data in before.items():
+        destination = before_dir / name
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write(destination, data)
     _write(evidence_output / "expected-pins.json", pin_bytes)
-    _json(evidence_output / "intent.json", intent)
+    _write(evidence_output / "intent.json", intent_bytes)
     try:
         if _bytes(expected_pins) != pin_bytes:
             raise ValueError("independent expected pins changed after snapshot")

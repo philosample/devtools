@@ -21,6 +21,7 @@ from codex_devtools.live_document_capture import (
     _launch_matches_generation,
     _launch_milliseconds,
     capture,
+    capture_editor,
 )
 
 PID = 4242
@@ -560,6 +561,33 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
                     manifest["track_selection_observation"]["status"],
                     {"partial", "malformed"},
                 )
+
+    def test_track_selection_unreadable_identifier_pair_is_not_verified(self):
+        # A trailing Track row and Mixer whose identifiers failed to read must not be
+        # silently dropped from the inventory, which would otherwise verify as complete.
+        tree = self.selection_tree({1}, count=24)
+        elements = tree[0]["elements"]
+        for offset, role in ((48, "AXRow"), (49, "AXGroup")):
+            elements.append(
+                {
+                    "index": offset,
+                    "depth": 2,
+                    "role": role,
+                    "title": "25-MIDI",
+                    "attribute_errors": {"identifier": -25205},
+                }
+            )
+        args = self.selection_args()
+        args[args.index("--expected-track-ordinal-one-based") + 1] = "1"
+        args[args.index("--expected-track-title") + 1] = "1-MIDI"
+        self.output = self.root / "selection-unreadable-identifier"
+        self.ax_mutations = [{"trees": tree}, {"trees": tree}]
+        self.extra_args = args
+        code, _, stderr, manifest, _, _ = self._run()
+        self.assertEqual(code, 0, stderr)
+        self.assertNotEqual(
+            manifest["track_selection_observation"]["status"], "verified"
+        )
 
     def test_track_selection_pin_drift_or_wrong_hash_fails_before_capture(self):
         self.extra_args = self.selection_args()
@@ -1439,6 +1467,34 @@ class LiveDocumentCaptureCliTests(unittest.TestCase):
             )
         self.assertEqual(code, 2)
         self.assertIn("requires --editor-title", stderr.getvalue())
+
+    def test_editor_title_matching_resolved_set_stem_is_refused_before_sampling(self):
+        # The alias basename differs from the resolved Set; the editor title must not
+        # equal the resolved Set window title, which the AX matcher uses.
+        alias = self.root / "Alias Name.als"
+        alias.symlink_to(self.set_path)
+        with (
+            patch(
+                "codex_devtools.live_document_capture._live_build",
+                return_value=("12.4.25b4", "12345"),
+            ),
+            patch(
+                "codex_devtools.live_document_capture._editor_sample",
+                side_effect=AssertionError("editor sample reached"),
+            ) as sample,
+            self.assertRaisesRegex(ValueError, "distinct exact title"),
+        ):
+            capture_editor(
+                PID,
+                alias,
+                TITLE,
+                self.root / "bundle-alias",
+                expected_generation=self.generation,
+                expected_set_sha256=SET_HASH,
+                expected_live_version="12.4.25b4",
+                expected_live_build="12345",
+            )
+        sample.assert_not_called()
 
     def test_editor_mode_refuses_document_ambiguity_modal_and_generation_drift(self):
         for index, (kwargs, error) in enumerate(

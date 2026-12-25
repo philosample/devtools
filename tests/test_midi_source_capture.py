@@ -399,6 +399,30 @@ class SourceCaptureCommandTests(unittest.TestCase):
                 self.assertFalse(result.get("ready_validated", False), mode)
                 self.assertEqual(ready, [], mode)
 
+    def test_cutoff_gates_whole_callback_lists_and_drains_them_before_snapshot(self):
+        text = (
+            Path(__file__).parents[1] / "codex_devtools" / "midi_source_capture.swift"
+        ).read_text(encoding="utf-8")
+        # A list delivered before the cutoff must be copied in full, so the
+        # cutoff is applied per list and the snapshot waits for in-flight lists.
+        self.assertIn("state.beginCallbackList()", text)
+        self.assertLess(
+            text.index("state.beginCallbackList()"),
+            text.index("for _ in 0..<list.numPackets"),
+        )
+        self.assertIn("defer { state.endCallbackList() }", text)
+        self.assertNotIn(
+            "collectionEndedMonotonicNanoseconds != 0 { return false }", text
+        )
+        finish = text[text.index("func finishCollection()") :]
+        self.assertLess(
+            finish.index("callbacks.wait()"), finish.index("return (packets, byteCount")
+        )
+        self.assertLess(
+            finish.index("callbacks.wait()"),
+            finish.index("collectionEndedMonotonicNanoseconds = DispatchTime"),
+        )
+
     def test_listener_source_has_no_midi_output_or_send_api_and_rejects_oversize_before_copy(
         self,
     ):

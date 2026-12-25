@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from .live_midi_sync_control import (
     _replace_owned_json,
@@ -305,7 +306,7 @@ def read_active_transport_checkpoint(
         or type(target.get("process_generation")) is not int
         or target["process_generation"] <= 0
         or type(target.get("launch_date_epoch_ms")) is not int
-        or checkpoint.get("set_url") != set_path.as_uri()
+        or not _same_set_url(checkpoint.get("set_url"), set_path)
         or not isinstance(checkpoint.get("set_sha256"), str)
         or len(checkpoint["set_sha256"]) != 64
         or any(
@@ -334,6 +335,25 @@ def read_active_transport_checkpoint(
     return checkpoint
 
 
+def _same_set_url(value: object, set_path: Path) -> bool:
+    """Compare a native file URL with a Set path by decoded local path.
+
+    Foundation and Path.as_uri() percent-encode some characters differently
+    (for example apostrophe, plus and semicolon), so serialized URLs are not
+    compared directly.
+    """
+    if not isinstance(value, str):
+        return False
+    parts = urlsplit(value)
+    return (
+        parts.scheme == "file"
+        and parts.netloc == ""
+        and not parts.query
+        and not parts.fragment
+        and Path(unquote(parts.path)) == set_path
+    )
+
+
 def _valid_report(
     report: object,
     *,
@@ -352,7 +372,7 @@ def _valid_report(
         not isinstance(target, dict)
         or target.get("pid") != pid
         or target.get("bundle_identifier") != bundle_id
-        or report.get("set_url") != set_path.as_uri()
+        or not _same_set_url(report.get("set_url"), set_path)
         or report.get("action") != action
         or report.get("clock_id") != CLOCK_ID
         or report.get("read_only") is not (action == "inspect")
@@ -551,7 +571,7 @@ def _valid_focus_report(
         and target.get("pid") == pid
         and target.get("bundle_identifier") == bundle_id
         and target.get("process_generation") == generation
-        and report.get("set_url") == set_path.as_uri()
+        and _same_set_url(report.get("set_url"), set_path)
         and isinstance(window, dict)
         and window.get("identity") == identity
         and window.get("role") == "AXWindow"
@@ -634,7 +654,7 @@ def _valid_focus_pre_action_refusal(
         and target.get("bundle_identifier") == bundle_id
         and type(report.get("target_process_generation")) is int
         and report.get("target_process_generation") == generation
-        and report.get("set_url") == set_path.as_uri()
+        and _same_set_url(report.get("set_url"), set_path)
         and report.get("focus_window_identity") == identity
         and report.get("set_window_identity") == set_window_identity
         and report.get("preflight_sha256") == preflight_hash
@@ -728,7 +748,7 @@ def _valid_position_report(
         and target.get("pid") == pid
         and target.get("bundle_identifier") == bundle_id
         and target.get("process_generation") == generation
-        and report.get("set_url") == set_path.as_uri()
+        and _same_set_url(report.get("set_url"), set_path)
         and isinstance(report.get("set_window_identity"), str)
         and bool(report["set_window_identity"])
         and isinstance(window, dict)
@@ -1499,7 +1519,7 @@ def run_live_transport(
                     or active.get("attempt_id") != attempt_id
                     or active.get("receipt_state") != "active"
                     or active.get("clock_id") != CLOCK_ID
-                    or active.get("set_url") != source_set.as_uri()
+                    or not _same_set_url(active.get("set_url"), source_set)
                     or active.get("set_sha256") != set_sha256
                     or not stat.S_ISREG(current.st_mode)
                     or stat.S_ISLNK(current.st_mode)

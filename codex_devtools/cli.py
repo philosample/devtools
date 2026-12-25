@@ -551,6 +551,11 @@ def build_parser() -> argparse.ArgumentParser:
     save_readiness.add_argument("--set", required=True, type=Path)
     save_readiness.add_argument("--sha256", required=True)
     save_readiness.add_argument("--app", required=True, type=Path)
+    save_readiness.add_argument(
+        "--allow-ui-activation",
+        action="store_true",
+        help="authorize activating Live and opening/cancelling its File menu",
+    )
     save_as = ax_sub.add_parser(
         "live-set-save-as",
         help="preserve an owned Set through one same-process Save As without quit/reopen",
@@ -1577,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
                 set_path=args.set,
                 set_sha256=args.sha256,
                 app_bundle=args.app,
+                allow_ui_activation=args.allow_ui_activation,
             )
             _json_out(result)
             return 1 if result["status"] == "stopped" else 0

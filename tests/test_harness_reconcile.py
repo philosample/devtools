@@ -194,6 +194,25 @@ console.log(mailbox.descriptorPath);
             hashlib.sha256(HELPER.read_bytes()).hexdigest(), reconcile.HELPER_SHA256
         )
 
+    def test_oversized_serialized_intent_is_refused_before_actor_admission(self):
+        descriptor = self.fenced()
+        # Each non-BMP character serializes to 12 ASCII bytes, so 4096 per field
+        # passes the character bound but exceeds the runner's 65536-byte read.
+        emoji = "\U0001f600" * 4096
+        with self.assertRaises(ValueError):
+            reconcile.reconcile(
+                descriptor,
+                self.pins,
+                self.output,
+                assert_target_unloaded=True,
+                reason=emoji,
+                operator_evidence=emoji,
+            )
+        self.assertFalse((self.root / "reconciliation-actor").exists())
+        self.assertFalse(self.output.exists())
+        # A later, ordinary retirement attempt is not blocked by the refusal.
+        self.call(descriptor)
+
     def test_cli_requires_assertion_reason_and_witness(self):
         descriptor = self.fenced()
         for option in ("--assert-target-unloaded", "--reason", "--operator-evidence"):
