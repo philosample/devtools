@@ -6,10 +6,12 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -20,6 +22,7 @@ CACHE_DIR_NAMES = frozenset(
     {"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"}
 )
 CACHE_FILE_NAMES = frozenset({".DS_Store"})
+HINT_GH_TIMEOUT_SECONDS = 5
 
 
 def registry_path() -> Path:
@@ -30,11 +33,13 @@ def registry_path() -> Path:
     return state / "codex-devtools" / "worktrees.json"
 
 
-def _run(*args: str, cwd: Path | None = None) -> str:
+def _run(*args: str, cwd: Path | None = None, timeout: float | None = None) -> str:
     if args and args[0] == "git":
         # Never let a read-only inspection refresh (rewrite) the index.
         args = ("git", "--no-optional-locks", *args[1:])
-    result = subprocess.run(args, cwd=cwd, text=True, capture_output=True, check=False)
+    result = subprocess.run(
+        args, cwd=cwd, text=True, capture_output=True, check=False, timeout=timeout
+    )
     if result.returncode:
         raise ValueError(
             f"{' '.join(args[:3])} failed: {result.stderr.strip() or result.stdout.strip()}"
@@ -577,22 +582,24 @@ def _link_targets(worktree: Path) -> set[str]:
     return targets
 
 
-def _merged_heads(repository: Path) -> dict[str, str]:
+def _merged_heads(repository: Path, timeout: float | None = None) -> dict[str, str]:
     """Map each merged PR's head commit to its PR number (one GitHub repository)."""
+    command = (
+        "gh",
+        "pr",
+        "list",
+        "--repo",
+        _github_repo(repository),
+        "--state",
+        "merged",
+        "--limit",
+        "20000",
+        "--json",
+        "number,headRefOid",
+    )
+    # Only pass a timeout when asked, so plain calls keep their original shape.
     rows = json.loads(
-        _run(
-            "gh",
-            "pr",
-            "list",
-            "--repo",
-            _github_repo(repository),
-            "--state",
-            "merged",
-            "--limit",
-            "20000",
-            "--json",
-            "number,headRefOid",
-        )
+        _run(*command) if timeout is None else _run(*command, timeout=timeout)
     )
     heads: dict[str, str] = {}
     for row in rows:
@@ -685,6 +692,41 @@ def _append_restore_record(record: dict) -> None:
         _write(path, records)
 
 
+def merged_owner_hint(owner_chat: str, created: Path) -> str | None:
+    """Stderr hint: merged worktrees of this owner that a sweep would remove.
+
+    Counts registered worktrees of the owner (except `created`) whose branch head
+    is a merged PR head, one gh query per repository. Any failure returns None.
+    """
+    try:
+        created_key = str(created.expanduser().resolve(strict=False))
+        entries = _read(registry_path())["entries"]
+        groups: dict[str, list[str]] = {}
+        for path, entry in entries.items():
+            if entry["owner_chat"] == owner_chat and path != created_key:
+                groups.setdefault(entry["repository"], []).append(path)
+        count = 0
+        for repository, paths in groups.items():
+            heads = _merged_heads(Path(repository), timeout=HINT_GH_TIMEOUT_SECONDS)
+            for path in paths:
+                try:
+                    _, head = _identity(Path(repository), Path(path))
+                except ValueError:
+                    continue
+                if head in heads:
+                    count += 1
+        if not count:
+            return None
+        return (
+            f"{count} merged worktrees of this owner are not removed: "
+            f"python3 -m codex_devtools worktree sweep --owner "
+            f"{shlex.quote(owner_chat)} --apply"
+        )
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        # a hint must never fail or block worktree start
+        return None
+
+
 def _recheck_and_remove(record: dict, shared: dict, idle_days: float) -> str:
     """Re-run the live checks immediately before removal.
 
@@ -751,11 +793,28 @@ def _drop_registry_entries(paths: list[str]) -> None:
         _write(path, data)
 
 
-def sweep(apply: bool = False, idle_days: float = 3.0) -> dict:
+def sweep(
+    apply: bool = False,
+    idle_days: float | None = None,
+    owners: Iterable[str] = (),
+    worktree_paths: Iterable[Path | str] = (),
+) -> dict:
     """Remove merged, clean, idle worktrees of registry repositories. Dry run unless apply.
 
+    `owners` and `worktree_paths` (each optional) restrict candidates to registered
+    worktrees of those owners and/or those paths; both must match when given. With
+    either given, idle_days defaults to 0; otherwise to 3. Every other guard applies.
     Branches are never deleted. Each removal first writes a restore record.
     """
+    owner_scope = set(owners)
+    if any(not owner.strip() for owner in owner_scope):
+        raise ValueError("owner must not be blank")
+    path_scope = {
+        str(Path(path).expanduser().resolve(strict=False)) for path in worktree_paths
+    }
+    scoped = bool(owner_scope or path_scope)
+    if idle_days is None:
+        idle_days = 0.0 if scoped else 3.0
     if idle_days < 0:
         raise ValueError("idle days cannot be negative")
     now = time.time()
@@ -796,6 +855,14 @@ def sweep(apply: bool = False, idle_days: float = 3.0) -> dict:
     kept: dict[str, list[dict]] = {}
     candidates: list[dict] = []
     for path, (repository, fields, mtime) in snapshot.items():
+        if scoped:
+            entry = entries.get(path)
+            if entry is None:
+                continue
+            if owner_scope and entry["owner_chat"] not in owner_scope:
+                continue
+            if path_scope and path not in path_scope:
+                continue
         ctx = {
             "now": now,
             "idle_days": idle_days,
@@ -823,6 +890,7 @@ def sweep(apply: bool = False, idle_days: float = 3.0) -> dict:
     return {
         "mode": "apply" if apply else "dry-run",
         "idle_days": idle_days,
+        "scope": {"owners": sorted(owner_scope), "worktrees": sorted(path_scope)},
         "repository_errors": errors,
         "removable": {
             "count": len(candidates),

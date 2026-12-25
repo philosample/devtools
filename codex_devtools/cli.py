@@ -900,7 +900,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="remove merged, clean, idle registered worktrees (dry run by default)",
     )
     wt_sweep.add_argument("--apply", action="store_true")
-    wt_sweep.add_argument("--idle-days", type=float, default=3.0)
+    wt_sweep.add_argument(
+        "--idle-days",
+        type=float,
+        default=None,
+        help="minimum idle days (default 3; 0 when --owner or --worktree is given)",
+    )
+    wt_sweep.add_argument(
+        "--owner",
+        action="append",
+        help="only registered worktrees of this owner chat (repeatable)",
+    )
+    wt_sweep.add_argument(
+        "--worktree",
+        action="append",
+        type=Path,
+        help="only this registered worktree path (repeatable)",
+    )
     worktree_sub.add_parser("audit", help="read-only inventory of registered worktrees")
     pr = commands.add_parser(
         "pr", help="check pull-request readiness or explicitly merge a reviewed head"
@@ -1036,6 +1052,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.story,
                     args.plan,
                 )
+                hint = worktrees.merged_owner_hint(args.owner_chat, args.worktree)
+                if hint:
+                    print(hint, file=sys.stderr)
             elif args.action == "register":
                 result = worktrees.register(
                     args.repository,
@@ -1056,7 +1075,12 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "finish":
                 result = worktrees.finish(args.worktree, args.owner_chat, args.pr)
             elif args.action == "sweep":
-                result = worktrees.sweep(args.apply, args.idle_days)
+                result = worktrees.sweep(
+                    args.apply,
+                    args.idle_days,
+                    args.owner or (),
+                    args.worktree or (),
+                )
             else:
                 result = worktrees.audit()
             _json_out(result)

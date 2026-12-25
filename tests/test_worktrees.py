@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -265,7 +265,7 @@ class WorktreeTests(unittest.TestCase):
         real_run = worktrees._run
         responses = list(merged) or [[]]
 
-        def run(*args: str, cwd=None) -> str:
+        def run(*args: str, cwd=None, timeout=None) -> str:
             if args[0] != "gh":
                 return real_run(*args, cwd=cwd)
             if error:
@@ -279,13 +279,15 @@ class WorktreeTests(unittest.TestCase):
 
         return patch.object(worktrees, "_run", side_effect=run)
 
-    def add_worktree(self, name: str, pr: str = "12") -> tuple[Path, str]:
+    def add_worktree(
+        self, name: str, pr: str = "12", owner: str = "chat-1"
+    ) -> tuple[Path, str]:
         path = self.root / name
         git("worktree", "add", "-b", f"codex/{name}", str(path), "main", cwd=self.repo)
         (path / f"{name}.txt").write_text(name)
         git("add", f"{name}.txt", cwd=path)
         git("commit", "-m", name, cwd=path)
-        worktrees.register(self.repo, path, "chat-1", "STORY-1", "issue #1", pr=pr)
+        worktrees.register(self.repo, path, owner, "STORY-1", "issue #1", pr=pr)
         return path, git("rev-parse", "HEAD", cwd=path)
 
     def prepare_release(self) -> dict:
@@ -630,6 +632,117 @@ class WorktreeTests(unittest.TestCase):
             code = main(["worktree", "sweep"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output.getvalue())["mode"], "dry-run")
+
+    def test_sweep_owner_scope_removes_only_that_owner_without_idle_wait(self) -> None:
+        mine, mine_head = self.add_worktree("mine", pr="12")
+        other, other_head = self.add_worktree("other", pr="13", owner="chat-2")
+        pr_list = [
+            {"number": 12, "headRefOid": mine_head},
+            {"number": 13, "headRefOid": other_head},
+        ]
+        with self.fake_gh(merged=[pr_list]):
+            dry = worktrees.sweep(apply=False, owners=["chat-1"])
+        self.assertEqual(dry["idle_days"], 0)
+        self.assertEqual(dry["removable"]["worktrees"], [str(mine.resolve())])
+        with self.fake_gh(merged=[pr_list]):
+            applied = worktrees.sweep(apply=True, owners=["chat-1"])
+        self.assertEqual(applied["removed"]["worktrees"], [str(mine.resolve())])
+        self.assertFalse(mine.exists())
+        self.assertTrue(other.exists())
+
+    def test_sweep_worktree_scope_keeps_unsafe_and_unnamed_worktrees(self) -> None:
+        named, named_head = self.add_worktree("named", pr="12")
+        dirty, dirty_head = self.add_worktree("dirty", pr="13")
+        (dirty / "scratch.txt").write_text("uncommitted\n")
+        pr_list = [
+            {"number": 12, "headRefOid": named_head},
+            {"number": 13, "headRefOid": dirty_head},
+        ]
+        with self.fake_gh(merged=[pr_list]):
+            scoped = worktrees.sweep(apply=False, worktree_paths=[named])
+        self.assertEqual(scoped["idle_days"], 0)
+        self.assertEqual(scoped["removable"]["worktrees"], [str(named.resolve())])
+        self.assertNotIn(
+            str(dirty.resolve()), scoped["kept"].get("dirty", {}).get("worktrees", [])
+        )
+        with self.fake_gh(merged=[pr_list]):
+            fresh = worktrees.sweep(apply=False)
+        self.assertEqual(fresh["idle_days"], 3)
+        self.assertEqual(fresh["removable"]["count"], 0)
+        self.assertIn(str(named.resolve()), fresh["kept"]["recently used"]["worktrees"])
+
+    def test_cli_sweep_owner_and_worktree_flags_set_scope(self) -> None:
+        named, named_head = self.add_worktree("named", pr="12")
+        pr_list = [{"number": 12, "headRefOid": named_head}]
+        output = StringIO()
+        with self.fake_gh(merged=[pr_list]), redirect_stdout(output):
+            code = main(
+                ["worktree", "sweep", "--owner", "chat-1", "--worktree", str(named)]
+            )
+        self.assertEqual(code, 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["idle_days"], 0)
+        self.assertEqual(result["removable"]["worktrees"], [str(named.resolve())])
+
+    def start_args(self, name: str, owner: str = "chat-1") -> list[str]:
+        return [
+            "worktree",
+            "start",
+            "--repository",
+            str(self.repo),
+            "--worktree",
+            str(self.root / name),
+            "--branch",
+            f"codex/{name}",
+            "--base",
+            "main",
+            "--owner-chat",
+            owner,
+            "--story",
+            "STORY-2",
+            "--plan",
+            "issue #2",
+        ]
+
+    def test_start_reports_merged_owner_worktrees_on_stderr(self) -> None:
+        _, merged_head = self.add_worktree("merged", pr="12")
+        self.add_worktree("open", pr="14")
+        _, other_head = self.add_worktree("theirs", pr="15", owner="chat-2")
+        pr_list = [
+            {"number": 12, "headRefOid": merged_head},
+            {"number": 15, "headRefOid": other_head},
+        ]
+        output, errors = StringIO(), StringIO()
+        with (
+            self.fake_gh(merged=[pr_list]),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            code = main(self.start_args("next"))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["owner_chat"], "chat-1")
+        self.assertEqual(
+            errors.getvalue(),
+            "1 merged worktrees of this owner are not removed: "
+            "python3 -m codex_devtools worktree sweep --owner chat-1 --apply\n",
+        )
+
+    def test_start_hint_is_silent_when_gh_fails_or_no_owner_worktrees(self) -> None:
+        output, errors = StringIO(), StringIO()
+        with self.fake_gh(error=True), redirect_stdout(output), redirect_stderr(errors):
+            code = main(self.start_args("first"))
+        self.assertEqual(code, 0)
+        self.assertEqual(errors.getvalue(), "")
+        self.add_worktree("merged", pr="12")
+        errors = StringIO()
+        with (
+            self.fake_gh(error=True),
+            redirect_stdout(StringIO()),
+            redirect_stderr(errors),
+        ):
+            code = main(self.start_args("second"))
+        self.assertEqual(code, 0)
+        self.assertEqual(errors.getvalue(), "")
 
     def test_missing_worktree_audit_does_not_remove_record(self) -> None:
         self.start()
