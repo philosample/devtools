@@ -62,6 +62,55 @@ class ReviewRegressions(unittest.TestCase):
                 self.assertIn("input file", result.stderr)
                 self.assertEqual(self.source.read_bytes(), before)
 
+    def test_rejects_spec_output_that_aliases_the_spec_input(self):
+        spec = self.directory / "spec.json"
+        spec.write_text(
+            json.dumps({"objects": [{"id": "a", "text": "cycle~ 440"}], "cords": []}),
+            encoding="utf-8",
+        )
+        before = spec.read_bytes()
+        alias = self.directory / "spec-alias.json"
+        os.link(spec, alias)
+        symlink = self.directory / "spec-symlink.json"
+        symlink.symlink_to(spec)
+        for output in (spec, alias, symlink):
+            with self.subTest(output=output):
+                result = self.format_patch(spec, output)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("input file", result.stderr)
+                self.assertEqual(spec.read_bytes(), before)
+
+    def test_build_entry_point_rejects_spec_output_aliases(self):
+        spec = self.directory / "build-spec.json"
+        spec.write_text(
+            json.dumps({"objects": [{"id": "a", "text": "cycle~ 440"}], "cords": []}),
+            encoding="utf-8",
+        )
+        before = spec.read_bytes()
+        alias = self.directory / "build-alias.json"
+        os.link(spec, alias)
+        symlink = self.directory / "build-symlink.json"
+        symlink.symlink_to(spec)
+        for output in (spec, alias, symlink):
+            with self.subTest(output=output):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "maxlayout.build",
+                        str(spec),
+                        "-o",
+                        str(output),
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("input file", result.stderr)
+                self.assertEqual(spec.read_bytes(), before)
+
     def test_reports_existing_named_ids_and_skips_routing_on_refusal(self):
         doc = messy()
         box = doc["patcher"]["boxes"][0]["box"]
