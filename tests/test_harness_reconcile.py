@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,10 +52,18 @@ class ReconciliationTests(unittest.TestCase):
         self.output = self.directory / "evidence"
         self.count = self.directory / "count"
 
-    def launch(self):
+    def launch(self, kill_second_fenced_publish=False):
         script = """
-const {createHarnessMailbox}=require(process.argv[1]);
 const fs=require('fs');
+if (process.argv[5]==='kill-second-fenced-publish') {
+  // Test-only: die after writing, before renaming, the second fenced descriptor publish.
+  const rename=fs.renameSync; let fencedPublishes=0;
+  fs.renameSync=(from,to)=>{
+    if (String(to).endsWith('/descriptor.json') && JSON.parse(fs.readFileSync(from,'utf8')).state==='fenced' && ++fencedPublishes===2) process.kill(process.pid,'SIGKILL');
+    return rename(from,to);
+  };
+}
+const {createHarnessMailbox}=require(process.argv[1]);
 const mailbox=createHarnessMailbox({root:process.argv[2],pins:JSON.parse(process.argv[3]),
  timeoutMs:100,leaseMs:1000,commands:{arm:{}},
  handle(){fs.appendFileSync(process.argv[4],'callback\\n');}});
@@ -69,6 +78,7 @@ console.log(mailbox.descriptorPath);
                 str(self.root),
                 json.dumps(PINS),
                 str(self.count),
+                "kill-second-fenced-publish" if kill_second_fenced_publish else "",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -87,8 +97,8 @@ console.log(mailbox.descriptorPath);
             process.terminate()  # Only this test's own stub; never a user target.
         process.communicate(timeout=3)
 
-    def fenced(self):
-        process, descriptor = self.launch()
+    def fenced(self, *, killed_mid_publish=False):
+        process, descriptor = self.launch(killed_mid_publish)
         ack = client.submit(descriptor, PINS, "arm", {}, wait=2)
         self.assertEqual(ack["status"], "unknown_effect")
         until = time.monotonic() + 2
@@ -96,7 +106,12 @@ console.log(mailbox.descriptorPath);
             client.status(descriptor)["state"] != "fenced" and time.monotonic() < until
         ):
             time.sleep(0.01)
-        self.stop(process)  # Emulate an actual operator unload of our inert stub.
+        if killed_mid_publish:
+            # Deterministic: the stub kills itself on its second fenced publish, after
+            # the temporary file is written and before it is renamed into place.
+            self.assertEqual(process.wait(timeout=10), -signal.SIGKILL)
+        else:
+            self.stop(process)  # Emulate an actual operator unload of our inert stub.
         return descriptor
 
     def command(self, descriptor):
@@ -291,8 +306,7 @@ console.log(mailbox.descriptorPath);
             "stderr:\nrefused: actor already exists",
         )
 
-    def test_two_python_operators_admit_at_most_one(self):
-        descriptor = self.fenced()
+    def two_operator_results(self, descriptor):
         args = self.command(descriptor)
         other = args.copy()
         other[-1] = str(self.directory / "evidence-other")
@@ -306,7 +320,11 @@ console.log(mailbox.descriptorPath);
             )
             for command in (args, other)
         ]
-        results = [(p.communicate(timeout=10), p.returncode) for p in processes]
+        return [(p.communicate(timeout=10), p.returncode) for p in processes]
+
+    def test_two_python_operators_admit_at_most_one(self):
+        descriptor = self.fenced()
+        results = self.two_operator_results(descriptor)
         self.assertEqual(
             sorted(code for _, code in results),
             [0, 2],
@@ -314,6 +332,70 @@ console.log(mailbox.descriptorPath);
         )
         self.assertEqual(self.count.read_text(), "callback\n")
         self.assertEqual(len(list(self.root.glob("*/descriptor.json"))), 2)
+
+    def test_two_operators_after_stub_killed_mid_publish_admit_at_most_one(self):
+        # A writer stopped between writing and renaming leaves an orphan temp file in
+        # the old instance. The orphan is not a live member and must not block admission.
+        descriptor = self.fenced(killed_mid_publish=True)
+        orphans = list(descriptor.parent.glob("descriptor.json.*.tmp"))
+        self.assertEqual(len(orphans), 1)
+        orphan = orphans[0]
+        orphan_bytes = orphan.read_bytes()
+        results = self.two_operator_results(descriptor)
+        self.assertEqual(
+            sorted(code for _, code in results),
+            [0, 2],
+            _format_child_results(results),
+        )
+        admitted = [
+            directory
+            for directory in (self.output, self.directory / "evidence-other")
+            if (directory / "outcome.json").exists()
+        ]
+        self.assertEqual(len(admitted), 1)
+        snapshot = admitted[0] / "before" / descriptor.parent.name / orphan.name
+        self.assertEqual(snapshot.read_bytes(), orphan_bytes)
+        self.assertEqual(orphan.read_bytes(), orphan_bytes)
+        self.assertEqual(self.count.read_text(), "callback\n")
+
+    def test_temporary_member_names_are_exact_writer_names_only(self):
+        uuid4 = "5b2b7f0b-c0c0-4133-9f82-fd5183794da5"
+        instance = self.directory / "instance"
+        instance.mkdir(mode=0o700)
+        accepted = (
+            f"descriptor.json.{uuid4}.tmp",
+            f"command.json.{uuid4}.tmp",
+            f"ack.{uuid4}.json.{uuid4}.tmp",
+        )
+        refused = (
+            "descriptor.json.tmp",
+            f"descriptor.json.{uuid4}.tmp.bak",
+            f"descriptor.json.{uuid4}.TMP",
+            f"identity.json.{uuid4}.tmp",
+            f"unknown.json.{uuid4}.tmp",
+            f"ack.not-a-request.json.{uuid4}.tmp",
+            f"descriptor.json.{uuid4.replace('-4133-', '-1133-')}.tmp",
+        )
+
+        def put(name):
+            path = instance / name
+            path.write_bytes(b"{}")
+            path.chmod(0o600)
+            return path
+
+        for name in accepted:
+            with self.subTest(accepted=name):
+                path = put(name)
+                self.assertEqual(reconcile._tree(instance)[name], b"{}")
+                path.unlink()
+        for name in refused:
+            with self.subTest(refused=name):
+                path = put(name)
+                with self.assertRaisesRegex(
+                    ValueError, "unexpected reconciliation evidence member"
+                ):
+                    reconcile._tree(instance)
+                path.unlink()
 
     def test_changed_snapshot_and_runner_error_retain_actor_and_evidence(self):
         descriptor = self.fenced()
