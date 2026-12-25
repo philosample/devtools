@@ -90,6 +90,17 @@ GitHub pull URL for `origin`. The owner runs `release` when work is complete.
 files, and a GitHub-verified merge at the exact recorded PR head. Issue and PR
 records carry execution status.
 
+### PR state summary
+
+`pr state N [N...] [-R owner/name] [--json]` prints one read-only line per pull
+request: state (`open`, `draft`, `merged`, `closed`), a 12-character head,
+mergeability, check counts (`pass`, `fail`, `pending`, `other`) with failing
+check names, and the number of unresolved review threads across all pages.
+With no checks it prints `checks: no checks`. If any read for a PR is
+incomplete, that PR prints `#N error: ...` and the command exits 2; failing
+checks or unresolved threads do not change the exit code. `-R` defaults to the
+current repository. The command never writes to GitHub.
+
 ## Development checks
 
 ```sh
