@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -289,6 +290,22 @@ def _git(
     )
 
 
+@contextlib.contextmanager
+def _stdin_left_open():
+    """Give this process a stdin that never reaches EOF, as an open terminal or
+    pipe would. Children that inherit it block on read instead of exiting."""
+    read_fd, write_fd = os.pipe()
+    saved_fd = os.dup(0)
+    try:
+        os.dup2(read_fd, 0)
+        os.close(read_fd)
+        yield
+    finally:
+        os.dup2(saved_fd, 0)
+        os.close(saved_fd)
+        os.close(write_fd)
+
+
 @unittest.skipUnless(
     os.environ.get("DEVTOOLS_REQUIRE_HOOK_TESTS") == "1"
     or (shutil.which("lefthook") and shutil.which("ruff-0.17.3")),
@@ -354,14 +371,22 @@ class QualityHookIntegrationTests(unittest.TestCase):
             "GIT_WORK_TREE": str(self.root),
             "GIT_INDEX_FILE": str(self.root / ".git" / "index"),
         }
-        result = subprocess.run(
-            ["lefthook", "run", "pre-push", "--no-auto-install"],
-            cwd=self.root,
-            env=env,
-            check=False,
-            text=True,
-            capture_output=True,
-        )
+        with _stdin_left_open():
+            try:
+                result = subprocess.run(
+                    ["lefthook", "run", "pre-push", "--no-auto-install"],
+                    cwd=self.root,
+                    env=env,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                    # pre-push's use_stdin command makes lefthook wait for EOF on
+                    # its stdin; the test must not inherit the runner's stdin.
+                    stdin=subprocess.DEVNULL,
+                    timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                self.fail("lefthook pre-push hung with an open inherited stdin")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(
             (self.root / "pytest-ran").is_file(), "Lefthook did not invoke pytest"
