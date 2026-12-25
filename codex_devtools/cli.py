@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .deploy import apply_plan, make_plan, rollback, verify_plan
 from .maxfiles import decode_file, extract_archive, graph_report, inventory, sha256
+from .test_runner import DEFAULT_LINES, DEFAULT_TIMEOUT_SECONDS, run_tests
 from .wait import (
     DEFAULT_POLL_SECONDS,
     parse_deadline,
@@ -974,6 +975,17 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--decision-sha256")
             command.add_argument("--operator-assertion", required=True)
             command.add_argument("--dry-run", action="store_true")
+    test = commands.add_parser(
+        "test", help="run one test command and print only a verified summary"
+    )
+    test_sub = test.add_subparsers(dest="action", required=True)
+    test_run = test_sub.add_parser(
+        "run",
+        help="run a pytest, unittest, or node --test command after --",
+    )
+    test_run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    test_run.add_argument("--lines", type=int, default=DEFAULT_LINES)
+    test_run.add_argument("command", nargs=argparse.REMAINDER)
     state = pr_sub.add_parser(
         "state",
         help="read-only one-line PR state, required-check counts, and unresolved threads",
@@ -992,6 +1004,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.group == "test" and args.action == "run":
+            if not args.command or args.command[0] != "--":
+                raise ValueError("put -- before the test command")
+            code, report = run_tests(
+                args.command[1:], timeout=args.timeout, lines=args.lines
+            )
+            print(report)
+            return code
         if args.group == "ax" and args.action == "live-amxd-placement":
             from . import live_amxd_placement
 

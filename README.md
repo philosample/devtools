@@ -61,6 +61,7 @@ python3 -m codex_devtools window capture --pid 1234 \
 | MIDI and harnesses | `midi` covers [capture, loopback, export, and assertions](docs/MIDI-CAPTURE.md). `harness` controls [opt-in test-harness mailboxes](docs/HARNESS-CONTROL.md) that expose an existing test driver. |
 | Source and deployment | `hash manifest` records sorted relative paths, byte counts, and SHA-256 hashes. It excludes Git metadata, symlinks, virtual environments named `.venv` or `venv`, common caches, `.DS_Store`, `outputs`, `work`, and its own destination. `deploy` provides [per-file plan, apply, verify, and rollback](docs/DEPLOYMENT.md). |
 | Runtime and contribution | `runtime node` [finds an existing Node.js runtime](docs/RUNTIMES.md). `env check` [reports Node, Python, pinned Ruff, and Live 12 Beta paths and versions](docs/ENV-CHECK.md). See [Python quality and test setup](docs/QUALITY.md), [worktree ownership](#worktree-ownership), and [PR readiness and guarded merge](docs/PR-READINESS.md). |
+| Test runs | `test run -- CMD ARGS...` runs one pytest, unittest, TAP, or `node --test` command and prints only a verified summary. See [quiet test runs](#quiet-test-runs). |
 | Workstation access | The [standalone RustDesk scripts](docs/RUSTDESK.md) cover macOS client setup and optional self-hosting. Their setup and service commands change local configuration when invoked. |
 
 ### Archive and graph behavior
@@ -129,6 +130,20 @@ head, so git refuses if the branch moved. A branch is kept, and reported under
 `branches_not_deleted`, if it is the default branch or is checked out in another
 worktree, or if the delete is refused. Deleted branches are reported under
 `branches_deleted`. Issue and PR records carry execution status.
+
+### Quiet test runs
+
+`test run [--timeout S] [--lines N] -- CMD ARGS...` runs the command without a
+shell, in its own process group. It prints the result, framework, counts,
+exit status, duration, the first N failing test names (default 20, then
+`and N more`), and the path of the full log in a temporary directory. The
+timeout defaults to 600 seconds. Options go before `--`.
+
+Exit 0 requires a recognised unittest, pytest, TAP, or `node --test` summary
+with at least one passing test and command exit 0. Exit 1 covers failures,
+no tests, all tests skipped, or a non-zero exit with no failing test. Exit 2
+covers unrecognised or ambiguous output (the last N log lines are printed), a
+timeout, or SIGINT/SIGTERM; those stop the whole process group.
 
 ### PR state summary
 
