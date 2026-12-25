@@ -269,7 +269,12 @@ class WindowCaptureTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), receipt)
 
         error = io.StringIO()
-        with contextlib.redirect_stderr(error):
+        # Force the macOS platform check to pass so the PID validation, which
+        # runs after it, is the check under test on every host.
+        with (
+            patch.object(window_capture.platform, "system", return_value="Darwin"),
+            contextlib.redirect_stderr(error),
+        ):
             self.assertEqual(
                 main(
                     [
