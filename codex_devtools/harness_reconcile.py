@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import uuid
@@ -16,6 +17,12 @@ from .runtime import discover_node
 
 HELPER_SHA256 = "2b5062ca694251b8f38fe88407ec756bf3234d472078f10c977f89e8fdabcd1e"
 HERE = Path(__file__).parent
+_UUID4 = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+# Temp names left only when a writer stopped between writing and renaming (the
+# mailbox helper's atomic write, or the client's _atomic). Nothing reads them.
+_ORPHAN_TEMP = re.compile(
+    rf"(?:descriptor\.json|command\.json|ack\.{_UUID4}\.json)\.{_UUID4}\.tmp"
+)
 
 
 def _decode(data: bytes):
@@ -82,6 +89,9 @@ def _tree(directory: Path) -> dict[str, bytes]:
         elif entry.name in ("descriptor.json", "command.json", "identity.json") or (
             entry.name.startswith("ack.") and entry.name.endswith(".json")
         ):
+            result[entry.name] = _bytes(entry)
+        elif _ORPHAN_TEMP.fullmatch(entry.name):
+            # Snapshotted byte-for-byte like any member, so later change is still detected.
             result[entry.name] = _bytes(entry)
         else:
             raise ValueError("unexpected reconciliation evidence member")
