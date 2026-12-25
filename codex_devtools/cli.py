@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .deploy import apply_plan, make_plan, rollback, verify_plan
 from .maxfiles import decode_file, extract_archive, graph_report, inventory, sha256
+from .test_runner import DEFAULT_LINES, DEFAULT_TIMEOUT_SECONDS, run_tests
 from .wait import (
     DEFAULT_POLL_SECONDS,
     parse_deadline,
@@ -933,13 +934,44 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--story", required=True)
         command.add_argument("--plan", required=True)
     wt_register.add_argument("--pr", default="")
-    for action in ("update", "release", "cleanup"):
-        command = worktree_sub.add_parser(action)
+    for action in ("update", "release", "cleanup", "finish"):
+        command = worktree_sub.add_parser(
+            action,
+            help=(
+                "record PR, release and clean up in one guarded step"
+                if action == "finish"
+                else None
+            ),
+        )
         command.add_argument("--worktree", required=True, type=Path)
         command.add_argument("--owner-chat", required=True)
         if action == "update":
             command.add_argument("--pr")
             command.add_argument("--plan")
+        if action == "finish":
+            command.add_argument("--pr", required=True)
+    wt_sweep = worktree_sub.add_parser(
+        "sweep",
+        help="remove merged, clean, idle registered worktrees (dry run by default)",
+    )
+    wt_sweep.add_argument("--apply", action="store_true")
+    wt_sweep.add_argument(
+        "--idle-days",
+        type=float,
+        default=None,
+        help="minimum idle days (default 3; 0 when --owner or --worktree is given)",
+    )
+    wt_sweep.add_argument(
+        "--owner",
+        action="append",
+        help="only registered worktrees of this owner chat (repeatable)",
+    )
+    wt_sweep.add_argument(
+        "--worktree",
+        action="append",
+        type=Path,
+        help="only this registered worktree path (repeatable)",
+    )
     worktree_sub.add_parser("audit", help="read-only inventory of registered worktrees")
     pr = commands.add_parser(
         "pr", help="check pull-request readiness or explicitly merge a reviewed head"
@@ -992,6 +1024,17 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--decision-sha256")
             command.add_argument("--operator-assertion", required=True)
             command.add_argument("--dry-run", action="store_true")
+    test = commands.add_parser(
+        "test", help="run one test command and print only a verified summary"
+    )
+    test_sub = test.add_subparsers(dest="action", required=True)
+    test_run = test_sub.add_parser(
+        "run",
+        help="run a pytest, unittest, or node --test command after --",
+    )
+    test_run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    test_run.add_argument("--lines", type=int, default=DEFAULT_LINES)
+    test_run.add_argument("command", nargs=argparse.REMAINDER)
     state = pr_sub.add_parser(
         "state",
         help="read-only one-line PR state, required-check counts, and unresolved threads",
@@ -1010,6 +1053,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.group == "test" and args.action == "run":
+            if not args.command or args.command[0] != "--":
+                raise ValueError("put -- before the test command")
+            code, report = run_tests(
+                args.command[1:], timeout=args.timeout, lines=args.lines
+            )
+            print(report)
+            return code
         if args.group == "ax" and args.action == "live-amxd-placement":
             from . import live_amxd_placement
 
@@ -1084,6 +1135,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.story,
                     args.plan,
                 )
+                hint = worktrees.merged_owner_hint(args.owner_chat, args.worktree)
+                if hint:
+                    print(hint, file=sys.stderr)
             elif args.action == "register":
                 result = worktrees.register(
                     args.repository,
@@ -1101,6 +1155,15 @@ def main(argv: list[str] | None = None) -> int:
                 result = worktrees.release(args.worktree, args.owner_chat)
             elif args.action == "cleanup":
                 result = worktrees.cleanup(args.worktree, args.owner_chat)
+            elif args.action == "finish":
+                result = worktrees.finish(args.worktree, args.owner_chat, args.pr)
+            elif args.action == "sweep":
+                result = worktrees.sweep(
+                    args.apply,
+                    args.idle_days,
+                    args.owner or (),
+                    args.worktree or (),
+                )
             else:
                 result = worktrees.audit()
             _json_out(result)
