@@ -11,6 +11,14 @@ from pathlib import Path
 
 from .deploy import apply_plan, make_plan, rollback, verify_plan
 from .maxfiles import decode_file, extract_archive, graph_report, inventory, sha256
+from .wait import (
+    DEFAULT_POLL_SECONDS,
+    parse_deadline,
+    parse_pid,
+    parse_poll,
+    parse_port,
+    parse_start_time,
+)
 
 EXCLUDED_DIRS = {
     ".git",
@@ -719,6 +727,65 @@ def build_parser() -> argparse.ArgumentParser:
     window_capture.add_argument("--pid", type=int, required=True)
     window_capture.add_argument("--window-title", required=True)
     window_capture.add_argument("--out", required=True, type=Path)
+    wait = commands.add_parser(
+        "wait", help="wait once for a process, file, or loopback port, with a deadline"
+    )
+    wait_sub = wait.add_subparsers(dest="action", required=True)
+    wait_process = wait_sub.add_parser(
+        "process", help="wait for a pid to start or end (observation only)"
+    )
+    wait_mode = wait_process.add_mutually_exclusive_group(required=True)
+    wait_mode.add_argument(
+        "--start", action="store_true", help="a pid that is free now becomes a process"
+    )
+    wait_mode.add_argument(
+        "--end", action="store_true", help="the pinned pid and start time stop running"
+    )
+    wait_process.add_argument("--pid", type=parse_pid, required=True)
+    wait_process.add_argument(
+        "--start-time",
+        type=parse_start_time,
+        help="ps lstart of the process to pin, with --end (default: captured at first observation)",
+    )
+    wait_process.add_argument(
+        "--timeout-seconds",
+        type=parse_deadline,
+        required=True,
+        help="required deadline in seconds",
+    )
+    wait_process.add_argument(
+        "--poll-seconds", type=parse_poll, default=DEFAULT_POLL_SECONDS
+    )
+    wait_file = wait_sub.add_parser("file", help="wait for a regular file to exist")
+    wait_file.add_argument("--path", required=True, type=Path)
+    wait_file.add_argument(
+        "--json",
+        dest="expect_json",
+        action="store_true",
+        help="also require a complete, strict JSON document",
+    )
+    wait_file.add_argument(
+        "--timeout-seconds",
+        type=parse_deadline,
+        required=True,
+        help="required deadline in seconds",
+    )
+    wait_file.add_argument(
+        "--poll-seconds", type=parse_poll, default=DEFAULT_POLL_SECONDS
+    )
+    wait_port = wait_sub.add_parser(
+        "port", help="wait for 127.0.0.1 to accept a TCP connection"
+    )
+    wait_port.add_argument("--port", type=parse_port, required=True)
+    wait_port.add_argument(
+        "--timeout-seconds",
+        type=parse_deadline,
+        required=True,
+        help="required deadline in seconds",
+    )
+    wait_port.add_argument(
+        "--poll-seconds", type=parse_poll, default=DEFAULT_POLL_SECONDS
+    )
     ableton = commands.add_parser(
         "ableton", help="inspect one explicitly selected Ableton Live Set"
     )
@@ -1078,6 +1145,12 @@ def main(argv: list[str] | None = None) -> int:
 
             _json_out(capture_window(args.pid, args.window_title, args.out))
             return 0
+        if args.group == "wait":
+            from .wait import run_wait
+
+            result, code = run_wait(args)
+            _json_out(result)
+            return code
         if args.group == "ableton" and args.action == "inspect-set-device-refs":
             from .ableton_set import inspect_set_device_refs
 
