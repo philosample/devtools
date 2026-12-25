@@ -689,6 +689,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Ableton Live.app or Max.app bundle to check after PATH (default: Ableton Live 12 Beta)",
     )
+    env = commands.add_parser(
+        "env", help="check Node, Python, pinned Ruff, and Ableton Live 12 Beta"
+    )
+    env_sub = env.add_subparsers(dest="action", required=True)
+    env_check = env_sub.add_parser(
+        "check",
+        help="print path and version of each component; exit 2 naming any missing one",
+    )
+    env_check.add_argument(
+        "--json", action="store_true", help="emit machine-readable JSON"
+    )
+    env_check.add_argument(
+        "--live-app",
+        type=Path,
+        help="Ableton Live 12 Beta.app bundle to read (default: /Applications/Ableton Live 12 Beta.app)",
+    )
+    env_check.add_argument(
+        "--search-path",
+        help="PATH value for node, python3, and ruff-0.17.3 lookup (default: current PATH)",
+    )
     window = commands.add_parser(
         "window", help="capture one exact visible macOS window without UI actions"
     )
@@ -1038,6 +1058,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 print(result["error"], file=sys.stderr)
+            return 0 if result["available"] else 2
+        if args.group == "env" and args.action == "check":
+            from .env_check import check_environment, describe_lines
+
+            result = check_environment(
+                live_app=args.live_app, search_path=args.search_path
+            )
+            if args.json:
+                _json_out(result)
+            else:
+                for line in describe_lines(result):
+                    print(line)
+                if result.get("error"):
+                    print(result["error"], file=sys.stderr)
             return 0 if result["available"] else 2
         if args.group == "window" and args.action == "capture":
             from .window_capture import capture_window
