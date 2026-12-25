@@ -101,6 +101,10 @@ bash -n scripts/rustdesk-all-in-one-macos.sh
 bash -n scripts/rustdesk-client-macos.sh
 ```
 
+Create this environment once, in the main checkout (not a linked worktree).
+Worktrees reuse it: pre-push runs `scripts/find-test-python.sh`, which tries the
+main checkout's `.venv` and then the pipx pytest venv.
+
 Pytest includes offline regressions, subprocess and mailbox tests, and several
 macOS Swift compile checks. The Node Save As tests use a fake app. For hook
 setup and CI coverage, see [Python quality tooling](docs/QUALITY.md).
