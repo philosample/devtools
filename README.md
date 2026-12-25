@@ -86,9 +86,49 @@ missing or changed worktrees. The default registry is
 
 `register` and `update` accept a positive PR number or a same-repository HTTPS
 GitHub pull URL for `origin`. The owner runs `release` when work is complete.
-`cleanup` requires explicit release, unchanged clean state including ignored
-files, and a GitHub-verified merge at the exact recorded PR head. Issue and PR
-records carry execution status.
+`finish --pr N` runs `update`, `release` and `cleanup` in one step; every guard
+runs before anything is written, so a refusal leaves the registry unchanged.
+`cleanup` requires explicit release, a GitHub-verified merge at the exact
+recorded PR head, and no changes except ignored cache entries (`__pycache__`,
+`.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.DS_Store`, `*.pyc`). Cache
+symlinks and caches containing symlinks still refuse; cache entries are deleted
+without following links before a normal `git worktree remove`.
+`finish --pr N` is the normal end of a worktree after its PR merges: it records
+the PR, releases ownership and removes the worktree when every guard passes.
+If a guard refuses, the worktree stays registered and nothing is written.
+
+A coordinator cleans up an ended session's worktrees with the owner sweep:
+`worktree sweep --owner OWNER` (dry run), then add `--apply`. `--owner` and
+`--worktree PATH` are repeatable; when either is given they restrict candidates
+to registered worktrees of those owners and/or paths (both must match if both
+are given), and `--idle-days` defaults to 0. All other guards still apply: open
+files, lock, dirty state, merged-head match and default branch. Without them the
+default stays `--idle-days 3`.
+
+`start` prints one line on stderr (stdout stays JSON) when the owner has merged
+worktrees that a sweep would remove:
+`N merged worktrees of this owner are not removed: python3 -m codex_devtools worktree sweep --owner OWNER --apply`.
+It runs one `gh pr list` per repository with a 5-second timeout. If `gh` is
+missing, slow or fails, nothing is printed and `start` still succeeds.
+
+`sweep` is a dry run unless `--apply` is given. It scans only the repositories
+that have registry entries, including their linked worktrees that are not
+registered; unregistered worktrees have empty owner and PR fields in their
+records. It removes only worktrees that are not the main checkout, unlocked, not
+detached, not on the repository's default branch, clean apart from caches, idle
+for at least `--idle-days` (default 3) by the newest file mtime or HEAD reflog
+mtime (the git index is ignored), with no open files (`lsof`), not a symlink
+target from another worktree, and whose HEAD is the head of a merged GitHub PR.
+Merged PR heads (up to 20000 per repository), symlink targets and the default
+branch are read once per run. Before each removal the live checks (worktree
+list, mtime, git status and cache plan, open files, HEAD and branch) run again,
+and a restore record (repository, path, branch, head, owner, PR) is first
+appended to `worktree-restore-records.json` beside the registry. After a worktree is
+removed, its local branch is deleted with `git update-ref -d` against the merged
+head, so git refuses if the branch moved. A branch is kept, and reported under
+`branches_not_deleted`, if it is the default branch or is checked out in another
+worktree, or if the delete is refused. Deleted branches are reported under
+`branches_deleted`. Issue and PR records carry execution status.
 
 ### PR state summary
 
