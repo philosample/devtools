@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -642,6 +643,20 @@ class PRReadinessTests(unittest.TestCase):
         self.assertNotIn("github_required_checks", gates)
         self.assertNotIn("review_findings", gates)
         self.assertIn("coordinator_approval", gates)
+
+    @patch("codex_devtools.pr_readiness.subprocess.run")
+    def test_review_thread_owner_and_name_are_sent_as_raw_strings(self, run):
+        # gh -F turns literals such as 123, true or null into JSON numbers,
+        # booleans or null, which fail the query's String! variables.
+        run.return_value = subprocess.CompletedProcess([], 1, "", "HTTP 404")
+        pr_readiness._read_review_threads("123/true", 75)
+        argv = run.call_args.args[0]
+        pairs = list(itertools.pairwise(argv))
+        self.assertIn(("-f", "owner=123"), pairs)
+        self.assertIn(("-f", "name=true"), pairs)
+        self.assertIn(("-F", "number=75"), pairs)
+        self.assertNotIn(("-F", "owner=123"), pairs)
+        self.assertNotIn(("-F", "name=true"), pairs)
 
     @patch("codex_devtools.pr_readiness.subprocess.run")
     def test_remote_head_base_and_body_changes_are_independent_blockers(self, run):

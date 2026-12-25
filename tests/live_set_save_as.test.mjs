@@ -250,6 +250,11 @@ await test('literal (disabled) filename text is not an AX role flag', async () =
     const result = await preserveLiveSetAs(f.app, f.options); assert.equal(result.destinationFilename, f.filename);
   });
 });
+await test('literal ID text in a filename is not an AX identifier', async () => {
+  await withFixture({filename: 'Copy ID: demo.als'}, async f => {
+    const result = await preserveLiveSetAs(f.app, f.options); assert.equal(result.destinationFilename, f.filename);
+  });
+});
 await test('existing destination directory/file is not reused or overwritten', async () => {
   await withFixture({}, async f => {
     await fs.mkdir(f.directory); const keep = path.join(f.directory, f.filename); await fs.writeFile(keep, 'keep');

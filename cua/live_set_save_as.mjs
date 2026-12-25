@@ -57,8 +57,17 @@ function unique(rows, predicate, label) {
   return matches[0];
 }
 
+// An ID attribute is either a ", ID: " attribute or the leading "ID: " that
+// follows only role text (for example "text field (settable) ID: X" or
+// "sheet ID: X"). Literal " ID: " text inside a Value is therefore not an ID.
+function attributeIDs(body) {
+  const leading = [...body.matchAll(/^[^:,]* ID: ([^,]+)/g)];
+  const comma = [...body.matchAll(/, ID: ([^,]+)/g)];
+  return [...leading, ...comma].sort((a, b) => a.index - b.index);
+}
+
 function withID(row, id) {
-  const identifiers = [...row.body.matchAll(/(?:^|[ ,])ID: ([^,]+)/g)];
+  const identifiers = attributeIDs(row.body);
   return identifiers.length === 1 && identifiers[0][1].trim() === id;
 }
 
@@ -70,7 +79,7 @@ function field(rows, id) {
 
 function fieldValue(row, id) {
   const values = [...row.body.matchAll(/(?:^|[ ,])Value: /g)];
-  const identifiers = [...row.body.matchAll(/(?:^|[ ,])ID: ([^,]+)/g)];
+  const identifiers = attributeIDs(row.body);
   requireGuard(values.length === 1 && identifiers.length === 1 && identifiers[0][1].trim() === id,
     `unparseable ${id} value`);
   const valueStart = values[0].index + values[0][0].length;
