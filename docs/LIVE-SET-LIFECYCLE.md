@@ -85,7 +85,7 @@ python3 -m codex_devtools ax live-set-lifecycle \
   --pid 84769 --expected-bundle-id com.ableton.live \
   --source-set /absolute/path/Source.als \
   --destination-set /absolute/path/Recall-copy.als \
-  --app "/Applications/Ableton Live 12 Suite.app"
+  --app "/Applications/Ableton Live 12 Beta.app"
 ```
 
 Only after reviewing a `ready` receipt, run the action sequence explicitly:
@@ -95,7 +95,7 @@ python3 -m codex_devtools ax live-set-lifecycle \
   --pid 84769 --expected-bundle-id com.ableton.live \
   --source-set /absolute/path/Source.als \
   --destination-set /absolute/path/Recall-copy.als \
-  --app "/Applications/Ableton Live 12 Suite.app" --execute
+  --app "/Applications/Ableton Live 12 Beta.app" --execute
 ```
 
 ## Pause after Save As and normal Quit
@@ -109,7 +109,7 @@ python3 -m codex_devtools ax live-set-lifecycle \
   --pid 84769 --expected-bundle-id com.ableton.live \
   --source-set /absolute/path/Source.als \
   --destination-set /absolute/path/Recall-copy.als \
-  --app "/Applications/Ableton Live 12 Suite.app" \
+  --app "/Applications/Ableton Live 12 Beta.app" \
   --stop-before-reopen --execute > /absolute/private/evidence/paused.json
 ```
 

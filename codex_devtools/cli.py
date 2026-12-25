@@ -687,7 +687,7 @@ def build_parser() -> argparse.ArgumentParser:
     node.add_argument(
         "--app",
         type=Path,
-        help="Ableton Live.app or Max.app bundle to check after PATH",
+        help="Ableton Live.app or Max.app bundle to check after PATH (default: Ableton Live 12 Beta)",
     )
     window = commands.add_parser(
         "window", help="capture one exact visible macOS window without UI actions"
