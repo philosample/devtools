@@ -840,6 +840,73 @@ class WorktreeTests(unittest.TestCase):
             worktrees.cleanup(self.worktree, "chat-1")
         self.assertTrue(self.worktree.exists())
 
+    def test_sweep_keeps_branch_checked_out_in_another_worktree(self) -> None:
+        merged, head = self.add_worktree("merged")
+        other = self.root / "other checkout"
+        # --force lets a second worktree check out a branch already in use.
+        git("worktree", "add", "--force", str(other), "codex/merged", cwd=self.repo)
+        self.age(merged)  # `other` stays fresh, so it is kept and never removed
+        pr_list = [{"number": 12, "headRefOid": head}]
+        with self.fake_gh(merged=[pr_list]):
+            result = worktrees.sweep(apply=True, idle_days=3)
+        self.assertEqual(result["removed"]["worktrees"], [str(merged.resolve())])
+        self.assertFalse(merged.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(result["branches_deleted"]["count"], 0)
+        self.assertEqual(
+            result["branches_not_deleted"],
+            {
+                "checked out in another worktree": {
+                    "count": 1,
+                    "branches": ["codex/merged"],
+                }
+            },
+        )
+        self.assertEqual(
+            git("rev-parse", "refs/heads/codex/merged", cwd=self.repo), head
+        )
+
+    def test_sweep_reports_branch_that_moved_before_deletion(self) -> None:
+        merged, head = self.add_worktree("moved")
+        self.age(merged)
+        main_head = git("rev-parse", "main", cwd=self.repo)
+        pr_list = [{"number": 12, "headRefOid": head}]
+        real_recheck = worktrees._recheck_and_remove
+
+        def move_after_removal(record, shared, idle_days):
+            outcome = real_recheck(record, shared, idle_days)
+            if outcome == "removed":  # the branch moves before its deletion
+                git("update-ref", "refs/heads/codex/moved", main_head, cwd=self.repo)
+            return outcome
+
+        with (
+            self.fake_gh(merged=[pr_list]),
+            patch.object(
+                worktrees, "_recheck_and_remove", side_effect=move_after_removal
+            ),
+        ):
+            result = worktrees.sweep(apply=True, idle_days=3)
+        self.assertEqual(result["removed"]["count"], 1)
+        self.assertEqual(result["branches_deleted"]["count"], 0)
+        kept = result["branches_not_deleted"]
+        self.assertEqual(
+            [name for data in kept.values() for name in data["branches"]],
+            ["codex/moved"],
+        )
+        self.assertEqual(
+            git("rev-parse", "refs/heads/codex/moved", cwd=self.repo), main_head
+        )
+
+    def test_open_files_output_without_file_names_is_unknown(self) -> None:
+        # lsof printed a process line but no file name: not a trustworthy empty answer.
+        for code in (0, 1):
+            with self.subTest(exit_code=code):
+                completed = subprocess.CompletedProcess(
+                    ["lsof"], code, stdout="p4242\n", stderr=""
+                )
+                with patch.object(worktrees.subprocess, "run", return_value=completed):
+                    self.assertIsNone(worktrees._open_files(self.root))
+
 
 if __name__ == "__main__":
     unittest.main()
