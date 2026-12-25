@@ -53,7 +53,7 @@ python3 -m codex_devtools window capture --pid 1234 \
 
 | Area | Entry points and documentation |
 | --- | --- |
-| Max files | `max inspect`, `max extract`, `max validate`, `max query`, `max amxd-check`, `max preview`, `max package-m4l-candidate`. See [read-only queries](#read-only-max-queries) and [archive and graph behavior](#archive-and-graph-behavior), [inline inputs](docs/MAX-INLINE-INPUTS.md), [read-only AMXD check](docs/MAX-AMXD-CHECK.md), [static preview](docs/MAX-PREVIEW.md), and [offline candidate packaging](docs/M4L-PACKAGING.md). |
+| Max files | `max inspect`, `max extract`, `max validate`, `max query`, `max amxd-check`, `max preview`, `max ref`, `max package-m4l-candidate`. See [read-only queries](#read-only-max-queries), [installed reference pages](#max-reference-pages), and [archive and graph behavior](#archive-and-graph-behavior), [inline inputs](docs/MAX-INLINE-INPUTS.md), [read-only AMXD check](docs/MAX-AMXD-CHECK.md), [static preview](docs/MAX-PREVIEW.md), and [offline candidate packaging](docs/M4L-PACKAGING.md). |
 | Ableton Sets | `ableton inspect-set-device-refs` and `ableton copy-with-device-ref` inspect or explicitly retarget selected references in an owned sibling copy. See [Set references and copy modes](docs/ABLETON-SET-DEVICE-REFS.md). |
 | Live on macOS | `ax` covers [snapshots](docs/AX-SNAPSHOT.md), [settings navigation](docs/LIVE-SETTINGS-TAB.md), [MIDI inputs](docs/LIVE-MIDI-INPUTS-CONTROL.md), [MIDI Output Sync and explicitly approved paired historical restore](docs/LIVE-MIDI-SYNC-CONTROL.md), [capture switch verification](docs/STUDIO-CAPTURE-AX.md), [transport and focus](docs/LIVE-TRANSPORT-CONTROL.md), [Set open](docs/LIVE-SET-OPEN.md), [Save As](docs/LIVE-SET-SAVE-AS.md), and [Set lifecycle](docs/LIVE-SET-LIFECYCLE.md). Native CUA sessions can also use the [standalone Save As helper](docs/CUA-LIVE-SAVE-AS.md). |
 | Window evidence | `window capture` saves a PNG for one exact PID-owned, visible window title. See [exact-window PNG capture](docs/WINDOW-CAPTURE.md). |
@@ -74,6 +74,23 @@ bounds. `max extract` preserves exact entry bytes and refuses unsafe,
 duplicate, or existing output paths. `max validate` checks JSON graph
 structure and port references. Native object behavior, loading, and MIDI
 require separate evidence.
+
+### Max reference pages
+
+`max ref OBJECT` reads installed `*.maxref.xml` pages from the `max-ref` and
+`m4l-ref` folders. It prints the object's inlets, outlets, messages, and
+attributes, with each attribute's type and default. Descriptions are not
+printed by default. The command writes no files and launches nothing.
+
+- `--refpages PATH` names a refpages folder that contains `max-ref` or
+  `m4l-ref`. Without it, the search covers `/Applications/*.app`: standalone
+  `Max.app` comes first, then `Ableton Live 12 Beta.app`, then other `.app`
+  bundles in name order. Each is checked at its bundled
+  `C74/docs/refpages` path. An explicit path is never replaced by a search.
+- `--section {inlets,outlets,messages,attributes}` prints one section in full,
+  with digests and descriptions clipped to 240 characters.
+- Exit codes: 0 for a found object, 1 for an unknown name (near matches go to
+  stderr), and 2 for no reference folder or an unreadable page.
 
 ### Read-only Max queries
 

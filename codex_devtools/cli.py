@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .deploy import apply_plan, make_plan, rollback, verify_plan
+from .max_ref import SECTIONS as MAX_REF_SECTIONS
 from .maxfiles import decode_file, extract_archive, graph_report, inventory, sha256
 from .test_runner import DEFAULT_LINES, DEFAULT_TIMEOUT_SECONDS, run_tests
 from .wait import (
@@ -207,6 +208,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview.add_argument(
         "--out", type=Path, help="new SVG output path; refuses overwrite"
+    )
+    ref = max_sub.add_parser(
+        "ref",
+        help="show inlets, outlets, messages, and attributes from installed Max reference pages",
+    )
+    ref.add_argument(
+        "object", help="object name, e.g. the page name without .maxref.xml"
+    )
+    ref.add_argument(
+        "--refpages",
+        type=Path,
+        help="refpages folder holding max-ref and m4l-ref (default: search /Applications)",
+    )
+    ref.add_argument(
+        "--section",
+        choices=MAX_REF_SECTIONS,
+        help="print one section in full, with digests and clipped descriptions",
     )
     hash_cmd = commands.add_parser("hash", help="hash a source tree")
     hash_sub = hash_cmd.add_subparsers(dest="action", required=True)
@@ -2120,6 +2138,10 @@ def main(argv: list[str] | None = None) -> int:
             result = max_preview(args.path, args.out)
             _json_out(result)
             return 0
+        if args.group == "max" and args.action == "ref":
+            from .max_ref import run_ref
+
+            return run_ref(args.object, args.refpages, args.section)
         if args.group == "hash" and args.action == "manifest":
             result = _manifest(args.path, args.out)
             args.out.parent.mkdir(parents=True, exist_ok=True)
