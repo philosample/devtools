@@ -60,13 +60,15 @@ A push to a Git remote does not prove that these checks passed on another machin
 ## Hosted regression checks
 
 The [GitHub Actions workflow](../.github/workflows/regression.yml) runs on pull
-requests and pushes to `main`. It uses a hosted macOS runner with Python 3.14
-and Node 24. It runs the pytest suite, the Node Save As fake-app tests, and
-Bash syntax checks for both RustDesk scripts. The Python suite includes macOS
-Swift compile checks and both Lefthook integration tests. CI installs the pinned
-Ruff and Lefthook releases into the test environment, verifies the executable
-versions, and requires the hook tests. Real Live, Max, MIDI, RustDesk, and
-hardware operation require separate acceptance.
+requests and pushes to `main`. The Linux job (Ubuntu, Python 3.14, Node 24) runs
+every pytest test not listed in `tests/macos-only.txt`, the doctor check, the
+MaxFormat unittests, the Node Save As fake-app tests, and Bash syntax checks for
+both RustDesk scripts. It also runs both Lefthook integration tests, which
+require the pinned Ruff and Lefthook releases; CI installs them, verifies the
+executable versions, and requires the hook tests. The macOS job (`Offline
+regression (macOS)`) runs only the listed tests that need macOS: Swift/AX
+compiles and macOS paths such as `/private/tmp`. Real Live, Max, MIDI, RustDesk,
+and hardware operation require separate acceptance.
 
 ## Run checks
 

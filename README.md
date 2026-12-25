@@ -238,6 +238,16 @@ Pytest includes offline regressions, subprocess and mailbox tests, and several
 macOS Swift compile checks. The Node Save As tests use a fake app. For hook
 setup and CI coverage, see [Python quality tooling](docs/QUALITY.md).
 
+CI splits pytest between two jobs in [regression.yml](.github/workflows/regression.yml).
+The Linux job runs every test except the ids in `tests/macos-only.txt`; the
+macOS job (`Offline regression (macOS)`) runs only those. Each entry is a node
+id, class, or file, then `|` and the reason it needs macOS. A test belongs there
+only if it cannot pass, or would silently skip, on Linux. Set
+`DEVTOOLS_TEST_SELECTION=linux` or `macos` to run one side locally; unset runs
+everything. `tests/test_macos_partition.py` fails if the two sides overlap or
+miss a test, if an entry is stale or has no reason, or if a side selects zero
+tests.
+
 Project-specific device mappings, runtime fixtures and musical acceptance
 records live with their projects. The [promotion review](docs/PROMOTION-REVIEW.md)
 records reusable mechanics, and [guidance snapshots](guidance/README.md) document
