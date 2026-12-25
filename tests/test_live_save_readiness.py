@@ -1,13 +1,16 @@
 """Read-only contract tests for exact Live Save menu readiness inspection."""
 
 import hashlib
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from codex_devtools.cli import main
 from codex_devtools.live_save_readiness import FORMAT, inspect_live_save_readiness
 from codex_devtools.live_set_open import _read_set
 
@@ -128,6 +131,10 @@ class LiveSaveReadinessTests(unittest.TestCase):
             ):
                 self.invoke(self.report(**mutations))
 
+    def test_receipt_claiming_read_only_true_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "does not bind"):
+            self.invoke(self.report(read_only=True))
+
     def test_readiness_refuses_ui_activation_without_explicit_opt_in(self):
         with (
             patch(
@@ -225,6 +232,53 @@ class LiveSaveReadinessTests(unittest.TestCase):
         self.assertIn("let current = try? exactFileMenuSnapshot(app)", cleanup)
         self.assertIn("CFEqual(current.0, fileMenu)", cleanup)
         self.assertIn("AXUIElementPerformAction(current.0, kAXCancelAction", cleanup)
+
+    def cli_args(self, *extra):
+        return [
+            "ax",
+            "live-save-readiness",
+            "--pid",
+            str(self.pid),
+            "--expected-bundle-id",
+            self.bundle,
+            "--set",
+            str(self.source),
+            "--sha256",
+            hashlib.sha256(self.source.read_bytes()).hexdigest(),
+            "--app",
+            str(self.app),
+            *extra,
+        ]
+
+    def test_cli_without_allow_ui_activation_refuses_before_any_probe(self):
+        stderr = io.StringIO()
+        with (
+            patch(
+                "codex_devtools.live_save_readiness.platform.system",
+                return_value="Darwin",
+            ),
+            patch(
+                "codex_devtools.live_save_readiness.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, "{}", ""),
+            ) as runner,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(self.cli_args()), 2)
+        self.assertIn("--allow-ui-activation", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_cli_allow_ui_activation_flag_reaches_the_function_as_true(self):
+        observed = {"status": "observed"}
+        with (
+            patch(
+                "codex_devtools.live_save_readiness.inspect_live_save_readiness",
+                return_value=observed,
+            ) as call,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(self.cli_args("--allow-ui-activation")), 0)
+        self.assertIs(call.call_args.kwargs["allow_ui_activation"], True)
 
 
 if __name__ == "__main__":
