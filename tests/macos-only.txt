@@ -1,0 +1,149 @@
+# macOS-only pytest node ids, read by tests/platform_selection.py.
+# Format: node id | reason. DEVTOOLS_TEST_SELECTION=macos runs only these;
+# DEVTOOLS_TEST_SELECTION=linux runs everything else. A test belongs here only if
+# it cannot pass or would silently skip on Linux (see README.md, Development checks).
+
+# tests/test_ax_snapshot.py
+tests/test_ax_snapshot.py::AxSnapshotTests::test_axchildren_decoder_preserves_unknowns_and_depth_limits | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_ax_snapshot.py::AxSnapshotTests::test_exact_window_focus_relations_use_cf_equal_and_preserve_unknowns | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_ax_snapshot.py::AxSnapshotTests::test_exact_window_outside_inventory_cap_is_refused | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_ax_snapshot.py::AxSnapshotTests::test_focused_boolean_parser_preserves_present_missing_and_error_states | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_ax_snapshot.py::AxSnapshotTests::test_hash_bucket_dedup_uses_cfequal_for_colliding_source_elements | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_ax_snapshot.py::AxSnapshotTests::test_track_selection_attribute_preserves_typed_unavailable_states | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_amxd_placement.py
+tests/test_live_amxd_placement.py::LiveAmxdPlacementCliTests::test_finder_start_production_helper_with_injected_kinfo_records | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_mapper_gesture.py
+tests/test_live_mapper_gesture.py::LiveMapperGestureTests::test_compiled_and_interpreted_swift_ax_reference_decoder_refuses_bad_values | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_mapper_gesture.py::LiveMapperGestureTests::test_swift_mapper_tree_refuses_incomplete_or_duplicate_before_dispatch | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_mapper_gesture.py::LiveMapperGestureTests::test_swift_no_value_children_accepts_only_successful_zero_count | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_mapper_gesture.py::LiveMapperGestureTests::test_swift_shared_identity_predicates_with_colliding_hashes | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_midi_inputs_control.py
+tests/test_live_midi_inputs_control.py::NativePolicySourceTests::test_actual_swift_comparison_policy_without_ax_execution | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_midi_sync_control.py
+tests/test_live_midi_sync_control.py::LiveMidiSyncControlTests::test_guarded_play_accepts_current_sync_baseline_without_loosening_checks | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_midi_sync_control.py::LiveMidiSyncNativeHistoricalPolicyTests::test_actual_native_historical_comparison_policy_without_ax_execution | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_set_lifecycle.py
+tests/test_live_set_lifecycle.py::LiveSetLifecycleTests::test_swift_activation_fallback_policy_requires_the_same_pinned_process_and_app | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_lifecycle.py::PausedLifecycleTests::test_compiled_native_receipt_and_resume_guards_with_disposable_fixtures | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_lifecycle.py::LiveSetColdReopenTests::test_swift_bounded_cold_quit_observer_is_injectable | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_lifecycle.py::LiveSetColdReopenTests::test_swift_effect_sequence_stops_at_each_failed_boundary | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_lifecycle.py::LiveSetColdReopenTests::test_swift_save_evidence_and_typed_ax_reader_are_injectable_offline | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_set_open.py
+tests/test_live_set_open.py::SameProcessSetOpenTests::test_real_swift_file_pin_and_backup_receipt_abi | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_open.py::SameProcessSetOpenTests::test_swift_cancel_preflight_wait_and_success_predicates_fail_closed | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_open.py::SameProcessSetOpenTests::test_swift_guarded_open_attempt_control_flow_with_fake_boundaries | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_open.py::SameProcessSetOpenTests::test_swift_open_document_observation_classifier | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_open.py::SameProcessSetOpenTests::test_swift_reconciliation_wait_policy_accepts_only_same_dialog | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_open.py::SameProcessSetOpenTests::test_swift_save_changes_signature_requires_exact_text_and_three_controls | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_set_save_as_native.py
+tests/test_live_set_save_as_native.py::SameProcessSaveAsTests::test_actual_swift_prompt_backup_and_deadline_policy_without_ax_entrypoint | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_set_save_as_native.py::SameProcessSaveAsTests::test_actual_swift_save_copy_window_policy_matches_closed_overlay_signature | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_settings_tab.py
+tests/test_live_settings_tab.py::LiveSettingsTabPolicyTests::test_beta_identity_functions_reject_peer_and_all_mismatches | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_settings_tab.py::LiveSettingsTabPolicyTests::test_swift_adapter_compiles_without_running_live | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+
+# tests/test_live_track_route.py
+tests/test_live_track_route.py::LiveTrackRouteTests::test_first_and_second_route_reads_use_public_inspect_default | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_track_route.py::LiveTrackRouteTests::test_ordinary_caller_accepts_complete_1810_element_grouped_snapshot | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_track_route.py::LiveTrackRouteTests::test_reads_exact_named_track_route_from_two_same_set_process_snapshots | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_track_route.py::LiveTrackRouteTests::test_refuses_duplicate_named_track_paths | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_track_route.py::LiveTrackRouteTests::test_refuses_missing_route_values_process_replacement_and_route_change | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_track_route.py::LiveTrackRouteTests::test_refuses_other_track_and_wrong_expected_route | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_track_route.py::LiveTrackRouteTests::test_refuses_wrong_set_wrong_process_stale_and_truncated_snapshots | creates temp dirs under /private/tmp, which does not exist on Linux
+
+# tests/test_live_transport_control.py
+tests/test_live_transport_control.py::LiveTransportControlTests::test_active_checkpoint_reader_requires_fresh_exact_verified_play | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_compile_failure_precedes_sync_inspection_and_is_not_ambiguous | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_default_inspect_is_read_only_and_exact_set_scoped | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_early_native_play_refusal_preserves_duration_and_not_attempted_actions | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_explicit_read_or_mutate_action_still_requires_execute | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_explicit_stop_success_receipt_preserves_verified_readback | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_explicit_stop_uses_exact_set_without_sync_baseline | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_caller_keeps_unknown_when_native_action_may_have_run | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_caller_preserves_explicit_pre_action_refusal | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_caller_rejects_numeric_lookalikes_in_refusal_pins | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_execution_refuses_changed_preflight_hash_before_native_compile | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_invalid_receipt_preserves_bounded_native_diagnostic | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_python_caller_runs_hash_pinned_two_stage_contract | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_focus_window_report_is_bound_to_identity_generation_and_set | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspect_failure_receipt_requires_nonzero_native_exit | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspect_preserves_validated_native_failure_receipt | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspect_reuses_verified_helper_but_invokes_native_runner_each_time | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspection_cache_reuses_actual_winner_after_enotempty_rename | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspection_helper_cache_invalidates_on_source_and_toolchain_changes | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspection_helper_cache_rejects_tampered_binary_and_symlink_entry | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_inspection_timeout_keeps_empty_read_only_actions | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_native_stop_preflight_refusal_preserves_known_not_attempted_receipt | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_native_timeout_requires_manual_transport_inspection | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_only_exact_observed_window_sharing_overlay_signature_is_allowed | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_pending_ack_requires_exact_launch_ready_attempt_and_inode | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_pending_ack_timeout_refuses_before_native_play_and_preserves_noop_stop | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_play_accepts_caller_count_23_only_for_23_observed_rows | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_play_compiles_before_fresh_sync_check_and_native_helper | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_play_duration_and_output_count_are_bounded_before_helper_launch | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_play_refuses_observed_sync_row_count_mismatch_before_native_helper | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_play_refuses_output_sync_on_and_does_not_launch_helper | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_position_window_preflight_and_execution_validate_native_receipts | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_production_deadline_gate_models_delayed_and_expired_readbacks | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_python_terminal_writer_adopts_only_native_active_attempt_inode | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_ready_bound_play_refuses_foreign_native_attempt_before_save | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_report_model_keeps_unknown_play_with_verified_stop_cleanup | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_report_validator_requires_verified_deadline_stop_and_truthful_uncertainty | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_set_symlink_is_refused_before_helper_compile | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_active_checkpoint_publication_is_atomic_and_attempt_pinned | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_cg_window_match_disambiguates_duplicate_title_and_size_by_position | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_file_url_for_row7_path_matches_python_uri_escaping | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_focus_accepts_and_pins_observed_embedded_max_document_url | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_focus_candidate_set_accepts_only_bounded_exact_geometry_rows | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_focus_marks_attempt_before_activation_and_raise_dispatch | compiles Swift/AX with xcrun or swiftc; skips silently on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_focus_preflight_producer_matches_python_validator_and_success_status | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_focus_receipt_policy_accepts_only_fresh_exact_target | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_focus_snapshot_generation_uses_serialized_precision_and_exact_token | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_live_transport_control.py::LiveTransportControlTests::test_swift_position_report_and_policy_match_python_caller_contract | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+
+# tests/test_live_transport_identity_bounds.py
+tests/test_live_transport_identity_bounds.py::LiveTransportIdentityBoundsTests::test_actual_swift_tree_and_control_identity_functions | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+
+# tests/test_row5_capture_play.py
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_guarded_capture_cli_requires_native_attempt_correlation | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_guarded_transport_accepts_16_and_rejects_17 | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_helper_compile_failure_never_starts_listener | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_helper_is_prepared_before_listener_and_ready_binds_same_guarded_play | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_legacy_one_case_capacity_refusal_precedes_listener_and_ready | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_legacy_row5_cli_without_route_inputs_refuses_without_dispatch | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_listener_without_validated_ready_never_calls_play | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_observe_only_admission_refuses_before_listener_or_play | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_one_case_cli_requires_receipts_to_match_assessed_objects | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_one_case_entry_uses_fixed_budget_and_requires_real_boundaries | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_one_case_observe_only_admission_refuses_before_ready_or_play | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_ordinary_row5_runs_real_preflight_and_route_parser_before_listener | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_ordinary_row5_wrong_set_pane_route_and_bounded_reads_refuse_before_io | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_preflight_reads_exact_stopped_set_settings_endpoint_and_route_observer | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_preflight_rejects_wrong_set_or_live_settings_before_endpoint_resolution | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_production_arrangement_position_guard_accepts_only_one_one_one | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_production_swift_deadline_accepts_on_time_and_refuses_expired_start | compiles Swift/AX with xcrun or swiftc; skips silently on Linux; creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_row5_and_one_case_callers_use_public_inspect_default | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_row5_cli_fails_closed_on_fifo_receipts_without_blocking | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_row5_cli_fails_closed_on_incomplete_receipts | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_row5_cli_rejects_post_writer_receipt_changes | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_row5_cli_returns_assessed_receipts_and_hashes | creates temp dirs under /private/tmp, which does not exist on Linux
+tests/test_row5_capture_play.py::Row5CapturePlayTests::test_stale_second_preflight_refuses_after_compile_but_before_listener | creates temp dirs under /private/tmp, which does not exist on Linux
+
+# tests/test_worktrees_real_processes.py
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_child_holding_file_open_is_open | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_child_with_cwd_in_subfolder_is_open | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_lsof_error_keeps_worktree | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_missing_lsof_keeps_worktree | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_sweep_own_cwd_does_not_count | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_symlinked_temp_path_still_matches | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::OpenFilesTests::test_unused_folder_has_no_open_files | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::SweepRealProcessTests::test_child_in_merged_clean_worktree_blocks_sweep_until_it_exits | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
+tests/test_worktrees_real_processes.py::SweepRealProcessTests::test_moved_branch_and_default_branch_are_kept | runs real lsof (BSD output, macOS temp symlinks); skipIf on Linux
