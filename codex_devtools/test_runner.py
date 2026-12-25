@@ -33,7 +33,7 @@ EXIT_UNVERIFIED = 2
 class Summary:
     framework: str
     total: int = 0
-    passed: int = 0
+    passed: int | None = 0  # None when the output cannot establish it
     failed: int = 0
     skipped: int = 0
     failing: list[str] = field(default_factory=list)
@@ -95,12 +95,13 @@ def _parse_unittest(text: str) -> Summary | None:
     if (word == "FAILED") != (failed > 0):
         return None
     skipped = counts.get("skipped", 0)
-    if failed + skipped > total:
-        return None
+    # subTest failures are counted per subtest, so they can outnumber tests;
+    # the passed count is then unknown rather than a guess.
+    known = failed + skipped <= total
     return Summary(
         "unittest",
         total=total,
-        passed=total - failed - skipped,
+        passed=total - failed - skipped if known else None,
         failed=failed,
         skipped=skipped,
         failing=_dedupe(_UNITTEST_NAME.findall(text)),
@@ -249,6 +250,10 @@ def run_command(argv: list[str], timeout: float, log: Path) -> Run:
     return Run(status, returncode, time.monotonic() - started, log)
 
 
+def _show(count: int | None) -> str:
+    return "unknown" if count is None else str(count)
+
+
 def _tail(log: Path, lines: int) -> list[str]:
     text = log.read_text(encoding="utf-8", errors="replace")
     return text.splitlines()[-lines:] if lines else []
@@ -307,7 +312,7 @@ def run_tests(
         f"result: {result}",
         f"framework: {summary.framework}",
         (
-            f"counts: passed={summary.passed} failed={summary.failed} "
+            f"counts: passed={_show(summary.passed)} failed={summary.failed} "
             f"skipped={summary.skipped} total={summary.total}"
         ),
         f"exit: {run.returncode}",

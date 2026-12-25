@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import signal
 import subprocess
 import sys
@@ -53,6 +54,14 @@ def assert_gone(testcase, pid):
         time.sleep(0.1)
 
 
+PASS_WITH_CHILD = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+with open({pidfile!r}, "w") as handle:
+    handle.write(str(child.pid))
+print("1 passed in 0.01s")
+"""
+
 GRANDCHILD_CODE = """
 import subprocess, sys, time
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
@@ -104,6 +113,28 @@ class RealUnittestTests(unittest.TestCase):
         self.assertIn("failed=2", out)
         self.assertIn("test_bad", out)
         self.assertIn("test_err", out)
+
+    def test_subtest_failures_outnumbering_tests_name_and_exit_one(self):
+        write_module(
+            self.dir,
+            "test_sub.py",
+            """
+            import unittest
+            class T(unittest.TestCase):
+                def test_many(self):
+                    for i in range(5):
+                        with self.subTest(i=i):
+                            self.fail("bad")
+                def test_ok(self): pass
+            """,
+        )
+        code, out = cli("--", *unittest_cmd(self.dir))
+        self.assertEqual(code, 1, out)
+        self.assertIn("failed=5", out)
+        self.assertIn("total=2", out)
+        self.assertIn("passed=unknown", out)
+        self.assertNotRegex(out, r"passed=\d")
+        self.assertIn("test_many", out)
 
     def test_empty_discovery_is_zero_tests_and_fails(self):
         code, out = cli("--", *unittest_cmd(self.dir))
@@ -237,6 +268,88 @@ class FakeOutputTests(unittest.TestCase):
         self.assertIn("passed=2 failed=0 skipped=0 total=2", out)
         self.assertIn("framework: node-spec", out)
 
+    def test_two_unittest_summaries_in_one_log_are_unverified(self):
+        # Each case isolates one guard: two "Ran" lines, or two result lines.
+        cases = {
+            "two complete summaries": (
+                'print("Ran 1 test in 0.001s"); print(); print("OK")\n'
+                'print("Ran 1 test in 0.001s"); print(); print("OK")'
+            ),
+            "two Ran lines, one result": (
+                'print("Ran 1 test in 0.001s"); print("Ran 3 tests in 0.001s")\n'
+                'print(); print("OK")'
+            ),
+            "one Ran line, two results": (
+                'print("Ran 2 tests in 0.001s"); print(); print("OK"); print("OK")'
+            ),
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                code, out = cli("--", *py(body))
+                self.assertEqual(code, 2, out)
+                self.assertIn("unrecognised", out)
+                self.assertNotIn("passed=", out)
+
+    def test_two_pytest_summaries_in_one_log_are_unverified(self):
+        code, out = cli(
+            "--",
+            *py("print('1 passed in 0.1s'); print('1 passed in 0.2s')"),
+        )
+        self.assertEqual(code, 2, out)
+        self.assertIn("unrecognised", out)
+        self.assertNotIn("passed=", out)
+
+    def test_duplicate_tap_counts_are_unverified(self):
+        code, out = cli(
+            "--",
+            *py(
+                """
+                print("ok 1 - a")
+                for _ in range(2):
+                    print("# tests 1"); print("# pass 1"); print("# fail 0")
+                """
+            ),
+        )
+        self.assertEqual(code, 2, out)
+        self.assertIn("unrecognised", out)
+        self.assertNotIn("passed=", out)
+
+    def test_status_word_disagreeing_with_counts_is_unverified(self):
+        cases = {
+            "FAILED with zero failures": "FAILED (failures=0)",
+            "OK with a failure": "OK (failures=1)",
+        }
+        for label, status in cases.items():
+            with self.subTest(case=label):
+                code, out = cli(
+                    "--",
+                    *py(
+                        f"""
+                        print("Ran 1 test in 0.001s"); print()
+                        print({status!r})
+                        """
+                    ),
+                )
+                self.assertEqual(code, 2, out)
+                self.assertIn("unrecognised", out)
+
+    def test_node_cancelled_counts_as_failed(self):
+        code, out = cli(
+            "--",
+            *py(
+                f"""
+                for line in [
+                    "{NODE_INFO} tests 2", "{NODE_INFO} pass 1",
+                    "{NODE_INFO} fail 0", "{NODE_INFO} cancelled 1",
+                    "{NODE_INFO} skipped 0", "{NODE_INFO} todo 0",
+                ]:
+                    print(line)
+                """
+            ),
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn("passed=1 failed=1 skipped=0 total=2", out)
+
     def test_unrecognised_output_is_exit_two_with_tail(self):
         code, out = cli(
             "--lines",
@@ -313,6 +426,18 @@ class ProcessControlTests(unittest.TestCase):
         self.assertIn("timeout", out)
         self.assertLess(time.monotonic() - started, 30)
         assert_gone(self, int(Path(self.pidfile).read_text()))
+
+    def test_child_left_in_group_after_normal_exit_is_stopped(self):
+        code_text = PASS_WITH_CHILD.format(pidfile=self.pidfile)
+        try:
+            code, out = cli("--", *py(code_text))
+            self.assertEqual(code, 0, out)
+            assert_gone(self, int(Path(self.pidfile).read_text()))
+        finally:
+            text = Path(self.pidfile).read_text() if Path(self.pidfile).exists() else ""
+            if text.strip():
+                with contextlib.suppress(OSError):
+                    os.kill(int(text), signal.SIGKILL)
 
     def test_missing_executable_is_exit_two(self):
         code, out = cli("--", "/nonexistent/no-such-test-tool")
