@@ -361,6 +361,76 @@ def audit() -> list[dict]:
     return sorted(result, key=lambda row: row["worktree"])
 
 
+def _prune_plan(
+    entries: dict[str, dict],
+) -> tuple[list[dict], dict[str, list[str]], dict[str, str]]:
+    """Split registry entries into prune candidates, kept paths by reason, and repository errors.
+
+    An entry is a candidate only when nothing exists at its path and its
+    repository's `git worktree list` no longer names that path. Every other
+    entry is kept with a reason.
+    """
+    candidates: list[dict] = []
+    kept: dict[str, list[str]] = {}
+    errors: dict[str, str] = {}
+    listed: dict[str, set[str]] = {}
+    for worktree, entry in sorted(entries.items()):
+        repository = entry["repository"]
+        if os.path.lexists(worktree):
+            kept.setdefault("directory exists", []).append(worktree)
+            continue
+        if not Path(repository).is_dir():
+            kept.setdefault("repository missing", []).append(worktree)
+            continue
+        if repository not in listed and repository not in errors:
+            try:
+                listed[repository] = set(_worktrees(Path(repository)))
+            except (OSError, ValueError) as exc:
+                errors[repository] = str(exc)
+        if repository in errors:
+            kept.setdefault("git query failed", []).append(worktree)
+        elif str(Path(worktree).resolve()) in listed[repository]:
+            kept.setdefault("git still lists worktree", []).append(worktree)
+        else:
+            candidates.append(
+                {
+                    "worktree": worktree,
+                    "repository": repository,
+                    "branch": entry["branch"],
+                }
+            )
+    return candidates, kept, errors
+
+
+def prune(apply: bool = False) -> dict:
+    """Drop registry entries for worktree directories that no longer exist. Dry run unless apply.
+
+    An entry is dropped only when nothing exists at its path and its repository's
+    `git worktree list` no longer names it. Branches and files are never touched.
+    Apply recomputes the same plan under the registry lock before it writes, so a
+    directory recreated after the dry run is kept.
+    """
+    path = registry_path()
+    if apply:
+        with _locked(path):
+            data = _read(path)
+            candidates, kept, errors = _prune_plan(data["entries"])
+            for record in candidates:
+                data["entries"].pop(record["worktree"], None)
+            if candidates:
+                _write(path, data)
+    else:
+        candidates, kept, errors = _prune_plan(_read(path)["entries"])
+    removed = [record["worktree"] for record in candidates] if apply else []
+    return {
+        "mode": "apply" if apply else "dry-run",
+        "candidates": {"count": len(candidates), "entries": candidates},
+        "removed": {"count": len(removed), "worktrees": removed},
+        "kept": {reason: sorted(paths) for reason, paths in sorted(kept.items())},
+        "repository_errors": errors,
+    }
+
+
 def _github_repo(repository: Path) -> str:
     remote = _run("git", "-C", str(repository), "remote", "get-url", "origin")
     match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", remote)

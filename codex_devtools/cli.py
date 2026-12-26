@@ -997,6 +997,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON list of approved removals (entries from a dry run's "
         "removable.entries); required with --apply",
     )
+    wt_prune = worktree_sub.add_parser(
+        "prune",
+        help="drop registry entries whose directory and git worktree record are gone (dry run by default)",
+    )
+    wt_prune.add_argument("--apply", action="store_true")
     worktree_sub.add_parser("audit", help="read-only inventory of registered worktrees")
     pr = commands.add_parser(
         "pr", help="check pull-request readiness or explicitly merge a reviewed head"
@@ -1195,6 +1200,8 @@ def main(argv: list[str] | None = None) -> int:
                     args.worktree or (),
                     approved=approved,
                 )
+            elif args.action == "prune":
+                result = worktrees.prune(args.apply)
             else:
                 result = worktrees.audit()
             _json_out(result)

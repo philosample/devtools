@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -1140,6 +1141,99 @@ class WorktreeTests(unittest.TestCase):
                 )
                 with patch.object(worktrees.subprocess, "run", return_value=completed):
                     self.assertIsNone(worktrees._open_files(self.root))
+
+    def entries(self) -> dict:
+        return json.loads(self.registry.read_text())["entries"]
+
+    def test_prune_dry_run_then_apply_drops_entry_git_no_longer_lists(self) -> None:
+        self.start()
+        shutil.rmtree(self.worktree)
+        git("worktree", "prune", cwd=self.repo)
+        before = self.registry.read_text()
+        dry = worktrees.prune()
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertEqual(dry["candidates"]["count"], 1)
+        self.assertEqual(self.registry.read_text(), before)
+        applied = worktrees.prune(apply=True)
+        self.assertEqual(
+            applied["removed"]["worktrees"], [str(self.worktree.resolve())]
+        )
+        self.assertEqual(self.entries(), {})
+        # Branches are never touched by prune.
+        self.assertIn("codex/fixture", git("branch", "--list", cwd=self.repo))
+
+    def test_prune_keeps_entry_while_git_still_lists_deleted_directory(self) -> None:
+        self.start()
+        shutil.rmtree(self.worktree)
+        result = worktrees.prune(apply=True)
+        self.assertEqual(result["removed"]["count"], 0)
+        self.assertEqual(
+            result["kept"],
+            {"git still lists worktree": [str(self.worktree.resolve())]},
+        )
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_prune_keeps_entry_whose_directory_exists(self) -> None:
+        self.start()
+        result = worktrees.prune(apply=True)
+        self.assertEqual(result["removed"]["count"], 0)
+        self.assertEqual(
+            result["kept"], {"directory exists": [str(self.worktree.resolve())]}
+        )
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_prune_apply_keeps_entry_recreated_after_dry_run(self) -> None:
+        self.start()
+        shutil.rmtree(self.worktree)
+        git("worktree", "prune", cwd=self.repo)
+        self.assertEqual(worktrees.prune()["candidates"]["count"], 1)
+        self.worktree.mkdir()
+        result = worktrees.prune(apply=True)
+        self.assertEqual(result["removed"]["count"], 0)
+        self.assertEqual(
+            result["kept"], {"directory exists": [str(self.worktree.resolve())]}
+        )
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_prune_keeps_entry_when_repository_is_missing(self) -> None:
+        self.start()
+        shutil.rmtree(self.worktree)
+        shutil.rmtree(self.repo)
+        result = worktrees.prune(apply=True)
+        self.assertEqual(result["removed"]["count"], 0)
+        self.assertEqual(
+            result["kept"], {"repository missing": [str(self.worktree.resolve())]}
+        )
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_prune_keeps_entry_when_git_query_fails(self) -> None:
+        self.start()
+        shutil.rmtree(self.worktree)
+        shutil.rmtree(self.repo / ".git")
+        result = worktrees.prune(apply=True)
+        self.assertEqual(result["removed"]["count"], 0)
+        self.assertEqual(
+            result["kept"], {"git query failed": [str(self.worktree.resolve())]}
+        )
+        self.assertIn(str(self.repo.resolve()), result["repository_errors"])
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_cli_prune_defaults_to_dry_run_then_applies(self) -> None:
+        self.start()
+        shutil.rmtree(self.worktree)
+        git("worktree", "prune", cwd=self.repo)
+        output = StringIO()
+        with redirect_stdout(output):
+            code = main(["worktree", "prune"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["mode"], "dry-run")
+        self.assertEqual(len(self.entries()), 1)
+        output = StringIO()
+        with redirect_stdout(output):
+            code = main(["worktree", "prune", "--apply"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["removed"]["count"], 1)
+        self.assertEqual(self.entries(), {})
 
 
 if __name__ == "__main__":

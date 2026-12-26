@@ -195,6 +195,12 @@ head, so git refuses if the branch moved. A branch is kept, and reported under
 worktree, or if the delete is refused. Deleted branches are reported under
 `branches_deleted`. Issue and PR records carry execution status.
 
+`prune` drops registry entries whose directory no longer exists and which the
+repository's `git worktree list` no longer names (run `git worktree prune` in the
+repository to clear git's own record first). It is a dry run unless `--apply` is
+given, never touches branches or files, and keeps an entry whose repository is
+missing or whose git query fails.
+
 `sweep --apply` also requires `--approved FILE`; without it nothing is removed and
 the command exits 2. The file is a JSON list with one object per approved worktree,
 each with exactly the keys `worktree` (absolute path), `branch` and `head`:
