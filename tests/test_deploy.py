@@ -384,6 +384,74 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(result["status"], "recovery_required")
         self.assertEqual((self.destination / "a").read_bytes(), b"user edit")
 
+    def apply_overwrite(self):
+        (self.source / "a").write_bytes(b"new")
+        (self.destination / "a").write_bytes(b"old")
+        self.plan(["a"])
+        receipt = deploy.apply_plan(self.out, self.backup)
+        backup = receipt.parent / json.loads(receipt.read_text())["files"][0]["backup"]
+        return receipt, backup
+
+    def replace_ancestor_with_symlink(self, target):
+        (self.source / "sub").mkdir()
+        (self.destination / "sub").mkdir()
+        (self.source / "sub" / "a").write_bytes(b"new")
+        (self.destination / "sub" / "a").write_bytes(b"old")
+        self.plan(["sub/a"])
+        receipt = deploy.apply_plan(self.out, self.backup)
+        # Keep the deployed bytes at the symlink target so only the symlink check
+        # (not the later root-escape check) can stop the rollback.
+        (self.destination / "sub").rename(target)
+        (self.destination / "sub").symlink_to(target, target_is_directory=True)
+        return receipt
+
+    def test_rollback_refuses_symlinked_destination_ancestor_inside_root(self):
+        target = self.destination / "real"
+        receipt = self.replace_ancestor_with_symlink(target)
+        with self.assertRaisesRegex(ValueError, "rollback incomplete"):
+            deploy.rollback(receipt)
+        self.assertEqual((target / "a").read_bytes(), b"new")
+        self.assertTrue((self.destination / "sub").is_symlink())
+        self.assertEqual(json.loads(receipt.read_text())["status"], "recovery_required")
+
+    def test_rollback_refuses_symlinked_destination_ancestor_outside_root(self):
+        target = self.root / "outside the root"
+        receipt = self.replace_ancestor_with_symlink(target)
+        with self.assertRaisesRegex(ValueError, "rollback incomplete"):
+            deploy.rollback(receipt)
+        self.assertEqual((target / "a").read_bytes(), b"new")
+        self.assertTrue((self.destination / "sub").is_symlink())
+
+    def test_rollback_refuses_symlinked_backup(self):
+        receipt, backup = self.apply_overwrite()
+        copy = self.root / "copy of old bytes"
+        copy.write_bytes(b"old")
+        backup.unlink()
+        backup.symlink_to(copy)
+        with self.assertRaisesRegex(ValueError, "rollback incomplete"):
+            deploy.rollback(receipt)
+        self.assertEqual((self.destination / "a").read_bytes(), b"new")
+        self.assertEqual(copy.read_bytes(), b"old")
+
+    def test_rollback_refuses_changed_backup(self):
+        receipt, backup = self.apply_overwrite()
+        backup.write_bytes(b"tampered backup")
+        with self.assertRaisesRegex(ValueError, "rollback incomplete"):
+            deploy.rollback(receipt)
+        self.assertEqual((self.destination / "a").read_bytes(), b"new")
+        self.assertIn(
+            "backup missing or changed",
+            json.loads(receipt.read_text())["rollback_errors"][0],
+        )
+
+    def test_rollback_refuses_receipt_inside_destination_root(self):
+        receipt, _ = self.apply_overwrite()
+        inside = self.destination / "receipt.json"
+        inside.write_bytes(receipt.read_bytes())
+        with self.assertRaisesRegex(ValueError, "must not overlap"):
+            deploy.rollback(inside)
+        self.assertEqual((self.destination / "a").read_bytes(), b"new")
+
     def test_rejects_traversal_duplicates_overlaps_and_symlinks(self):
         for paths in (["../escape"], ["a", "a"], ["folder", "folder/child"]):
             with self.subTest(paths=paths):

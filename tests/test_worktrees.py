@@ -360,6 +360,31 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(self.registry.read_bytes(), original)
         self.assertTrue(self.worktree.exists())
 
+    def test_cli_finish_wrong_owner_names_next_step_without_owner_id(self) -> None:
+        self.start()
+        original = self.registry.read_bytes()
+        errors = StringIO()
+        with redirect_stderr(errors), redirect_stdout(StringIO()):
+            code = main(
+                [
+                    "worktree",
+                    "finish",
+                    "--worktree",
+                    str(self.worktree),
+                    "--owner-chat",
+                    "chat-2",
+                    "--pr",
+                    "12",
+                ]
+            )
+        message = errors.getvalue()
+        self.assertEqual(code, 2)
+        self.assertIn("owner chat does not match registry", message)
+        self.assertIn("ask the registered owner's session to finish it", message)
+        self.assertNotIn("chat-1", message)
+        self.assertNotIn("chat-2", message)
+        self.assertEqual(self.registry.read_bytes(), original)
+
     def test_audit_does_not_rewrite_index(self) -> None:
         self.start()
         index = self.worktree / git(

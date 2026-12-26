@@ -154,7 +154,9 @@ def _entry(data: dict, worktree: Path, owner_chat: str) -> dict:
     if not entry:
         raise ValueError(f"worktree is not registered: {worktree}")
     if entry["owner_chat"] != owner_chat:
-        raise ValueError("owner chat does not match registry")
+        raise ValueError(
+            "owner chat does not match registry: ask the registered owner's session to finish it"
+        )
     return entry
 
 
