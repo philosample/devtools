@@ -173,7 +173,10 @@ class SweepRealProcessTests(unittest.TestCase):
         os.environ["FAKE_GH_HEAD"] = head
         self.addCleanup(os.environ.pop, "FAKE_GH_HEAD", None)
 
-        kept = worktrees.sweep(apply=True, idle_days=0)
+        approved = [
+            {"worktree": str(real_worktree), "branch": "codex/merged", "head": head}
+        ]
+        kept = worktrees.sweep(apply=True, idle_days=0, approved=approved)
         self.assertEqual(kept["removed"]["count"], 0)
         self.assertEqual(kept["kept"]["open files"]["worktrees"], [str(real_worktree)])
         self.assertTrue(worktree.exists())
@@ -181,7 +184,7 @@ class SweepRealProcessTests(unittest.TestCase):
 
         child.kill()
         child.wait()
-        applied = worktrees.sweep(apply=True, idle_days=0)
+        applied = worktrees.sweep(apply=True, idle_days=0, approved=approved)
         self.assertEqual(applied["removed"]["worktrees"], [str(real_worktree)])
         self.assertFalse(worktree.exists())
         self.assertEqual(json.loads(self.registry.read_text())["entries"], {})

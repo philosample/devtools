@@ -990,6 +990,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="only this registered worktree path (repeatable)",
     )
+    wt_sweep.add_argument(
+        "--approved",
+        type=Path,
+        metavar="FILE",
+        help="JSON list of approved removals (entries from a dry run's "
+        "removable.entries); required with --apply",
+    )
     worktree_sub.add_parser("audit", help="read-only inventory of registered worktrees")
     pr = commands.add_parser(
         "pr", help="check pull-request readiness or explicitly merge a reviewed head"
@@ -1176,11 +1183,17 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "finish":
                 result = worktrees.finish(args.worktree, args.owner_chat, args.pr)
             elif args.action == "sweep":
+                approved = (
+                    worktrees.load_approved(args.approved)
+                    if args.approved is not None
+                    else None
+                )
                 result = worktrees.sweep(
                     args.apply,
                     args.idle_days,
                     args.owner or (),
                     args.worktree or (),
+                    approved=approved,
                 )
             else:
                 result = worktrees.audit()
