@@ -162,7 +162,8 @@ the PR, releases ownership and removes the worktree when every guard passes.
 If a guard refuses, the worktree stays registered and nothing is written.
 
 A coordinator cleans up an ended session's worktrees with the owner sweep:
-`worktree sweep --owner OWNER` (dry run), then add `--apply`. `--owner` and
+`worktree sweep --owner OWNER` (dry run), then `--apply --approved FILE` with
+the entries you approve (see below). `--owner` and
 `--worktree PATH` are repeatable; when either is given they restrict candidates
 to registered worktrees of those owners and/or paths (both must match if both
 are given), and `--idle-days` defaults to 0. All other guards still apply: open
@@ -171,7 +172,7 @@ default stays `--idle-days 3`.
 
 `start` prints one line on stderr (stdout stays JSON) when the owner has merged
 worktrees that a sweep would remove:
-`N merged worktrees of this owner are not removed: python3 -m codex_devtools worktree sweep --owner OWNER --apply`.
+`N merged worktrees of this owner are not removed; review them with: python3 -m codex_devtools worktree sweep --owner OWNER`.
 It runs one `gh pr list` per repository with a 5-second timeout. If `gh` is
 missing, slow or fails, nothing is printed and `start` still succeeds.
 
@@ -193,6 +194,24 @@ head, so git refuses if the branch moved. A branch is kept, and reported under
 `branches_not_deleted`, if it is the default branch or is checked out in another
 worktree, or if the delete is refused. Deleted branches are reported under
 `branches_deleted`. Issue and PR records carry execution status.
+
+`sweep --apply` also requires `--approved FILE`; without it nothing is removed and
+the command exits 2. The file is a JSON list with one object per approved worktree,
+each with exactly the keys `worktree` (absolute path), `branch` and `head`:
+
+```json
+[{"worktree": "/abs/path/to/worktree", "branch": "codex/name", "head": "40-hex-commit"}]
+```
+
+Its entries are the dry run's `removable.entries`, so a reviewed copy is the simplest
+source (for example `sweep --owner OWNER > dry.json`, then keep only the approved
+objects of `.removable.entries` in the file). Duplicate paths, other keys, missing
+keys, blank values or a relative path make the whole file an error. With `--apply`,
+only a candidate listed with its current branch and head is removed. Candidates not
+in the list, listed entries whose branch or head changed, and listed entries that are
+no longer candidates or do not exist are kept and reported under `approval`
+(`not_in_list`, `head_or_branch_changed`, `not_candidate`). The list never overrides
+the other guards. A dry run validates `--approved` if it is given and ignores it.
 
 ### Quiet test runs
 

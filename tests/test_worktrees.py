@@ -290,6 +290,28 @@ class WorktreeTests(unittest.TestCase):
         worktrees.register(self.repo, path, owner, "STORY-1", "issue #1", pr=pr)
         return path, git("rev-parse", "HEAD", cwd=path)
 
+    def approve(self, *paths: Path) -> list[dict]:
+        """Approved-list entries for worktrees, as a dry run reports them."""
+        return [
+            {
+                "worktree": str(path.resolve()),
+                "branch": git("branch", "--show-current", cwd=path),
+                "head": git("rev-parse", "HEAD", cwd=path),
+            }
+            for path in paths
+        ]
+
+    def write_approved(self, content: object, name: str = "approved.json") -> Path:
+        path = self.root / name
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+        return path
+
+    def sweep_cli(self, *args: str) -> tuple[int, str, str]:
+        output, errors = StringIO(), StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = main(["worktree", "sweep", *args])
+        return code, output.getvalue(), errors.getvalue()
+
     def prepare_release(self) -> dict:
         entry = self.start()
         worktrees.update(self.worktree, "chat-1", pr="12")
@@ -409,13 +431,16 @@ class WorktreeTests(unittest.TestCase):
             dry = worktrees.sweep(apply=False, idle_days=3)
         self.assertEqual(dry["mode"], "dry-run")
         self.assertEqual(dry["removable"]["worktrees"], [str(merged.resolve())])
+        self.assertEqual(dry["removable"]["entries"], self.approve(merged))
         self.assertTrue(merged.exists())
         self.assertEqual(self.registry.read_bytes(), registry_bytes)
         self.assertFalse(
             self.registry.with_name("worktree-restore-records.json").exists()
         )
         with self.fake_gh(merged=[pr_list]):
-            applied = worktrees.sweep(apply=True, idle_days=3)
+            applied = worktrees.sweep(
+                apply=True, idle_days=3, approved=dry["removable"]["entries"]
+            )
         self.assertEqual(applied["removed"]["count"], 1)
         self.assertFalse(merged.exists())
         self.assertNotIn("codex/merged", git("branch", "--list", cwd=self.repo))
@@ -526,7 +551,9 @@ class WorktreeTests(unittest.TestCase):
             self.fake_gh(merged=[pr_list]),
             patch.object(worktrees, "_open_files", side_effect=open_files),
         ):
-            result = worktrees.sweep(apply=True, idle_days=3)
+            result = worktrees.sweep(
+                apply=True, idle_days=3, approved=self.approve(path)
+            )
         self.assertEqual(result["removed"]["count"], 0)
         self.assertTrue(path.exists())
         self.assertEqual(result["skipped_at_recheck"]["unmerged"]["count"], 1)
@@ -554,7 +581,9 @@ class WorktreeTests(unittest.TestCase):
             self.fake_gh(merged=[pr_list]),
             patch.object(worktrees, "_open_files", return_value=[]),
         ):
-            result = worktrees.sweep(apply=True, idle_days=3)
+            result = worktrees.sweep(
+                apply=True, idle_days=3, approved=self.approve(first, second)
+            )
         self.assertEqual(result["removed"]["count"], 2)
         self.assertEqual(
             set(Counter(c.args[0] for c in links.call_args_list).values()), {1}
@@ -600,7 +629,9 @@ class WorktreeTests(unittest.TestCase):
             self.fake_gh(merged=[[{"number": 13, "headRefOid": loose_head}]]),
             patch.object(worktrees, "_open_files", return_value=[]),
         ):
-            result = worktrees.sweep(apply=True, idle_days=3)
+            result = worktrees.sweep(
+                apply=True, idle_days=3, approved=self.approve(loose)
+            )
         self.assertEqual(result["removed"]["worktrees"], [str(loose.resolve())])
         self.assertFalse(loose.exists())
         self.assertTrue(stray_wt.exists())
@@ -671,7 +702,9 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(dry["idle_days"], 0)
         self.assertEqual(dry["removable"]["worktrees"], [str(mine.resolve())])
         with self.fake_gh(merged=[pr_list]):
-            applied = worktrees.sweep(apply=True, owners=["chat-1"])
+            applied = worktrees.sweep(
+                apply=True, owners=["chat-1"], approved=self.approve(mine)
+            )
         self.assertEqual(applied["removed"]["worktrees"], [str(mine.resolve())])
         self.assertFalse(mine.exists())
         self.assertTrue(other.exists())
@@ -709,6 +742,178 @@ class WorktreeTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(result["idle_days"], 0)
         self.assertEqual(result["removable"]["worktrees"], [str(named.resolve())])
+
+    def test_sweep_apply_requires_approved_list(self) -> None:
+        merged, head = self.add_worktree("merged")
+        self.age(merged)
+        pr_list = [{"number": 12, "headRefOid": head}]
+        with (
+            self.fake_gh(merged=[pr_list]),
+            self.assertRaisesRegex(ValueError, "requires an approved list"),
+        ):
+            worktrees.sweep(apply=True, idle_days=3)
+        self.assertTrue(merged.exists())
+
+    def test_cli_apply_without_approved_list_removes_nothing(self) -> None:
+        merged, head = self.add_worktree("merged")
+        self.age(merged)
+        pr_list = [{"number": 12, "headRefOid": head}]
+        with self.fake_gh(merged=[pr_list]):
+            code, output, errors = self.sweep_cli("--apply")
+        self.assertEqual(code, 2)
+        self.assertEqual(output, "")
+        self.assertIn("--approved", errors)
+        self.assertTrue(merged.exists())
+        self.assertIn("codex/merged", git("branch", "--list", cwd=self.repo))
+        self.assertFalse(
+            self.registry.with_name("worktree-restore-records.json").exists()
+        )
+
+    def test_cli_apply_removes_only_listed_candidates(self) -> None:
+        listed, listed_head = self.add_worktree("listed")
+        unlisted, unlisted_head = self.add_worktree("unlisted", pr="13")
+        self.age(listed)
+        self.age(unlisted)
+        pr_list = [
+            {"number": 12, "headRefOid": listed_head},
+            {"number": 13, "headRefOid": unlisted_head},
+        ]
+        approved = self.write_approved(self.approve(listed))
+        with self.fake_gh(merged=[pr_list]):
+            code, output, errors = self.sweep_cli(
+                "--apply", "--approved", str(approved)
+            )
+        self.assertEqual((code, errors), (0, ""))
+        result = json.loads(output)
+        self.assertEqual(result["removed"]["worktrees"], [str(listed.resolve())])
+        self.assertFalse(listed.exists())
+        self.assertTrue(unlisted.exists())
+        self.assertIn("codex/unlisted", git("branch", "--list", cwd=self.repo))
+        self.assertEqual(result["branches_deleted"]["branches"], ["codex/listed"])
+        self.assertEqual(
+            result["approval"]["not_in_list"],
+            {
+                "reason": "candidate is not in the approved list",
+                "count": 1,
+                "worktrees": [str(unlisted.resolve())],
+            },
+        )
+
+    def test_cli_apply_keeps_listed_worktree_whose_head_or_branch_changed(self) -> None:
+        moved, old_head = self.add_worktree("moved")
+        renamed, renamed_head = self.add_worktree("renamed")
+        self.age(moved)
+        self.age(renamed)
+        approved = self.write_approved(self.approve(moved, renamed))
+        git("commit", "--allow-empty", "-m", "later", cwd=moved)
+        moved_head = git("rev-parse", "HEAD", cwd=moved)
+        git("branch", "-m", "codex/renamed", "codex/renamed-2", cwd=renamed)
+        self.age(moved)  # the commit and rename above must not count as recent use
+        self.age(renamed)
+        # both the old and the new head are merged, so only the approval differs
+        pr_list = [
+            {"number": 12, "headRefOid": old_head},
+            {"number": 13, "headRefOid": moved_head},
+            {"number": 14, "headRefOid": renamed_head},
+        ]
+        with self.fake_gh(merged=[pr_list]):
+            code, output, _ = self.sweep_cli("--apply", "--approved", str(approved))
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual(result["removed"]["count"], 0)
+        self.assertTrue(moved.exists())
+        self.assertTrue(renamed.exists())
+        changed = result["approval"]["head_or_branch_changed"]
+        self.assertEqual(changed["count"], 2)
+        by_path = {entry["worktree"]: entry for entry in changed["entries"]}
+        self.assertEqual(by_path[str(moved.resolve())]["approved_head"], old_head)
+        self.assertEqual(by_path[str(moved.resolve())]["head"], moved_head)
+        self.assertEqual(
+            by_path[str(renamed.resolve())]["approved_branch"], "codex/renamed"
+        )
+        self.assertEqual(by_path[str(renamed.resolve())]["branch"], "codex/renamed-2")
+
+    def test_cli_approved_entries_that_are_not_candidates_are_reported(self) -> None:
+        listed, listed_head = self.add_worktree("listed")
+        dirty, dirty_head = self.add_worktree("dirty")
+        (dirty / "scratch.txt").write_text("uncommitted\n")
+        self.age(listed)
+        self.age(dirty)
+        missing = self.root / "never created"
+        entries = self.approve(listed, dirty)
+        entries.append(
+            {"worktree": str(missing), "branch": "codex/never", "head": "0" * 40}
+        )
+        approved = self.write_approved(entries)
+        pr_list = [
+            {"number": 12, "headRefOid": listed_head},
+            {"number": 13, "headRefOid": dirty_head},
+        ]
+        with self.fake_gh(merged=[pr_list]):
+            code, output, _ = self.sweep_cli("--apply", "--approved", str(approved))
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual(result["removed"]["worktrees"], [str(listed.resolve())])
+        self.assertTrue(dirty.exists())
+        self.assertEqual(
+            result["approval"]["not_candidate"]["entries"],
+            [
+                {"worktree": str(dirty.resolve()), "reason": "kept: dirty"},
+                {
+                    "worktree": str(missing.resolve(strict=False)),
+                    "reason": "does not exist",
+                },
+            ],
+        )
+
+    def test_cli_malformed_approved_list_removes_nothing(self) -> None:
+        merged, head = self.add_worktree("merged")
+        self.age(merged)
+        pr_list = [{"number": 12, "headRefOid": head}]
+        (good,) = self.approve(merged)
+        cases = {
+            "not JSON": "{not json",
+            "object instead of list": good,
+            "non-object entry": ["merged"],
+            "missing head": [{"worktree": good["worktree"], "branch": good["branch"]}],
+            "extra key": [{**good, "repository": "elsewhere"}],
+            "blank branch": [{**good, "branch": " "}],
+            "relative worktree": [{**good, "worktree": "merged"}],
+            "duplicate worktree": [good, dict(good)],
+        }
+        for name, content in cases.items():
+            approved = self.write_approved(content, name="malformed.json")
+            for mode in ([], ["--apply"]):
+                with (
+                    self.subTest(case=name, apply=bool(mode)),
+                    self.fake_gh(merged=[pr_list]),
+                ):
+                    code, output, errors = self.sweep_cli(
+                        *mode, "--approved", str(approved)
+                    )
+                    self.assertEqual((code, output), (2, ""))
+                    self.assertIn("error:", errors)
+                    self.assertTrue(merged.exists())
+        missing = self.root / "absent.json"
+        with self.fake_gh(merged=[pr_list]):
+            code, output, errors = self.sweep_cli("--apply", "--approved", str(missing))
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("cannot read approved list", errors)
+        self.assertTrue(merged.exists())
+        self.assertIn("codex/merged", git("branch", "--list", cwd=self.repo))
+
+    def test_cli_dry_run_ignores_valid_approved_list(self) -> None:
+        merged, head = self.add_worktree("merged")
+        self.age(merged)
+        pr_list = [{"number": 12, "headRefOid": head}]
+        approved = self.write_approved(self.approve(merged))
+        with self.fake_gh(merged=[pr_list]):
+            code, output, _ = self.sweep_cli("--approved", str(approved))
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual(result["mode"], "dry-run")
+        self.assertIsNone(result["approval"])
+        self.assertTrue(merged.exists())
 
     def start_args(self, name: str, owner: str = "chat-1") -> list[str]:
         return [
@@ -749,8 +954,8 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["owner_chat"], "chat-1")
         self.assertEqual(
             errors.getvalue(),
-            "1 merged worktrees of this owner are not removed: "
-            "python3 -m codex_devtools worktree sweep --owner chat-1 --apply\n",
+            "1 merged worktrees of this owner are not removed; review them with: "
+            "python3 -m codex_devtools worktree sweep --owner chat-1\n",
         )
 
     def test_start_hint_is_silent_when_gh_fails_or_no_owner_worktrees(self) -> None:
@@ -873,7 +1078,9 @@ class WorktreeTests(unittest.TestCase):
         self.age(merged)  # `other` stays fresh, so it is kept and never removed
         pr_list = [{"number": 12, "headRefOid": head}]
         with self.fake_gh(merged=[pr_list]):
-            result = worktrees.sweep(apply=True, idle_days=3)
+            result = worktrees.sweep(
+                apply=True, idle_days=3, approved=self.approve(merged)
+            )
         self.assertEqual(result["removed"]["worktrees"], [str(merged.resolve())])
         self.assertFalse(merged.exists())
         self.assertTrue(other.exists())
@@ -910,7 +1117,9 @@ class WorktreeTests(unittest.TestCase):
                 worktrees, "_recheck_and_remove", side_effect=move_after_removal
             ),
         ):
-            result = worktrees.sweep(apply=True, idle_days=3)
+            result = worktrees.sweep(
+                apply=True, idle_days=3, approved=self.approve(merged)
+            )
         self.assertEqual(result["removed"]["count"], 1)
         self.assertEqual(result["branches_deleted"]["count"], 0)
         kept = result["branches_not_deleted"]

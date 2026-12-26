@@ -739,9 +739,9 @@ def merged_owner_hint(owner_chat: str, created: Path) -> str | None:
         if not count:
             return None
         return (
-            f"{count} merged worktrees of this owner are not removed: "
-            f"python3 -m codex_devtools worktree sweep --owner "
-            f"{shlex.quote(owner_chat)} --apply"
+            f"{count} merged worktrees of this owner are not removed; "
+            f"review them with: python3 -m codex_devtools worktree sweep --owner "
+            f"{shlex.quote(owner_chat)}"
         )
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
         # a hint must never fail or block worktree start
@@ -841,21 +841,142 @@ def _drop_registry_entries(paths: list[str]) -> None:
         _write(path, data)
 
 
+APPROVED_KEYS = frozenset({"worktree", "branch", "head"})
+
+
+def load_approved(path: Path) -> object:
+    """Read an approved list file for `sweep --apply`. `sweep` validates the contents."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError(f"cannot read approved list {path}: {exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"approved list {path} is not valid JSON: {exc}") from exc
+
+
+def _approved_by_path(approved: object) -> dict[str, dict]:
+    """Validate an approved list and index it by normalized worktree path.
+
+    The format is a JSON list of objects, each with exactly the keys `worktree`
+    (absolute path), `branch` and `head` (non-empty strings), as in a dry run's
+    `removable.entries`. Any fault raises before anything is removed.
+    """
+    if not isinstance(approved, list):
+        raise ValueError("approved list must be a JSON list of entries")  # noqa: TRY004 -- malformed input is a ValueError for the CLI, not a type bug
+    by_path: dict[str, dict] = {}
+    for index, entry in enumerate(approved):
+        if not isinstance(entry, dict) or set(entry) != APPROVED_KEYS:
+            raise ValueError(
+                f"approved entry {index} must have exactly the keys "
+                "worktree, branch, head"
+            )
+        for key in ("worktree", "branch", "head"):
+            if not isinstance(entry[key], str) or not entry[key].strip():
+                raise ValueError(
+                    f"approved entry {index}: {key} must be a non-empty string"
+                )
+        if not Path(entry["worktree"]).is_absolute():
+            raise ValueError(
+                f"approved entry {index}: worktree must be an absolute path"
+            )
+        path = str(Path(entry["worktree"]).resolve(strict=False))
+        if path in by_path:
+            raise ValueError(f"approved list names {path} more than once")
+        by_path[path] = {"branch": entry["branch"], "head": entry["head"]}
+    return by_path
+
+
+def _match_approved(
+    approved: dict[str, dict],
+    candidates: list[dict],
+    kept: dict[str, list[dict]],
+    found: dict,
+) -> tuple[list[dict], dict]:
+    """Split candidates by the approved list and report what the list does not cover.
+
+    Only a candidate listed with its current branch and head is removable. Every
+    other candidate, and every listed entry that is not a matching candidate, is
+    reported by name with a reason; none of them is removed.
+    """
+    candidate_paths = {record["path"] for record in candidates}
+    kept_reasons = {
+        record["path"]: reason for reason, records in kept.items() for record in records
+    }
+    applicable: list[dict] = []
+    not_in_list: list[str] = []
+    changed: list[dict] = []
+    for record in candidates:
+        entry = approved.get(record["path"])
+        if entry is None:
+            not_in_list.append(record["path"])
+        elif entry["branch"] != record["branch"] or entry["head"] != record["head"]:
+            changed.append(
+                {
+                    "worktree": record["path"],
+                    "approved_branch": entry["branch"],
+                    "approved_head": entry["head"],
+                    "branch": record["branch"],
+                    "head": record["head"],
+                }
+            )
+        else:
+            applicable.append(record)
+    stale: list[dict] = []
+    for path in approved:
+        if path in candidate_paths:
+            continue
+        if path in kept_reasons:
+            reason = f"kept: {kept_reasons[path]}"
+        elif path in found:
+            reason = "not a candidate"
+        else:
+            reason = "does not exist"
+        stale.append({"worktree": path, "reason": reason})
+    report = {
+        "not_in_list": {
+            "reason": "candidate is not in the approved list",
+            "count": len(not_in_list),
+            "worktrees": not_in_list,
+        },
+        "head_or_branch_changed": {
+            "reason": "approved branch or head no longer matches",
+            "count": len(changed),
+            "entries": changed,
+        },
+        "not_candidate": {
+            "reason": "approved entry is no longer a candidate or does not exist",
+            "count": len(stale),
+            "entries": stale,
+        },
+    }
+    return applicable, report
+
+
 def sweep(
     apply: bool = False,
     idle_days: float | None = None,
     owners: Iterable[str] = (),
     worktree_paths: Iterable[Path | str] = (),
+    approved: object | None = None,
 ) -> dict:
     """Remove merged, clean, idle worktrees of registry repositories. Dry run unless apply.
 
     `owners` and `worktree_paths` (each optional) restrict candidates to registered
     worktrees of those owners and/or those paths; both must match when given. With
     either given, idle_days defaults to 0; otherwise to 3. Every other guard applies.
+    `approved` (a list as read by `load_approved`) is required with apply, and only
+    candidates listed with their current path, branch and head are removed; the rest
+    are reported under `approval`. A dry run validates a given list and ignores it.
     Each removal first writes a restore record, then removes the worktree, then
     deletes its local branch only if the branch still points at the merged head and
     no other worktree has it checked out. Branches that stay are reported.
     """
+    if apply and approved is None:
+        raise ValueError(
+            "sweep --apply requires an approved list (--approved FILE); "
+            "run the dry run and approve its entries first"
+        )
+    approved_by_path = None if approved is None else _approved_by_path(approved)
     owner_scope = set(owners)
     if any(not owner.strip() for owner in owner_scope):
         raise ValueError("owner must not be blank")
@@ -930,8 +1051,12 @@ def sweep(
     skipped: dict[str, list[str]] = {}
     branches_deleted: list[str] = []
     branches_kept: dict[str, list[str]] = {}
+    approval = None
     if apply:
-        for record in candidates:
+        applicable, approval = _match_approved(
+            approved_by_path or {}, candidates, kept, snapshot
+        )
+        for record in applicable:
             outcome = _recheck_and_remove(record, shared, idle_days)
             if outcome == "removed":
                 removed.append(record["path"])
@@ -957,7 +1082,17 @@ def sweep(
         "removable": {
             "count": len(candidates),
             "worktrees": [record["path"] for record in candidates],
+            # the approved-list format: copy the entries you approve into a file
+            "entries": [
+                {
+                    "worktree": record["path"],
+                    "branch": record["branch"],
+                    "head": record["head"],
+                }
+                for record in candidates
+            ],
         },
+        "approval": approval,
         "removed": {"count": len(removed), "worktrees": removed},
         "branches_deleted": {
             "count": len(branches_deleted),
